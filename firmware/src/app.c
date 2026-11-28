@@ -157,11 +157,23 @@ static void seed_tracks(void) {
 /* ================= navigation ================= */
 void app_go(scid_t id, int dir) {
     if (id != g.cur && g.cur != SC_CONFIRM) {
-        if (g.back_n >= (int)(sizeof(g.back) / sizeof(g.back[0]))) {
-            memmove(&g.back[0], &g.back[1], sizeof(g.back[0]) * (sizeof(g.back) / sizeof(g.back[0]) - 1));
-            g.back_n = (int)(sizeof(g.back) / sizeof(g.back[0])) - 1;
+        /* Navigating to a screen already in the history must trim the
+         * history instead of pushing a second copy. Otherwise "return to
+         * Race Menu" leaves the finished race below it and Back re-enters
+         * the timer (and repeated copies can also evict Home). */
+        int existing = -1;
+        for (int i = 0; i < g.back_n; i++) {
+            if (g.back[i] == id) { existing = i; break; }
         }
-        g.back[g.back_n++] = g.cur;
+        if (existing >= 0) {
+            g.back_n = existing;
+        } else {
+            if (g.back_n >= (int)(sizeof(g.back) / sizeof(g.back[0]))) {
+                memmove(&g.back[0], &g.back[1], sizeof(g.back[0]) * (sizeof(g.back) / sizeof(g.back[0]) - 1));
+                g.back_n = (int)(sizeof(g.back) / sizeof(g.back[0])) - 1;
+            }
+            g.back[g.back_n++] = g.cur;
+        }
     }
     g.prev_cur = g.cur;
     g.cur = id;
@@ -191,7 +203,10 @@ void app_go_home(int delta) {
 void app_go_home_to(int idx) {
     int dir = idx < g.homeIndex ? -1 : 1;
     g.homeIndex = idx;
+    /* Home is the navigation root. Returning there must not leave a page
+     * from the finished workflow underneath it. */
     app_go(HOME_PAGES[idx], dir);
+    g.back_n = 0;
 }
 
 void app_toast(const char *msg) {

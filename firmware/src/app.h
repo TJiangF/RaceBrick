@@ -45,7 +45,7 @@ typedef struct {
 typedef struct {
     /* ---- global ---- */
     int homeIndex;
-    scid_t back[8]; int back_n;
+    scid_t back[16]; int back_n;
     int settings_sel;
     track_t *tracks; int ntracks;   /* PSRAM-backed: keep internal RAM for WiFi + BLE */
     histrec_t *log; int nlog;   /* PSRAM: keep internal RAM for WiFi/BLE */
