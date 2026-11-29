@@ -28,7 +28,7 @@ typedef struct {
     double   glat0, glon0, line_lat, line_lon;
     float    nscale, nox, noy;
     float    sections[MAX_SECTIONS];
-    pt_t     points[TRK_N];
+    pt_t     points[TRK_N_LEGACY];
     uint32_t hash;
 } ts_rec_v1_t;
 
@@ -42,7 +42,7 @@ typedef struct {
     double   glat0, glon0, line_lat, line_lon;
     float    nscale, nox, noy;
     float    sections[MAX_SECTIONS];
-    pt_t     points[TRK_N];
+    pt_t     points[TRK_N_LEGACY];
     uint32_t hash;
 } ts_rec_v2_t;
 
@@ -56,7 +56,7 @@ typedef struct {
     double   glat0, glon0, line_lat, line_lon;
     float    nscale, nox, noy;
     float    sections[MAX_SECTIONS];
-    pt_t     points[TRK_N];
+    pt_t     points[TRK_N_LEGACY];
     uint32_t hash;
 } ts_rec_v3_t;
 
@@ -70,7 +70,7 @@ typedef struct {
     double   glat0, glon0, line_lat, line_lon;
     float    nscale, nox, noy;
     float    sections[MAX_SECTIONS];
-    pt_t     points[TRK_N];
+    pt_t     points[TRK_N_LEGACY];
     uint32_t hash;
 } ts_rec_v4_t;
 
@@ -93,6 +93,27 @@ typedef struct {
     uint32_t hash5;
 } ts_rec_t;
 
+/* The previous 4 KiB slot layout had 360 points. Keep an explicit layout so
+ * the one-time migration can read it without relying on the new TRK_N. */
+typedef struct {
+    uint32_t magic;
+    uint16_t ver;
+    uint16_t N;
+    uint8_t  vehicle, nsec, flags, hasBest;
+    char     name[48];
+    float    lengthM, widthM, lapTarget, start_hdg, line_hdg, best, start_offset, start_width;
+    double   glat0, glon0, line_lat, line_lon;
+    float    nscale, nox, noy;
+    float    sections[MAX_SECTIONS];
+    pt_t     points[TRK_N_LEGACY];
+    uint32_t hash;
+    rb_uuid_t track_id;
+    rb_uuid_t revision_id;
+    rb_uuid_t parent_revision_id;
+    uint32_t revision;
+    uint32_t hash5;
+} ts_rec_v5_360_t;
+
 typedef struct {
     rb_uuid_t id;
     uint16_t slot;
@@ -112,8 +133,7 @@ static const esp_partition_t *s_part;
 static SemaphoreHandle_t s_lock;
 
 _Static_assert(sizeof(ts_rec_t) <= TSTORE_SLOT, "ts_rec_t exceeds a slot");
-_Static_assert(offsetof(ts_rec_t, hash) == offsetof(ts_rec_v4_t, hash),
-               "v5 must keep the v4 prefix layout");
+_Static_assert(sizeof(ts_rec_v5_360_t) <= TSTORE_SLOT, "legacy v5 record too large");
 
 static void tstore_lock(void) {
     if (!s_lock) s_lock = xSemaphoreCreateRecursiveMutex();
@@ -134,7 +154,9 @@ static size_t slot_off(int slot) { return (size_t)slot * TSTORE_SLOT; }
 
 static bool rec_valid(void) {
     if (s_rec.magic != TSTORE_MAGIC) return false;
-    if (s_rec.N != TRK_N) return false;
+    if (s_rec.ver >= 1 && s_rec.ver <= 4) {
+        if (s_rec.N != TRK_N_LEGACY) return false;
+    } else if (s_rec.N != TRK_N) return false;
     if (s_rec.ver == 1) {
         const ts_rec_v1_t *v = (const ts_rec_v1_t *)&s_rec;
         uint32_t h = fnv((const uint8_t *)v, (int)offsetof(ts_rec_v1_t, hash));
@@ -272,6 +294,57 @@ static void prune_track_revisions(const rb_uuid_t *track_id) {
     free(revs);
 }
 
+static void resample_360_to_480(const pt_t *src, pt_t *dst) {
+    for (int i = 0; i < TRK_N; i++) {
+        double f = (double)i * TRK_N_LEGACY / TRK_N;
+        int i0 = (int)f;
+        int i1 = (i0 + 1) % TRK_N_LEGACY;
+        float t = (float)(f - i0);
+        dst[i].x = src[i0].x + (src[i1].x - src[i0].x) * t;
+        dst[i].y = src[i0].y + (src[i1].y - src[i0].y) * t;
+    }
+}
+
+static bool read_slot_raw(int slot, void *buf, int n) {
+    if (slot < 0 || slot >= s_cap) return false;
+    if (s_ext) return ext_flash_read((uint32_t)slot_off(slot), buf, n);
+    return esp_partition_read(s_part, slot_off(slot), buf, n) == ESP_OK;
+}
+
+static bool migrate_v5_360_slot(int slot) {
+    uint8_t hdr[8];
+    if (!read_slot_raw(slot, hdr, sizeof(hdr))) return false;
+    uint32_t magic;
+    uint16_t ver, n;
+    memcpy(&magic, hdr, 4);
+    memcpy(&ver, hdr + 4, 2);
+    memcpy(&n, hdr + 6, 2);
+    if (magic != TSTORE_MAGIC || ver != 5 || n != TRK_N_LEGACY) return false;
+    ts_rec_v5_360_t *old = (ts_rec_v5_360_t *)heap_caps_malloc(
+        sizeof(*old), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!old) return false;
+    if (!read_slot_raw(slot, old, sizeof(*old)) ||
+        old->hash5 != fnv((const uint8_t *)old, (int)offsetof(ts_rec_v5_360_t, hash5))) {
+        free(old);
+        return false;
+    }
+    memset(&s_rec, 0, sizeof(s_rec));
+    memcpy(&s_rec, old, offsetof(ts_rec_v5_360_t, points));
+    s_rec.N = TRK_N;
+    resample_360_to_480(old->points, s_rec.points);
+    s_rec.hash = 0;
+    s_rec.track_id = old->track_id;
+    s_rec.revision_id = old->revision_id;
+    s_rec.parent_revision_id = old->parent_revision_id;
+    s_rec.revision = old->revision;
+    s_rec.hash5 = fnv((const uint8_t *)&s_rec, (int)offsetof(ts_rec_t, hash5));
+    bool ok = write_slot(slot);
+    if (ok) ESP_LOGI(TAG, "migrated 360->480 track slot=%d rev=%u",
+                     slot, (unsigned)s_rec.revision);
+    free(old);
+    return ok;
+}
+
 bool tstore_begin(void) {
     if (!s_lock) s_lock = xSemaphoreCreateRecursiveMutex();
     tstore_lock();
@@ -289,6 +362,7 @@ bool tstore_begin(void) {
     s_count = 0;
     s_nheads = 0;
     memset(s_used, 0, sizeof(s_used));
+    for (int i = 0; i < s_cap; i++) migrate_v5_360_slot(i);
     int valid_slots = 0;
     for (int i = 0; i < s_cap; i++) {
         if (read_slot(i) && rec_valid()) {
@@ -508,7 +582,7 @@ bool tstore_load(int slot, track_t *t) {
         t->noy = v->noy;
         t->start_width = TRACK_WIDTH_M;
         for (int i = 0; i < MAX_SECTIONS; i++) t->sections[i] = v->sections[i];
-        memcpy(t->points, v->points, sizeof(pt_t) * TRK_N);
+        resample_360_to_480(v->points, t->points);
     } else if (s_rec.ver == 2) {
         const ts_rec_v2_t *v = (const ts_rec_v2_t *)&s_rec;
         t->lengthM = v->lengthM;
@@ -533,7 +607,7 @@ bool tstore_load(int slot, track_t *t) {
         t->noy = v->noy;
         t->start_width = v->widthM > 0 ? v->widthM : TRACK_WIDTH_M;
         for (int i = 0; i < MAX_SECTIONS; i++) t->sections[i] = v->sections[i];
-        memcpy(t->points, v->points, sizeof(pt_t) * TRK_N);
+        resample_360_to_480(v->points, t->points);
     } else if (s_rec.ver == 3) {
         const ts_rec_v3_t *v = (const ts_rec_v3_t *)&s_rec;
         t->lengthM = v->lengthM;
@@ -559,7 +633,7 @@ bool tstore_load(int slot, track_t *t) {
         t->nox = v->nox;
         t->noy = v->noy;
         for (int i = 0; i < MAX_SECTIONS; i++) t->sections[i] = v->sections[i];
-        memcpy(t->points, v->points, sizeof(pt_t) * TRK_N);
+        resample_360_to_480(v->points, t->points);
     } else {
         t->lengthM = s_rec.lengthM;
         t->widthM = s_rec.widthM > 0 ? s_rec.widthM : TRACK_WIDTH_M;

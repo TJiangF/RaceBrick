@@ -467,7 +467,7 @@ object RaceApi {
             }
         }
         if (points.size < 2) throw IllegalArgumentException("Track 没有轨迹点")
-        val target = 360
+        val target = 480
         val sampled = if (points.size == target) points else {
             val out = ArrayList<android.graphics.PointF>(target)
             for (i in 0 until target) {

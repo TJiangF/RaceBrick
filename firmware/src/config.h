@@ -135,7 +135,8 @@
 #define DOUBLE_MS       260   /* two PUSH presses within this window = EV_DOUBLE */
 
 /* ---------------- simulation (mirrors RC.CONFIG) ---------------- */
-#define TRK_N           360       /* samples per lap */
+#define TRK_N           480       /* resampled geometry points per track */
+#define TRK_N_LEGACY    360       /* old on-flash track layout */
 #define SIM_SPEED       1.0f      /* time multiplier */
 #define LED_COUNT       10
 #define DIFF_PER_LED    0.5f
