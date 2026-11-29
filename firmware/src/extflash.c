@@ -7,6 +7,7 @@
 #include "freertos/semphr.h"
 #include "driver/spi_master.h"
 #include "esp_log.h"
+#include "esp_heap_caps.h"
 
 static const char *TAG = "extflash";
 
@@ -85,7 +86,10 @@ static uint8_t *s_rdbuf;   /* heap: keeps ~4 KB out of .bss/DRAM */
 static bool read_data(uint32_t addr, uint8_t *buf, int n) {
     if (n > EXT_FLASH_MAX_XFER) return false;
     if (!s_rdbuf) {
-        s_rdbuf = (uint8_t *)malloc(4 + EXT_FLASH_MAX_XFER);
+        /* SPI DMA cannot use a buffer in PSRAM. Keep this read buffer in
+         * internal DMA-capable RAM and 32-byte aligned. */
+        s_rdbuf = (uint8_t *)heap_caps_aligned_alloc(
+            32, 4 + EXT_FLASH_MAX_XFER, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
         if (!s_rdbuf) return false;
     }
     s_rdbuf[0] = CMD_READ;
@@ -118,7 +122,7 @@ bool ext_flash_init(void) {
         .sclk_io_num = EXT_FLASH_SCLK,
         .quadwp_io_num = -1,
         .quadhd_io_num = -1,
-        .max_transfer_sz = 4096,
+        .max_transfer_sz = 4 + EXT_FLASH_MAX_XFER,
     };
     esp_err_t e = spi_bus_initialize(SPI3_HOST, &bus, SPI_DMA_CH_AUTO);
     if (e != ESP_OK) { ESP_LOGE(TAG, "bus init failed: %s", esp_err_to_name(e)); return false; }
