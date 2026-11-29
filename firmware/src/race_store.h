@@ -13,6 +13,8 @@
 
 #define RACE_SLOTS       7
 #define RACE_SLOT_SIZE   0x200000u
+#define RACE_AREA_SIZE   0xE00000u
+#define RACE_MAX_RECORDS 512
 #define RACE_BASE        0x100000u
 #define RACE_HDR_SIZE    4096u
 #define RACE_LAPS        16
@@ -100,6 +102,8 @@ void race_store_abort(void);
 void race_store_migrate(void);
 void race_store_hash_migrate(void);
 int  race_store_count(void);
+int  race_store_capacity(void);
+uint32_t race_store_used_bytes(void);
 bool race_store_info(int slot, race_hdr_t *out);
 bool race_store_read_sample(int slot, int index, race_sample_t *out);
 bool race_store_read_sample_v2(int slot, int index, race_sample_v2_t *out);

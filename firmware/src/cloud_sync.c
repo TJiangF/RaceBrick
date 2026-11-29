@@ -426,7 +426,8 @@ static bool build_payload(void) {
 
     ob_puts(&o, "],\"sessions\":[");
     first = true;
-    for (int i = 0; i < RACE_SLOTS; i++) {
+    int raw_count = race_store_count();
+    for (int i = 0; i < raw_count; i++) {
         race_hdr_t h;
         if (!race_store_info(i, &h)) continue;
         if (!add_session(&o, i, &h, &first)) break;

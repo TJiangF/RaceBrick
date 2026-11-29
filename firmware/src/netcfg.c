@@ -608,7 +608,8 @@ static esp_err_t h_api_v2_manifest(httpd_req_t *req) {
     }
     n += snprintf(b + n, 32768 - n, "],\"sessions\":[");
     first = true;
-    for (int i = 0; i < RACE_SLOTS && n < 30000; i++) {
+    int raw_count = race_store_count();
+    for (int i = 0; i < raw_count && n < 30000; i++) {
         race_hdr_t h;
         if (!race_store_info(i, &h)) continue;
         char sid[40], tid[40], rid[40], sha[65];
@@ -973,9 +974,10 @@ static esp_err_t h_api_sessions(httpd_req_t *req) {
     const int cap = 8192;
     char *b = (char *)heap_caps_malloc(cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!b) { httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "oom"); return ESP_FAIL; }
-    int n = snprintf(b, cap, "{\"count\":%d,\"sessions\":[", race_store_count());
+    int raw_count = race_store_count();
+    int n = snprintf(b, cap, "{\"count\":%d,\"sessions\":[", raw_count);
     bool first = true;
-    for (int i = 0; i < RACE_SLOTS && n < cap - 240; i++) {
+    for (int i = 0; i < raw_count && n < cap - 240; i++) {
         race_hdr_t h;
         if (!race_store_info(i, &h)) continue;
         char sid[40], tid[40], rid[40], sha[65];

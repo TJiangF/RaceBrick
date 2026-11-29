@@ -765,7 +765,8 @@ void app_migrate_records_once(void) {
     free(keep);
     g.nlog = log_store_load(g.log, HISTORY_RECORDS);
 
-    for (int slot = 0; slot < RACE_SLOTS; slot++) {
+    int raw_n = race_store_count();
+    for (int slot = 0; slot < raw_n; slot++) {
         race_hdr_t rh;
         if (!race_store_info(slot, &rh)) continue;
         if (rh.lap_count == 0 || rh.sample_count == 0) race_store_delete(slot);
@@ -793,7 +794,8 @@ void app_recover_logs_once(void) {
         return;
     }
     int made = 0;
-    for (int slot = 0; slot < RACE_SLOTS; slot++) {
+    int raw_n = race_store_count();
+    for (int slot = 0; slot < raw_n; slot++) {
         race_hdr_t rh;
         if (!race_store_info(slot, &rh) || rh.lap_count == 0) continue;
         int veh = recover_vehicle(rh.track_name, rh.lap_count);

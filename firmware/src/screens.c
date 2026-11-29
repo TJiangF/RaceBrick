@@ -1023,11 +1023,11 @@ static void render_flash(void) {
     flash_leg(160, 68, PAL.line, b, NULL);
 
     uint32_t track_total = (uint32_t)TSTORE_EXT_SLOTS * 4096u;
-    uint32_t sess_total = (uint32_t)RACE_SLOTS * RACE_SLOT_SIZE;
+    uint32_t sess_total = RACE_AREA_SIZE;
     uint32_t log_total = log_store_total_bytes();
     uint32_t etotal = track_total + sess_total + log_total;
     uint32_t track_used = (uint32_t)tstore_count() * 4096u;
-    uint32_t sess_used = (uint32_t)race_store_count() * RACE_SLOT_SIZE;
+    uint32_t sess_used = race_store_used_bytes();
     uint32_t log_used = log_store_used_bytes();
     uint32_t eused = track_used + sess_used + log_used;
     flash_seg_t eseg[3] = {
@@ -1048,7 +1048,7 @@ static void render_flash(void) {
     flash_leg(10, 116, PAL.green, b, c);
     flash_size(a, sizeof a, sess_total);
     snprintf(b, sizeof b, "SESSION %s", a);
-    snprintf(c, sizeof c, "%d/%d", race_store_count(), RACE_SLOTS);
+    snprintf(c, sizeof c, "%d/%d", race_store_count(), race_store_capacity());
     flash_leg(10, 132, PAL.cyan, b, c);
     flash_size(a, sizeof a, log_total);
     snprintf(b, sizeof b, "RACE LOG %s", a);
@@ -2086,11 +2086,10 @@ static void history_build_preview(int rec_idx, histrec_t *r) {
     int name_fallback = -1;
     double name_fallback_diff = 1e30;
     race_hdr_t name_fallback_h = {0};
-    int raw_n = 0;
-    for (int i = 0; i < RACE_SLOTS; i++) {
+    int raw_count = race_store_count();
+    for (int i = 0; i < raw_count; i++) {
         race_hdr_t hh;
         if (!race_store_info(i, &hh)) continue;
-        raw_n++;
         double diff = fabs((double)hh.duration_ms / 1000.0 - (double)r->duration);
         ESP_LOGI("hist", "raw %d '%s' %dL %.1fs diff=%.1fs", i, hh.track_name,
                  hh.lap_count, (double)hh.duration_ms / 1000.0, diff);
@@ -2120,7 +2119,7 @@ static void history_build_preview(int rec_idx, histrec_t *r) {
     }
     if (slot < 0) {
         ESP_LOGW("hist", "no raw session for log '%s' %dL %.1fs (%d raw)",
-                 r->trackName, r->lapCount, (double)r->duration, raw_n);
+                 r->trackName, r->lapCount, (double)r->duration, raw_count);
         return;
     }
     ESP_LOGI("hist", "preview raw slot=%d diff=%.2fs laps=%d", slot, best_diff, h.lap_count);

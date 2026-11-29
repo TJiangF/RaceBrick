@@ -227,7 +227,8 @@ typedef struct {
 
 static bool slot_referenced_by_session(int slot) {
     race_hdr_t h;
-    for (int i = 0; i < RACE_SLOTS; i++) {
+    int n = race_store_count();
+    for (int i = 0; i < n; i++) {
         if (race_store_info(i, &h) && h.track_slot == (uint16_t)slot) return true;
     }
     return false;

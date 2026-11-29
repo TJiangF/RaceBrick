@@ -102,7 +102,7 @@ void app_main(void) {
                      g.log[i].lapCount, (double)g.log[i].duration,
                      g.log[i].vehicle & 0x0F,
                      (g.log[i].vehicle & 0x100) ? "CCW" : "CW");
-        for (int i = 0; i < RACE_SLOTS; i++) {
+        for (int i = 0; i < raw_n; i++) {
             race_hdr_t rh;
             if (race_store_info(i, &rh))
                 ESP_LOGI("hist", "raw %d '%s' %dL %.1fs samples=%u", i,
