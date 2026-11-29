@@ -160,6 +160,12 @@
 #define TRACK_WIDTH_M  5.0f   /* default modelled track width, metres */
 #define START_LINE_WIDTH_M 10.0f
 #define START_LINE_HALF_M  (START_LINE_WIDTH_M * 0.5f)
+/* New Track: let a fresh GNSS receiver settle before learning the start line.
+ * The first few fixes can wander by several metres, which rotates the gate. */
+#define REC_START_WARMUP_MS      4000.0f
+#define REC_START_WARMUP_FIXES   40
+#define REC_START_MIN_TRAVEL_M   12.0f
+#define REC_START_HEADING_POINTS 14
 #define IMU_CALIB_MS        1500.0f
 #define IMU_STABLE_TILT     0.025f
 #define IMU_STABLE_GYRO     3.0f

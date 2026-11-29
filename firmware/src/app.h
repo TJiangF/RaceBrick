@@ -117,6 +117,11 @@ typedef struct {
     bool   rec_line_ok;
     float  rec_along_prev;
     bool   rec_armed;
+    int    rec_warm_fixes;      /* fresh fixes collected since New Track push */
+    float  rec_warm_t0;         /* g.now at New Track push */
+    double rec_warm_lat_sum;    /* stationary samples for a stable start origin */
+    double rec_warm_lon_sum;
+    int    rec_warm_pos_n;
     uint32_t rec_last_fix_seq;
     uint64_t rec_prev_fix_us;
     uint64_t rec_lap_start_us; /* GNSS time at the current lap start */

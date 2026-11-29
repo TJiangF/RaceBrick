@@ -1347,7 +1347,10 @@ static void render_record_track(void) {
 
     const char *hint;
     uint16_t hc;
-    if (g.rec_state == 1) { hint = "PUSH FINISH"; hc = PAL.yellow; }
+    if (g.rec_state == 1) {
+        hint = g.rec_line_ok ? "PUSH FINISH" : "STABILIZING";
+        hc = g.rec_line_ok ? PAL.yellow : PAL.orange;
+    }
     else if (gp->fix_type >= 2) { hint = "PUSH START"; hc = PAL.cyan; }
     else { hint = "WAIT 3D FIX"; hc = PAL.orange; }
     gfx_text(rx, 112, hint, hc, 1);
@@ -3289,6 +3292,8 @@ void screens_enter(scid_t id) {
     case SC_NEW_TRACK_MARK_START:
         g.rec_state = 0; app_rec_reset(); g.rec_has_ref = false;
         g.rec_line_ok = false; g.rec_armed = false; g.rec_along_prev = 0;
+        g.rec_warm_fixes = 0; g.rec_warm_t0 = 0;
+        g.rec_warm_lat_sum = 0; g.rec_warm_lon_sum = 0; g.rec_warm_pos_n = 0;
         g.rec_laps = 0; g.rec_last_lap = g.rec_best_lap = g.rec_delta = 0;
         g.rec_lap_time = 0;
         g.rec_last_fix_seq = 0; g.rec_prev_fix_us = 0; g.rec_lap_start_us = 0;
@@ -3464,6 +3469,7 @@ void screens_update(float dt) {
         /* New-track lap timing also follows GNSS fixes, not UI frames. */
         if (gp->fix_seq == g.rec_last_fix_seq) break;
         g.rec_last_fix_seq = gp->fix_seq;
+        g.rec_warm_fixes++;
         if (gp->fix_time_valid && !g.rec_lap_start_us) {
             g.rec_lap_start_us = gp->fix_time_us;
             g.rec_prev_fix_us = gp->fix_time_us;
@@ -3471,6 +3477,13 @@ void screens_update(float dt) {
         geo_ref_t r = { g.rec_lat0, g.rec_lon0 };
         float mx, my;
         geo_meters(&r, gp->lat, gp->lon, &mx, &my);
+        /* Accumulate the still/start samples only; this gives a stable
+         * origin instead of letting a wandering first fix move the gate. */
+        if (!g.rec_line_ok && g.rec_warm_pos_n < 200 && hypotf(mx, my) <= 5.0f) {
+            g.rec_warm_lat_sum += gp->lat;
+            g.rec_warm_lon_sum += gp->lon;
+            g.rec_warm_pos_n++;
+        }
         float d = hypotf(mx - g.rec_last.x, my - g.rec_last.y);
         if (d >= 2.0f) {
             g.rec_dist += d;
@@ -3481,11 +3494,62 @@ void screens_update(float dt) {
             int64_t elapsed = rec_gnss_delta(g.rec_lap_start_us, gp->fix_time_us);
             g.rec_lap_time = elapsed > 0 ? (float)elapsed / 1e6f : 0.0f;
         }
-        /* learn the start-line heading from the first few points */
-        if (!g.rec_line_ok && g.rec_n >= 6) {
-            float dx = g.rec_pts[5].x - g.rec_pts[0].x;
-            float dy = g.rec_pts[5].y - g.rec_pts[0].y;
-            if (hypotf(dx, dy) > 1.5f) { g.rec_hdg = atan2f(dy, dx); g.rec_line_ok = true; }
+        /* Wait for the receiver/warm-up before learning the start-line
+         * orientation. The old 5th-point heading was easily rotated by the
+         * first few drifting fixes, so the return gate often missed. */
+        if (!g.rec_line_ok &&
+            g.rec_warm_fixes >= REC_START_WARMUP_FIXES &&
+            g.now - g.rec_warm_t0 >= REC_START_WARMUP_MS &&
+            g.rec_dist >= REC_START_MIN_TRAVEL_M &&
+            g.rec_n >= 5) {
+            /* Rebase the early points onto the averaged start position. */
+            if (g.rec_warm_pos_n >= 8) {
+                double nlat = g.rec_warm_lat_sum / g.rec_warm_pos_n;
+                double nlon = g.rec_warm_lon_sum / g.rec_warm_pos_n;
+                geo_ref_t oldr = { g.rec_lat0, g.rec_lon0 };
+                geo_ref_t newr = { nlat, nlon };
+                for (int i = 0; i < g.rec_n; i++) {
+                    double la, lo;
+                    float nx, ny;
+                    geo_from_meters(&oldr, g.rec_pts[i].x, g.rec_pts[i].y, &la, &lo);
+                    geo_meters(&newr, la, lo, &nx, &ny);
+                    g.rec_pts[i] = (pt_t){nx, ny};
+                }
+                g.rec_lat0 = nlat;
+                g.rec_lon0 = nlon;
+                g.rec_last = g.rec_pts[g.rec_n - 1];
+                geo_meters(&newr, gp->lat, gp->lon, &mx, &my);
+            }
+            int a = 2;
+            int b = g.rec_n - 1;
+            if (b > REC_START_HEADING_POINTS) b = REC_START_HEADING_POINTS;
+            if (b > a) {
+                /* Principal direction of the early trajectory, with the
+                 * forward sign taken from the first-to-last displacement. */
+                double sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0;
+                int count = b - a + 1;
+                for (int i = a; i <= b; i++) {
+                    sx += g.rec_pts[i].x;
+                    sy += g.rec_pts[i].y;
+                }
+                double mx = sx / count, my = sy / count;
+                for (int i = a; i <= b; i++) {
+                    double dx = g.rec_pts[i].x - mx;
+                    double dy = g.rec_pts[i].y - my;
+                    sxx += dx * dx; syy += dy * dy; sxy += dx * dy;
+                }
+                float hdg = 0.5f * atan2f((float)(2.0 * sxy),
+                                          (float)(sxx - syy));
+                float vx = cosf(hdg), vy = sinf(hdg);
+                float fx = g.rec_pts[b].x - g.rec_pts[a].x;
+                float fy = g.rec_pts[b].y - g.rec_pts[a].y;
+                if (vx * fx + vy * fy < 0.0f) { vx = -vx; vy = -vy; }
+                if (hypotf(fx, fy) > 4.0f) {
+                    g.rec_hdg = atan2f(vy, vx);
+                    g.rec_line_ok = true;
+                    g.rec_along_prev = 0.0f;
+                }
+            }
         }
         if (!g.rec_line_ok) break;
         float h = g.rec_hdg;
@@ -4231,10 +4295,12 @@ void screens_handle(const event_t *ev) {
                 if (!app_rec_reserve(REC_INITIAL)) { app_toast("REC BUFFER OOM"); return; }
                 g.rec_state = 1; g.rec_has_ref = false;
                 g.rec_line_ok = false; g.rec_armed = false; g.rec_along_prev = 0;
+                g.rec_warm_fixes = 0; g.rec_warm_t0 = g.now;
+                g.rec_warm_lat_sum = 0; g.rec_warm_lon_sum = 0; g.rec_warm_pos_n = 0;
                 g.rec_laps = 0; g.rec_last_lap = g.rec_best_lap = g.rec_delta = 0;
                 g.rec_lap_time = 0;
                 g.rec_last_fix_seq = 0; g.rec_prev_fix_us = 0; g.rec_lap_start_us = 0;
-                app_toast("RECORDING");
+                app_toast("RECORDING - STABILIZING");
             } else {
                 if (g.rec_lap_n == 0) {
                     if (g.rec_n < 20 || g.rec_dist < 20.0f) {
@@ -4725,7 +4791,12 @@ void screens_chrome(void) {
     case SC_NEW_TRACK_MARK_START:
         if (g.rec_state == 1) {
             char tb[24]; u_fmt_time(tb, sizeof tb, g.rec_lap_time);
-            snprintf(g.status, sizeof g.status, "REC LAP %d  %s  %.0f M", g.rec_laps + 1, tb, g.rec_dist);
+            if (!g.rec_line_ok)
+                snprintf(g.status, sizeof g.status, "REC STABILIZING  %d/%d  %.0f M",
+                         g.rec_warm_fixes, REC_START_WARMUP_FIXES, g.rec_dist);
+            else
+                snprintf(g.status, sizeof g.status, "REC LAP %d  %s  %.0f M",
+                         g.rec_laps + 1, tb, g.rec_dist);
         } else snprintf(g.status, sizeof g.status, gps_get()->fix_type >= 2 ? "NEW TRACK - PUSH AT START" : "NEW TRACK - WAIT 3D FIX");
         break;
     case SC_RACING:
