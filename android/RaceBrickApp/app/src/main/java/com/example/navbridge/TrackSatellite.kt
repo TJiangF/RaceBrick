@@ -24,7 +24,11 @@ object TrackSatelliteApi {
     private const val GEO_R = 6378137.0
     private val seq = AtomicInteger(1)
 
-    fun load(detail: TrackDetail, network: Network? = null): TrackSatellite? {
+    fun load(
+        detail: TrackDetail,
+        network: Network? = null,
+        source: SatelliteSource = SatelliteSource.TIANDITU,
+    ): TrackSatellite? {
         val geo = detail.geoRef ?: return null
         val pts = detail.points.firstOrNull()?.points ?: return null
         if (pts.size < 2 || geo.nscale <= 1e-9) return null
@@ -56,8 +60,17 @@ object TrackSatelliteApi {
             .put("height", SIZE)
             .put("zoom", 1.0)
             .put("format", "pal16")
-            .put("mode", "satellite")
             .put("coord", "wgs84")
+            .apply {
+                if (source == SatelliteSource.TIANDITU) {
+                    put("mode", "auto")
+                    put("layer", "tdt_satellite")
+                    put("process", false)
+                    put("style", "original")
+                } else {
+                    put("mode", "satellite")
+                }
+            }
             .toString()
             .toByteArray(Charsets.UTF_8)
 

@@ -7,4 +7,6 @@ bool track_img_save(int track_slot, const uint8_t *pal16, int len,
 bool track_img_clear(int track_slot);
 bool track_img_get(int track_slot, const uint16_t **pixels, int *w, int *h,
                    float *x0, float *y0, float *x1, float *y1);
+bool track_img_info(int track_slot, int *w, int *h,
+                    float *x0, float *y0, float *x1, float *y1);
 void track_img_invalidate(void);

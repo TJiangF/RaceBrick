@@ -98,6 +98,7 @@ class RaceActivity : LocalizedActivity() {
     private var lastPromptedIp: String? = null
     private var cloudSyncRunning = false
     private var satelliteUploadRunning = false
+    private val satelliteUploadQueue = java.util.ArrayDeque<SatelliteJob>()
     private var autoSyncUid: String? = null
     private var forceLocalSync = false
     private val analysisPalette = intArrayOf(
@@ -113,6 +114,13 @@ class RaceActivity : LocalizedActivity() {
             hotspotHandler.postDelayed(this, 10_000)
         }
     }
+
+    private data class SatelliteJob(
+        val track: RaceTrack,
+        val satellite: TrackSatellite,
+        val base: String,
+        val manual: Boolean,
+    )
 
     private data class LoadedData(
         val tracks: List<RaceTrack>,
@@ -722,7 +730,7 @@ class RaceActivity : LocalizedActivity() {
                 if (gen != generation) return@execute
                 val detail = details[track.id] ?: continue
                 val sat = runCatching {
-                    TrackSatelliteApi.load(detail, internetNetwork)
+                    TrackSatelliteApi.load(detail, internetNetwork, SatelliteSource.current(this))
                 }.onFailure {
                     if (error == null) error = it.message ?: "卫星图请求失败"
                 }.getOrNull()
@@ -1927,19 +1935,11 @@ class RaceActivity : LocalizedActivity() {
                             }
                         }
                         if (sat != null && newId != t.id) {
-                            satelliteUploadWorker.execute {
-                                runCatching {
-                                    RaceApi.transferBusy(b, true)
-                                    try {
-                                        RaceApi.uploadTrackImage(
-                                            b, newId, sat.pal16,
-                                            sat.bounds.left, sat.bounds.top,
-                                            sat.bounds.right, sat.bounds.bottom,
-                                        )
-                                    } finally {
-                                        RaceApi.transferBusy(b, false)
-                                    }
-                                }
+                            main.post {
+                                enqueueSatelliteJobs(
+                                    listOf(SatelliteJob(t.copy(id = newId), sat, b, true)),
+                                    manual = true,
+                                )
                             }
                         }
                         result
@@ -2046,31 +2046,14 @@ class RaceActivity : LocalizedActivity() {
             toast("没有可同步的卫星图")
             return
         }
-        val b = base()
-        status("正在同步卫星图到设备…")
-        worker.execute {
-            runCatching {
-                RaceApi.transferBusy(b, true)
-                try {
-                    RaceApi.uploadTrackImage(
-                        b, t.id, satellite.pal16,
-                        satellite.bounds.left, satellite.bounds.top,
-                        satellite.bounds.right, satellite.bounds.bottom,
-                    )
-                } finally {
-                    RaceApi.transferBusy(b, false)
-                }
-            }.onSuccess {
-                val uid = discoveredDevice?.uid ?: LocalCache.uid(this) ?: "manual"
-                SatelliteUploadCache.markUploaded(this, uid, t.id, satellite)
-                main.post {
-                    status("卫星图已同步到设备")
-                    toast("卫星图已同步：${t.name}")
-                }
-            }.onFailure { e ->
-                main.post { fail("同步失败：${e.message}") }
-            }
+        if (t.id < 0) {
+            toast("本地赛道没有设备槽位，请先恢复到设备")
+            return
         }
+        enqueueSatelliteJobs(
+            listOf(SatelliteJob(t, satellite, discoveredDevice?.baseUrl ?: base(), true)),
+            manual = true,
+        )
     }
 
     private fun confirmDeleteTrack(t: RaceTrack) {
@@ -2740,14 +2723,17 @@ class RaceActivity : LocalizedActivity() {
     }
 
     private fun uploadAllSatellites(manual: Boolean) {
-        if (satelliteUploadRunning) return
-        val jobs = ArrayList<Pair<RaceTrack, TrackSatellite>>()
+        // Automatic retries must not pile duplicate jobs behind a running
+        // manual/automatic batch. Manual requests are allowed to queue.
+        if (!manual && satelliteUploadRunning) return
+        val jobs = ArrayList<SatelliteJob>()
         val uid = discoveredDevice?.uid ?: LocalCache.uid(this) ?: "manual"
+        val b = discoveredDevice?.baseUrl ?: base()
         for (t in tracks) {
             if (t.id < 0) continue
             val sat = satelliteCache[t.id] ?: continue
             if (manual || SatelliteUploadCache.needsUpload(this, uid, t.id, sat)) {
-                jobs += t to sat
+                jobs += SatelliteJob(t, sat, b, manual)
             }
         }
         if (jobs.isEmpty()) {
@@ -2758,35 +2744,76 @@ class RaceActivity : LocalizedActivity() {
             toast("请先连接设备热点")
             return
         }
-        val b = discoveredDevice?.baseUrl ?: base()
+        enqueueSatelliteJobs(jobs, manual)
+    }
+
+    /** All uploads share one queue/worker: automatic and manual sync cannot
+     *  interleave flash writes or send competing transfer-begin/end requests. */
+    private fun enqueueSatelliteJobs(jobs: List<SatelliteJob>, manual: Boolean) {
+        if (jobs.isEmpty()) return
+        synchronized(satelliteUploadQueue) { satelliteUploadQueue.addAll(jobs) }
+        if (satelliteUploadRunning) {
+            if (manual) {
+                status("卫星图同步任务已加入队列…")
+                toast("正在同步，任务已排队")
+            }
+            return
+        }
         satelliteUploadRunning = true
         if (manual) status("正在上传 ${jobs.size} 张卫星图…")
-        satelliteUploadWorker.execute {
-            var done = 0
-            var failed = 0
-            runCatching { RaceApi.transferBusy(b, true) }
-            for ((t, sat) in jobs) {
+        satelliteUploadWorker.execute { runSatelliteUploadQueue() }
+    }
+
+    private fun runSatelliteUploadQueue() {
+        var done = 0
+        var failed = 0
+        var anyManual = false
+        var activeBase: String? = null
+        try {
+            while (true) {
+                val job = synchronized(satelliteUploadQueue) {
+                    satelliteUploadQueue.pollFirst()
+                } ?: break
+                anyManual = anyManual || job.manual
+                if (job.base.isBlank()) {
+                    failed++
+                    continue
+                }
+                if (activeBase != job.base) {
+                    if (activeBase != null) runCatching { RaceApi.transferBusy(activeBase!!, false) }
+                    runCatching { RaceApi.transferBusy(job.base, true) }
+                    activeBase = job.base
+                }
+                if (job.manual) {
+                    main.post { status("正在同步卫星图：${job.track.name}…") }
+                }
                 runCatching {
-                    RaceApi.transferBusy(b, true)
                     RaceApi.uploadTrackImage(
-                        b, t.id, sat.pal16,
-                        sat.bounds.left, sat.bounds.top,
-                        sat.bounds.right, sat.bounds.bottom,
+                        job.base, job.track.id, job.satellite.pal16,
+                        job.satellite.bounds.left, job.satellite.bounds.top,
+                        job.satellite.bounds.right, job.satellite.bounds.bottom,
                     )
                 }.onSuccess {
-                    SatelliteUploadCache.markUploaded(this, uid, t.id, sat)
+                    val uid = discoveredDevice?.uid ?: LocalCache.uid(this) ?: "manual"
+                    SatelliteUploadCache.markUploaded(this, uid, job.track.id, job.satellite)
                     done++
-                    main.post {
-                        if (manual) status("正在上传卫星图 $done/${jobs.size}…")
-                    }
                 }.onFailure {
                     failed++
                 }
+                if (job.manual) {
+                    main.post { status("卫星图同步：成功 $done，失败 $failed") }
+                }
             }
-            runCatching { RaceApi.transferBusy(b, false) }
+        } finally {
+            activeBase?.let { runCatching { RaceApi.transferBusy(it, false) } }
             main.post {
                 satelliteUploadRunning = false
-                if (manual) {
+                val pending = synchronized(satelliteUploadQueue) { satelliteUploadQueue.isNotEmpty() }
+                if (pending) {
+                    satelliteUploadRunning = true
+                    satelliteUploadWorker.execute { runSatelliteUploadQueue() }
+                }
+                if (anyManual) {
                     if (failed == 0) {
                         toast("卫星图已全部同步到设备")
                         status("卫星图同步完成：$done 张")

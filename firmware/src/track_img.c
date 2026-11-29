@@ -156,7 +156,16 @@ bool track_img_save(int track_slot, const uint8_t *pal16, int len,
     int pc = pal16[4] | (pal16[5] << 8);
     if (w <= 0 || h <= 0 || w > SAT_MAX_W || h > SAT_MAX_H ||
         w * h > SAT_MAX_PIXELS || pc <= 0 || pc > 16) return false;
-    int slot = find_slot(track_slot, true);
+    int old_slot = find_slot(track_slot, false);
+    int slot = -1;
+    /* Prefer a spare slot and publish its header last. A failed/interrupted
+     * upload must not erase the image that is already on screen. */
+    for (int i = 0; i < SAT_SLOTS; i++) {
+        if (i == old_slot) continue;
+        sat_hdr_t probe;
+        if (!read_hdr(i, &probe)) { slot = i; break; }
+    }
+    if (slot < 0) slot = old_slot;
     if (slot < 0) {
         ESP_LOGW(TAG, "satellite store full");
         return false;
@@ -172,18 +181,38 @@ bool track_img_save(int track_slot, const uint8_t *pal16, int len,
     hd.x0 = x0; hd.y0 = y0; hd.x1 = x1; hd.y1 = y1;
     hd.hash = fnv(pal16, len);
     esp_err_t e = esp_partition_erase_range(p, slot_off(slot), SAT_SLOT_SIZE);
-    if (e == ESP_OK)
-        e = esp_partition_write(p, slot_off(slot), &hd, sizeof(hd));
+    /* Data first, header last: a valid header always describes complete data. */
     if (e == ESP_OK)
         e = esp_partition_write(p, slot_off(slot) + SAT_HDR_BYTES, pal16, len);
+    if (e == ESP_OK)
+        e = esp_partition_write(p, slot_off(slot), &hd, sizeof(hd));
     if (e != ESP_OK) {
         ESP_LOGE(TAG, "save slot=%d failed: %s", slot, esp_err_to_name(e));
         return false;
     }
+    if (old_slot >= 0 && old_slot != slot) {
+        e = esp_partition_erase_range(p, slot_off(old_slot), SAT_SLOT_SIZE);
+        if (e != ESP_OK)
+            ESP_LOGW(TAG, "remove old slot=%d failed: %s", old_slot, esp_err_to_name(e));
+    }
     if (s_img_slot == track_slot) track_img_invalidate();
-    ESP_LOGI(TAG, "saved track=%d slot=%d %dx%d len=%d bounds %.3f %.3f %.3f %.3f",
-             track_slot, slot, w, h, len, (double)x0, (double)y0,
+    ESP_LOGI(TAG, "saved track=%d slot=%d old=%d %dx%d len=%d bounds %.3f %.3f %.3f %.3f",
+             track_slot, slot, old_slot, w, h, len, (double)x0, (double)y0,
              (double)x1, (double)y1);
+    return true;
+}
+
+bool track_img_info(int track_slot, int *w, int *h,
+                    float *x0, float *y0, float *x1, float *y1) {
+    int slot = find_slot(track_slot, false);
+    sat_hdr_t hd;
+    if (slot < 0 || !read_hdr(slot, &hd)) return false;
+    if (w) *w = hd.w;
+    if (h) *h = hd.h;
+    if (x0) *x0 = hd.x0;
+    if (y0) *y0 = hd.y0;
+    if (x1) *x1 = hd.x1;
+    if (y1) *y1 = hd.y1;
     return true;
 }
 

@@ -840,6 +840,7 @@ static esp_err_t h_api_track(httpd_req_t *req) {
     }
     if (req->method == HTTP_DELETE) {
         bool ok = id >= 0 && tstore_delete(id);
+        if (ok) track_img_clear(id);
         httpd_resp_set_type(req, "application/json");
         return httpd_resp_send(req, ok ? "{\"ok\":1}" : "{\"ok\":0}", HTTPD_RESP_USE_STRLEN);
     }
@@ -1616,6 +1617,24 @@ static esp_err_t h_api_track_image(httpd_req_t *req) {
     return httpd_resp_send(req, ok ? "{\"ok\":1}" : "{\"ok\":0}", HTTPD_RESP_USE_STRLEN);
 }
 
+static esp_err_t h_api_track_image_info(httpd_req_t *req) {
+    int id = query_int(req, "id", -1);
+    int w = 0, h = 0;
+    float x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    bool ok = id >= 0 && track_img_info(id, &w, &h, &x0, &y0, &x1, &y1);
+    char resp[192];
+    if (ok) {
+        snprintf(resp, sizeof resp,
+                 "{\"ok\":1,\"w\":%d,\"h\":%d,"
+                 "\"x0\":%.6f,\"y0\":%.6f,\"x1\":%.6f,\"y1\":%.6f}",
+                 w, h, (double)x0, (double)y0, (double)x1, (double)y1);
+    } else {
+        snprintf(resp, sizeof resp, "{\"ok\":0}");
+    }
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_send(req, resp, HTTPD_RESP_USE_STRLEN);
+}
+
 static void start_httpd(void) {
     if (s_httpd) return;
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
@@ -1649,6 +1668,7 @@ static void start_httpd(void) {
     httpd_uri_t u25 = { .uri = "/api/session/traces", .method = HTTP_GET, .handler = h_api_session_traces };
     httpd_uri_t u26 = { .uri = "/api/track/image", .method = HTTP_POST, .handler = h_api_track_image };
     httpd_uri_t u30 = { .uri = "/api/track/import", .method = HTTP_POST, .handler = h_api_track_import };
+    httpd_uri_t u31 = { .uri = "/api/track/image", .method = HTTP_GET, .handler = h_api_track_image_info };
     httpd_uri_t u27 = { .uri = "/api/v2/manifest", .method = HTTP_GET, .handler = h_api_v2_manifest };
     httpd_uri_t u28 = { .uri = "/api/session/chunk", .method = HTTP_GET, .handler = h_api_session_chunk };
     httpd_uri_t u29 = { .uri = "/api/transfer", .method = HTTP_POST, .handler = h_api_transfer };
@@ -1682,6 +1702,7 @@ static void start_httpd(void) {
     httpd_register_uri_handler(s_httpd, &u28);
     httpd_register_uri_handler(s_httpd, &u29);
     httpd_register_uri_handler(s_httpd, &u30);
+    httpd_register_uri_handler(s_httpd, &u31);
 }
 
 void netcfg_start_ap(void) {
