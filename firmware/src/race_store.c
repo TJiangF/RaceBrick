@@ -46,6 +46,8 @@ static uint32_t s_lap_last[RACE_LAPS];
 static uint32_t s_offsets[RAW_MAX_RECORDS];
 static int s_count;
 static uint32_t s_used_end;
+static int s_hdr_cache_slot = -1;
+static race_hdr_t s_hdr_cache;
 
 _Static_assert(sizeof(race_hdr_t) <= RAW_HDR_SIZE, "race header too large");
 _Static_assert(sizeof(race_sample_t) == RACE_SAMPLE_SIZE, "race sample must be 16 bytes");
@@ -95,6 +97,7 @@ static bool write_hdr_at(uint32_t off, race_hdr_t *h) {
     h->ver = 3;
     h->valid = 1;
     h->hash2 = hdr_hash2(h);
+    s_hdr_cache_slot = -1;
     if (!ext_flash_erase_sector(off)) return false;
     return ext_flash_write(off, h, sizeof(*h));
 }
@@ -476,6 +479,21 @@ void race_store_hash_migrate(void) {
     raw_init();
 }
 
+static bool hdr_cached(int slot, race_hdr_t *out) {
+    if (!out || slot < 0 || slot >= s_count) return false;
+    if (slot == s_hdr_cache_slot) {
+        *out = s_hdr_cache;
+        return true;
+    }
+    if (!read_hdr_at(s_offsets[slot], &s_hdr_cache)) {
+        s_hdr_cache_slot = -1;
+        return false;
+    }
+    s_hdr_cache_slot = slot;
+    *out = s_hdr_cache;
+    return true;
+}
+
 int race_store_count(void) {
     raw_init();
     return s_count;
@@ -491,8 +509,8 @@ int race_store_capacity(void) {
 }
 
 bool race_store_info(int slot, race_hdr_t *out) {
-    if (!raw_init() || !out || slot < 0 || slot >= s_count) return false;
-    return read_hdr_at(s_offsets[slot], out);
+    if (!raw_init()) return false;
+    return hdr_cached(slot, out);
 }
 
 bool race_store_begin(int track_slot, const char *track_name, int mode,
@@ -510,6 +528,7 @@ bool race_store_begin(int track_slot, const char *track_name, int mode,
         ESP_LOGW(TAG, "raw area full");
         return false;
     }
+    s_hdr_cache_slot = -1;
     memset(&s_hdr, 0, sizeof(s_hdr));
     s_hdr.magic = RACE_MAGIC;
     s_hdr.ver = 3;
@@ -691,9 +710,9 @@ void race_store_abort(void) {
 
 bool race_store_read_sample_v2(int slot, int index, race_sample_v2_t *out) {
     race_hdr_t h;
-    if (!out || !raw_init() || slot < 0 || slot >= s_count) return false;
+    if (!out || !raw_init() || !hdr_cached(slot, &h) ||
+        index < 0 || (uint32_t)index >= h.sample_count) return false;
     uint32_t off = s_offsets[slot];
-    if (!read_hdr_at(off, &h) || index < 0 || (uint32_t)index >= h.sample_count) return false;
     int ss = sample_size_of(&h);
     if (ss == RACE_SAMPLE_V2_SIZE) {
         return ext_flash_read(off + RAW_HDR_SIZE +
@@ -752,6 +771,7 @@ bool race_store_delete(int slot) {
     if (!ext_flash_erase_sector(off) || !ext_flash_write(off, &h, sizeof(h))) return false;
     for (int i = slot; i + 1 < s_count; i++) s_offsets[i] = s_offsets[i + 1];
     s_count--;
+    s_hdr_cache_slot = -1;
     return true;
 }
 
