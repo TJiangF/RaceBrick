@@ -306,6 +306,144 @@ static bool migrate_legacy(void) {
     return true;
 }
 
+typedef struct {
+    race_hdr_t h;
+    uint8_t *data;
+    uint32_t bytes;
+} upgrade_rec_t;
+
+/* Normalise every persisted sample to the 20-byte v2 stream. The old 16-byte
+ * format has no accuracy/satellite/fix-type fields; fill those with unknown
+ * values while preserving time, position, speed, lap and validity flag. */
+static bool upgrade_samples_to_v2(void) {
+    bool needed = false;
+    for (int i = 0; i < s_count; i++) {
+        race_hdr_t h;
+        if (read_hdr_at(s_offsets[i], &h) && sample_size_of(&h) != RACE_SAMPLE_V2_SIZE) {
+            needed = true;
+            break;
+        }
+    }
+    if (!needed) return true;
+
+    upgrade_rec_t *recs = (upgrade_rec_t *)calloc((size_t)s_count, sizeof(*recs));
+    if (!recs) { ESP_LOGE(TAG, "v2 upgrade OOM recs"); return false; }
+    for (int i = 0; i < s_count; i++) {
+        uint32_t off = s_offsets[i];
+        race_hdr_t h;
+        if (!read_hdr_at(off, &h)) continue;
+        int ss = sample_size_of(&h);
+        uint32_t old_bytes = h.sample_count * (uint32_t)ss;
+        uint8_t *old_data = NULL;
+        if (old_bytes) {
+            old_data = (uint8_t *)heap_caps_malloc(old_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (!old_data) {
+                ESP_LOGE(TAG, "v2 upgrade OOM data %d", i);
+                for (int k = 0; k < i; k++) free(recs[k].data);
+                free(recs);
+                return false;
+            }
+            for (uint32_t done = 0; done < old_bytes; ) {
+                uint32_t chunk = old_bytes - done;
+                if (chunk > RAW_HDR_SIZE) chunk = RAW_HDR_SIZE;
+                if (!ext_flash_read(off + RAW_HDR_SIZE + done, old_data + done, (int)chunk)) {
+                    ESP_LOGE(TAG, "v2 upgrade read failed %d", i);
+                    free(old_data);
+                    for (int k = 0; k < i; k++) free(recs[k].data);
+                    free(recs);
+                    return false;
+                }
+                done += chunk;
+            }
+        }
+        if (ss == RACE_SAMPLE_V2_SIZE) {
+            recs[i].data = old_data;
+            recs[i].bytes = old_bytes;
+        } else {
+            uint32_t new_bytes = h.sample_count * RACE_SAMPLE_V2_SIZE;
+            uint8_t *new_data = new_bytes
+                ? (uint8_t *)heap_caps_malloc(new_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
+                : NULL;
+            if (new_bytes && !new_data) {
+                ESP_LOGE(TAG, "v2 upgrade OOM convert %d", i);
+                free(old_data);
+                for (int k = 0; k < i; k++) free(recs[k].data);
+                free(recs);
+                return false;
+            }
+            for (uint32_t j = 0; j < h.sample_count; j++) {
+                race_sample_t o;
+                race_sample_v2_t v;
+                memcpy(&o, old_data + j * RACE_SAMPLE_SIZE, sizeof(o));
+                memset(&v, 0, sizeof(v));
+                v.t_ms = o.t_ms;
+                v.lat_e7 = o.lat_e7;
+                v.lon_e7 = o.lon_e7;
+                v.speed10 = o.speed10;
+                v.accuracy_cm = 0xFFFFu;
+                v.sats = 0;
+                v.fix_type = (o.flags & 1u) ? 2u : 0u;
+                v.lap = o.lap;
+                v.flags = o.flags;
+                memcpy(new_data + j * RACE_SAMPLE_V2_SIZE, &v, sizeof(v));
+            }
+            free(old_data);
+            recs[i].data = new_data;
+            recs[i].bytes = new_bytes;
+        }
+        recs[i].h = h;
+        recs[i].h.sample_size = RACE_SAMPLE_V2_SIZE;
+        recs[i].h.ver = 3;
+        recs[i].h.valid = 1;
+    }
+
+    uint32_t off = RAW_REC_BASE;
+    int kept = 0;
+    for (int i = 0; i < s_count; i++) {
+        uint32_t span = RAW_HDR_SIZE + align4k(recs[i].bytes);
+        if (off + span > RAW_AREA_END) {
+            ESP_LOGE(TAG, "v2 upgrade does not fit");
+            for (int k = 0; k < s_count; k++) free(recs[k].data);
+            free(recs);
+            return false;
+        }
+        for (uint32_t p = off; p < off + span; p += RAW_HDR_SIZE) {
+            if (!ext_flash_erase_sector(p)) {
+                for (int k = 0; k < s_count; k++) free(recs[k].data);
+                free(recs);
+                return false;
+            }
+        }
+        if (recs[i].bytes &&
+            !ext_flash_write(off + RAW_HDR_SIZE, recs[i].data, recs[i].bytes)) {
+            for (int k = 0; k < s_count; k++) free(recs[k].data);
+            free(recs);
+            return false;
+        }
+        uint8_t dh[32];
+        if (!hash_bytes(&recs[i].h, recs[i].data, recs[i].bytes, dh)) {
+            for (int k = 0; k < s_count; k++) free(recs[k].data);
+            free(recs);
+            return false;
+        }
+        memcpy(recs[i].h.data_hash, dh, sizeof(dh));
+        if (!write_hdr_at(off, &recs[i].h)) {
+            for (int k = 0; k < s_count; k++) free(recs[k].data);
+            free(recs);
+            return false;
+        }
+        s_offsets[kept++] = off;
+        off += span;
+    }
+    s_count = kept;
+    s_used_end = off;
+    for (int i = 0; i < s_count; i++) free(recs[i].data);
+    free(recs);
+    if (!super_write()) return false;
+    ESP_LOGI(TAG, "upgraded raw samples to 20-byte v2 format");
+    return true;
+}
+
 static bool raw_init(void) {
     if (s_ready) return true;
     raw_super_t s;
@@ -316,6 +454,7 @@ static bool raw_init(void) {
             return false;
         }
         s_ready = true;
+        upgrade_samples_to_v2();
         ESP_LOGI(TAG, "packed raw: %d sessions, %u bytes used",
                  s_count, (unsigned)(s_used_end - RACE_BASE));
         return true;
@@ -325,6 +464,7 @@ static bool raw_init(void) {
         return false;
     }
     s_ready = true;
+    upgrade_samples_to_v2();
     return true;
 }
 
