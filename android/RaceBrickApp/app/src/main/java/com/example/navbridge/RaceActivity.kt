@@ -1048,16 +1048,21 @@ class RaceActivity : LocalizedActivity() {
         }
         val b = base()
         status("正在读取 Race Log 轨迹…")
+        showBusy("正在加载 Race Log", "正在读取最佳圈轨迹…")
         worker.execute {
             runCatching { RaceApi.logDetail(b, l.index) }
                 .onSuccess { d -> main.post {
+                    hideBusy()
                     if (!isFinishing) {
                         val dialog = buildLogDetailDialog(d)
                         dialog.show()
                         Lang.localizeDialog(dialog)
                     }
                 } }
-                .onFailure { e -> main.post { fail("读取 Race Log 失败：${e.message}") } }
+                .onFailure { e -> main.post {
+                    hideBusy()
+                    fail("读取 Race Log 失败：${e.message}")
+                } }
         }
     }
 
@@ -1497,6 +1502,7 @@ class RaceActivity : LocalizedActivity() {
             return
         }
         status("正在读取 Race Log 详情…")
+        showBusy("正在加载 Race Log", "正在读取圈速和轨迹…")
         val b = base()
         worker.execute {
             runCatching {
@@ -1507,6 +1513,7 @@ class RaceActivity : LocalizedActivity() {
                 Triple(s, laps, traces)
             }.onSuccess { (s, laps, traces) ->
                 main.post {
+                    hideBusy()
                     if (!isFinishing) {
                         val fixedTraces = correctTraceSpeeds(traces, laps)
                         val fixedLaps = laps.ifEmpty { localLapDetails(s, fixedTraces) }
@@ -1515,7 +1522,10 @@ class RaceActivity : LocalizedActivity() {
                         Lang.localizeDialog(dialog)
                     }
                 }
-            }.onFailure { e -> main.post { fail("读取详情失败：${e.message}") } }
+            }.onFailure { e -> main.post {
+                hideBusy()
+                fail("读取详情失败：${e.message}")
+            } }
         }
     }
 

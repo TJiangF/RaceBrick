@@ -2068,6 +2068,7 @@ static int s_hist_prev_n[8];
 static int s_hist_prev_laps;
 static int s_hist_prev_rec = -1;
 static bool s_hist_prev_raw;
+static bool s_hist_loading;
 static uint8_t s_hist_mask;
 
 static void history_build_preview(int rec_idx, histrec_t *r) {
@@ -2171,6 +2172,19 @@ static void history_build_preview(int rec_idx, histrec_t *r) {
     free(tr);
 }
 
+static void render_history_loading(void) {
+    gfx_fill(0, 0, CW, CH, PAL.stage);
+    gfx_text(6, 2, "RACE LOG", PAL.cyan, 1);
+    gfx_text_center(CW / 2, 88, "LOADING RAW TRACE", PAL.white, 1);
+    int dots = ((int)(g.now / 350)) & 3;
+    char d[5] = {'.', '.', '.', 0, 0};
+    d[dots] = 0;
+    gfx_text_center(CW / 2, 108, d, PAL.cyan, 2);
+    gfx_text_center(CW / 2, 140, "READING RECORDED LAPS", PAL.dim, 1);
+    gfx_text_center(CW / 2, 156, "PLEASE WAIT", PAL.orange, 1);
+    gfx_text_center(CW / 2, HINT_Y, "BACK CANCEL", PAL.dim, 0);
+}
+
 static void render_history_detail(void) {
     char b[40];
     gfx_fill(0, 0, CW, CH, PAL.stage);
@@ -2179,7 +2193,6 @@ static void render_history_detail(void) {
     int fit = -1;
     if (r) {
         s_map.track = find_track_by_name(r->trackName);
-        history_build_preview(g.hist_rec, r);
         if (s_hist_prev_laps > 0) {
             for (int i = 0; i < s_hist_prev_laps; i++)
                 if ((s_hist_mask & (1u << i)) && s_hist_prev_n[i] >= 2) { fit = i; break; }
@@ -3234,7 +3247,10 @@ void screens_render(void) {
     case SC_TRACK_NAMING: render_naming(); break;
     case SC_TRACK_LIST: render_track_list(); break;
     case SC_HISTORY: render_history(); break;
-    case SC_HISTORY_DETAIL: render_history_detail(); break;
+    case SC_HISTORY_DETAIL:
+        if (s_hist_loading) render_history_loading();
+        else render_history_detail();
+        break;
     case SC_GPS_DEBUG: render_gps_debug(); break;
     case SC_BTN_DEBUG: render_btn_debug(); break;
     case SC_LOCATION: render_location(); break;
@@ -3373,6 +3389,7 @@ void screens_enter(scid_t id) {
     case SC_HISTORY_DETAIL:
         g.sel = 0;
         s_hist_prev_rec = -1;
+        s_hist_loading = true;
         s_hist_mask = 0xFF;
         if (g.hist_rec >= 0 && g.hist_rec < g.nlog) {
             histrec_t *r = &g.log[g.hist_rec];
@@ -3659,6 +3676,14 @@ void screens_update(float dt) {
         }
         break;
     case SC_LAP_SELECT:
+        break;
+    case SC_HISTORY_DETAIL:
+        if (s_hist_loading && g.screenT >= 0.12f) {
+            histrec_t *r = (g.hist_rec >= 0 && g.hist_rec < g.nlog)
+                ? &g.log[g.hist_rec] : NULL;
+            history_build_preview(g.hist_rec, r);
+            s_hist_loading = false;
+        }
         break;
     case SC_GPS_DEBUG:
         gps_poll();
