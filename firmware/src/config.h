@@ -164,7 +164,7 @@
  * The first few fixes can wander by several metres, which rotates the gate. */
 #define REC_START_WARMUP_MS      4000.0f
 #define REC_START_WARMUP_FIXES   40
-#define REC_START_MIN_TRAVEL_M   12.0f
+#define REC_START_MIN_TRAVEL_M   6.0f
 #define REC_START_HEADING_POINTS 14
 #define IMU_CALIB_MS        1500.0f
 #define IMU_STABLE_TILT     0.025f

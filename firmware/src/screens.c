@@ -3501,7 +3501,7 @@ void screens_update(float dt) {
             g.rec_warm_fixes >= REC_START_WARMUP_FIXES &&
             g.now - g.rec_warm_t0 >= REC_START_WARMUP_MS &&
             g.rec_dist >= REC_START_MIN_TRAVEL_M &&
-            g.rec_n >= 5) {
+            g.rec_n >= 4) {
             /* Rebase the early points onto the averaged start position. */
             if (g.rec_warm_pos_n >= 8) {
                 double nlat = g.rec_warm_lat_sum / g.rec_warm_pos_n;
@@ -3520,7 +3520,7 @@ void screens_update(float dt) {
                 g.rec_last = g.rec_pts[g.rec_n - 1];
                 geo_meters(&newr, gp->lat, gp->lon, &mx, &my);
             }
-            int a = 2;
+            int a = 1;   /* skip only the first fix; at 6 m this still fits */
             int b = g.rec_n - 1;
             if (b > REC_START_HEADING_POINTS) b = REC_START_HEADING_POINTS;
             if (b > a) {
