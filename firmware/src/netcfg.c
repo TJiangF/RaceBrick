@@ -314,6 +314,9 @@ static void setstr(uint8_t *dst, size_t cap, const char *src) {
 
 static void start_sta(const char *ssid, const char *pass) {
     snprintf(s_sta_ssid, sizeof s_sta_ssid, "%s", ssid ? ssid : "");
+    /* A configured STA network needs AP+STA. In the no-credential fallback we
+     * run AP-only so the phone/AP portal remains stable. */
+    esp_wifi_set_mode(WIFI_MODE_APSTA);
     s_connect_failed = false;
     wifi_config_t sta;
     memset(&sta, 0, sizeof(sta));
@@ -365,6 +368,9 @@ static bool do_scan(void) {
     wifi_scan_config_t sc;
     memset(&sc, 0, sizeof(sc));
     if (!s_started) return false;
+    wifi_mode_t old_mode = WIFI_MODE_NULL;
+    esp_wifi_get_mode(&old_mode);
+    if (old_mode == WIFI_MODE_AP) esp_wifi_set_mode(WIFI_MODE_APSTA);
     esp_err_t err = ESP_FAIL;
     for (int attempt = 0; attempt < 4; attempt++) {
         err = esp_wifi_scan_start(&sc, true);
@@ -374,6 +380,8 @@ static bool do_scan(void) {
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "scan failed: %s (keeping %d cached APs)",
                  esp_err_to_name(err), s_naps);
+        if (old_mode == WIFI_MODE_AP && !s_connected && !s_connecting &&
+            !netcfg_has_creds()) esp_wifi_set_mode(WIFI_MODE_AP);
         return false;
     }
     uint16_t num = 0;
@@ -383,13 +391,32 @@ static bool do_scan(void) {
     uint16_t got = num;
     if (got && esp_wifi_scan_get_ap_records(&got, tmp) != ESP_OK) {
         ESP_LOGW(TAG, "scan records failed (keeping %d cached APs)", s_naps);
+        if (old_mode == WIFI_MODE_AP && !s_connected && !s_connecting &&
+            !netcfg_has_creds()) esp_wifi_set_mode(WIFI_MODE_AP);
         return false;
     }
     if (got) memcpy(s_aps, tmp, sizeof(wifi_ap_record_t) * got);
     s_naps = got;
     s_scan_us = esp_timer_get_time();
     ESP_LOGI(TAG, "scan: %d APs", s_naps);
+    if (old_mode == WIFI_MODE_AP && !s_connected) esp_wifi_set_mode(WIFI_MODE_AP);
     return true;
+}
+
+static volatile bool s_scan_busy;
+static void scan_task(void *arg) {
+    (void)arg;
+    do_scan();
+    s_scan_busy = false;
+    vTaskDelete(NULL);
+}
+
+static void request_scan_async(void) {
+    if (s_scan_busy) return;
+    s_scan_busy = true;
+    if (xTaskCreate(scan_task, "wifiscan", 4096, NULL, 5, NULL) != pdPASS) {
+        s_scan_busy = false;
+    }
 }
 
 int netcfg_wifi_scan(void) {
@@ -424,7 +451,8 @@ bool netcfg_wifi_connect(const char *ssid, const char *pass) {
 
 static esp_err_t h_api_scan(httpd_req_t *req) {
     /* refresh when the cached list is empty or stale so the page is live */
-    if (s_naps == 0 || esp_timer_get_time() - s_scan_us > SCAN_FRESH_US) do_scan();
+    if (s_naps == 0 || esp_timer_get_time() - s_scan_us > SCAN_FRESH_US)
+        request_scan_async();
     /* sorted indices by RSSI, skip hidden */
     int idx[SCAN_MAX], cnt = 0;
     for (int i = 0; i < s_naps; i++)
@@ -452,7 +480,7 @@ static esp_err_t h_api_scan(httpd_req_t *req) {
 }
 
 static esp_err_t h_api_rescan(httpd_req_t *req) {
-    do_scan();
+    request_scan_async();
     return h_api_scan(req);
 }
 
@@ -1734,8 +1762,6 @@ void netcfg_start_ap(void) {
     esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_evt, NULL, NULL);
     esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_evt, NULL, NULL);
 
-    esp_wifi_set_mode(WIFI_MODE_APSTA);
-
     uint8_t mac[6] = {0};
     esp_wifi_get_mac(WIFI_IF_AP, mac);
     snprintf(s_ap_ssid, sizeof s_ap_ssid, "RaceBrick-%02X%02X", mac[4], mac[5]);
@@ -1753,6 +1779,13 @@ void netcfg_start_ap(void) {
     char ssid[33], pass[65];
     bool have_creds = load_creds(ssid, sizeof ssid, pass, sizeof pass);
 
+    /* Choose the mode before applying the AP config. With no saved STA
+     * network, stay AP-only; APSTA with a failing STA attempt can destabilize
+     * the AP/channel on this board. */
+    /* Boot AP-only. Do not auto-reconnect a stale STA network at boot;
+     * an explicit WiFi Setup connect switches to APSTA. */
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_AP));
+    esp_wifi_set_config(WIFI_IF_AP, &ap);
     ESP_ERROR_CHECK(esp_wifi_start());
     s_started = true;
     esp_err_t tx = esp_wifi_set_max_tx_power(WIFI_AP_TX_POWER_QDBM);
@@ -1763,5 +1796,7 @@ void netcfg_start_ap(void) {
     start_httpd();
     ESP_LOGI(TAG, "SoftAP '%s' up, open http://192.168.4.1 (scan: %d APs)", s_ap_ssid, s_naps);
 
-    if (have_creds) start_sta(ssid, pass);   /* connect after the scan */
+    if (have_creds) {
+        ESP_LOGW(TAG, "saved STA '%s' kept, but boot starts AP-only; use WiFi Setup to connect", ssid);
+    }
 }
