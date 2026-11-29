@@ -226,28 +226,6 @@ bool race_store_begin(int track_slot, const char *track_name, int mode,
         }
     }
     if (slot < 0) {
-        /* Raw history is intentionally bounded to seven 2 MiB slots. Rotate
-         * the oldest raw session instead of silently giving the new race no
-         * raw data. Histrec Race Logs are separate and remain untouched. */
-        int oldest = -1;
-        uint32_t oldest_epoch = 0xFFFFFFFFu;
-        char oldest_name[12] = "";
-        for (int i = 0; i < RACE_SLOTS; i++) {
-            if (!read_hdr(i, &h)) continue;
-            if (oldest < 0 || h.start_epoch < oldest_epoch) {
-                oldest = i;
-                oldest_epoch = h.start_epoch;
-                snprintf(oldest_name, sizeof(oldest_name), "%s", h.track_name);
-            }
-        }
-        if (oldest >= 0) {
-            ESP_LOGW(TAG, "raw slots full; rotating oldest slot %d '%s'",
-                     oldest, oldest_name);
-            slot = oldest;
-            race_store_delete(slot);
-        }
-    }
-    if (slot < 0) {
         ESP_LOGW(TAG, "no free session slot");
         return false;
     }
