@@ -318,15 +318,16 @@ void race_store_sample(double lat, double lon, float speed_kmh, int lap, bool fi
     s_hdr.sample_count++;
 }
 
-void race_store_end(const engine_t *e) {
+static void end_common(int lap_count, const float *lap_times,
+                       const uint32_t *lap_samples, uint32_t duration_ms) {
     if (!s_active) return;
-    if (e) {
-        s_hdr.duration_ms = (uint32_t)(e->time * 1000.0f);
-        s_hdr.lap_count = (uint8_t)(e->nLaps > RACE_LAPS ? RACE_LAPS : e->nLaps);
-        for (int i = 0; i < s_hdr.lap_count; i++) {
-            s_hdr.lap_time[i] = e->laps[i].time;
-            s_hdr.lap_samples[i] = (uint32_t)e->laps[i].nGps;
-        }
+    if (lap_count < 0) lap_count = 0;
+    if (lap_count > RACE_LAPS) lap_count = RACE_LAPS;
+    s_hdr.duration_ms = duration_ms;
+    s_hdr.lap_count = (uint8_t)lap_count;
+    for (int i = 0; i < s_hdr.lap_count; i++) {
+        s_hdr.lap_time[i] = lap_times ? lap_times[i] : 0.0f;
+        s_hdr.lap_samples[i] = lap_samples ? lap_samples[i] : 0;
     }
     s_hdr.valid = 1;
     s_hdr.end_epoch = s_hdr.start_epoch + (s_hdr.duration_ms / 1000u);
@@ -350,6 +351,53 @@ void race_store_end(const engine_t *e) {
              s_slot, s_hdr.sample_count, s_hdr.lap_count, ok);
     s_active = false;
     s_slot = -1;
+}
+
+void race_store_end(const engine_t *e) {
+    if (!s_active) return;
+    float times[RACE_LAPS] = {0};
+    uint32_t samples[RACE_LAPS] = {0};
+    int n = 0;
+    uint32_t dur = 0;
+    if (e) {
+        n = e->nLaps > RACE_LAPS ? RACE_LAPS : e->nLaps;
+        dur = (uint32_t)(e->time * 1000.0f);
+        for (int i = 0; i < n; i++) {
+            times[i] = e->laps[i].time;
+            samples[i] = (uint32_t)e->laps[i].nGps;
+        }
+    }
+    end_common(n, times, samples, dur);
+}
+
+void race_store_end_newtrack(int lap_count, const float *lap_times, float duration_s) {
+    uint32_t dur = duration_s > 0 ? (uint32_t)(duration_s * 1000.0f) : 0;
+    end_common(lap_count, lap_times, NULL, dur);
+}
+
+int race_store_current_slot(void) {
+    return s_active ? s_slot : -1;
+}
+
+bool race_store_bind_track(int slot, int track_slot, const char *track_name,
+                           const rb_uuid_t *track_id,
+                           const rb_uuid_t *track_revision_id,
+                           uint32_t track_revision) {
+    race_hdr_t h;
+    if (slot < 0 || slot >= RACE_SLOTS || !read_hdr(slot, &h)) return false;
+    h.track_slot = (uint16_t)track_slot;
+    if (track_name) snprintf(h.track_name, sizeof(h.track_name), "%s", track_name);
+    if (track_id) h.track_id = *track_id; else rb_uuid_clear(&h.track_id);
+    if (track_revision_id) h.track_revision_id = *track_revision_id;
+    else rb_uuid_clear(&h.track_revision_id);
+    h.track_revision = track_revision;
+    h.ver = 3;
+    uint8_t dh[32];
+    if (compute_data_hash(slot, &h, dh)) memcpy(h.data_hash, dh, 32);
+    bool ok = write_hdr(slot, &h);
+    ESP_LOGI(TAG, "bind raw slot=%d track=%d '%s' ok=%d",
+             slot, track_slot, h.track_name, ok);
+    return ok;
 }
 
 bool race_store_active(void) { return s_active; }

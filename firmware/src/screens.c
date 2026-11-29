@@ -3294,6 +3294,7 @@ void screens_enter(scid_t id) {
         g.rec_line_ok = false; g.rec_armed = false; g.rec_along_prev = 0;
         g.rec_warm_fixes = 0; g.rec_warm_t0 = 0;
         g.rec_warm_lat_sum = 0; g.rec_warm_lon_sum = 0; g.rec_warm_pos_n = 0;
+        g.rec_raw_slot = -1;
         g.rec_laps = 0; g.rec_last_lap = g.rec_best_lap = g.rec_delta = 0;
         g.rec_lap_time = 0;
         g.rec_last_fix_seq = 0; g.rec_prev_fix_us = 0; g.rec_lap_start_us = 0;
@@ -3470,6 +3471,11 @@ void screens_update(float dt) {
         if (gp->fix_seq == g.rec_last_fix_seq) break;
         g.rec_last_fix_seq = gp->fix_seq;
         g.rec_warm_fixes++;
+        if (g.rec_raw_slot >= 0 && gp->has_pos && gp->fix_type >= 1 && gp->fix_time_valid) {
+            race_store_sample(gp->lat, gp->lon, gp->speed_kmh, g.rec_laps + 1, true,
+                              gp->fix_seq, gp->fix_time_us, gp->hacc,
+                              gp->sats_used, gp->fix_type);
+        }
         if (gp->fix_time_valid && !g.rec_lap_start_us) {
             g.rec_lap_start_us = gp->fix_time_us;
             g.rec_prev_fix_us = gp->fix_time_us;
@@ -4297,6 +4303,13 @@ void screens_handle(const event_t *ev) {
                 g.rec_line_ok = false; g.rec_armed = false; g.rec_along_prev = 0;
                 g.rec_warm_fixes = 0; g.rec_warm_t0 = g.now;
                 g.rec_warm_lat_sum = 0; g.rec_warm_lon_sum = 0; g.rec_warm_pos_n = 0;
+                if (g.rec_raw_slot >= 0) race_store_delete(g.rec_raw_slot);
+                g.rec_raw_slot = -1;
+                if (race_store_begin(-1, "NEW", 0, NULL, NULL, 0)) {
+                    g.rec_raw_slot = race_store_current_slot();
+                } else {
+                    app_toast("RAW STORAGE FULL - LOG ONLY");
+                }
                 g.rec_laps = 0; g.rec_last_lap = g.rec_best_lap = g.rec_delta = 0;
                 g.rec_lap_time = 0;
                 g.rec_last_fix_seq = 0; g.rec_prev_fix_us = 0; g.rec_lap_start_us = 0;
@@ -4312,14 +4325,28 @@ void screens_handle(const event_t *ev) {
                     rec_capture_lap();
                 }
                 g.rec_state = 0;
+                if (g.rec_raw_slot >= 0) {
+                    float times[RACE_LAPS] = {0};
+                    int n = g.rec_lap_n > RACE_LAPS ? RACE_LAPS : g.rec_lap_n;
+                    float total = 0;
+                    for (int i = 0; i < n; i++) {
+                        times[i] = g.rec_lap_data[i].time;
+                        total += times[i];
+                    }
+                    race_store_end_newtrack(n, times, total);
+                }
                 app_toast("SELECT LAPS TO BUILD");
                 app_go(SC_REC_LAP_SELECT, 1);
             }
         } else if (ev->button == BTN_DOWN && g.rec_state == 0 && gps_get()->fix_type < 2) {
             app_go(SC_GPS_DEBUG, 1);     /* jump to GPS debug when there is no 3D fix */
         } else if (ev->button == BTN_BACK) {
-            if (g.rec_state == 1) { g.rec_state = 0; app_toast("CANCELLED"); }
-            else app_back();
+            if (g.rec_state == 1) {
+                g.rec_state = 0;
+                if (race_store_active()) race_store_abort();
+                g.rec_raw_slot = -1;
+                app_toast("CANCELLED");
+            } else app_back();
         }
         break;
 
@@ -4448,6 +4475,15 @@ void screens_handle(const event_t *ev) {
             t->store_slot = stored ? slot : -1;
             if (stored) track_img_clear(slot);
             if (g.ntracks < MAX_TRACKS) g.tracks[g.ntracks++] = *t;
+            if (g.rec_raw_slot >= 0) {
+                if (stored) {
+                    race_store_bind_track(g.rec_raw_slot, slot, t->name,
+                                          &t->id, &t->rev_id, t->revision);
+                } else {
+                    race_store_delete(g.rec_raw_slot);
+                }
+                g.rec_raw_slot = -1;
+            }
             app_toast(stored ? "TRACK SAVED" : "SAVED TO RAM ONLY");
             g.sessionTrack_valid = false;
             g.session_nsec = 0;

@@ -122,6 +122,7 @@ typedef struct {
     double rec_warm_lat_sum;    /* stationary samples for a stable start origin */
     double rec_warm_lon_sum;
     int    rec_warm_pos_n;
+    int    rec_raw_slot;        /* raw session slot for a New Track recording */
     uint32_t rec_last_fix_seq;
     uint64_t rec_prev_fix_us;
     uint64_t rec_lap_start_us; /* GNSS time at the current lap start */

@@ -88,7 +88,13 @@ void race_store_sample(double lat, double lon, float speed_kmh, int lap, bool fi
                        uint32_t fix_seq, uint64_t fix_time_us,
                        float accuracy_m, int satellites, int fix_type);
 void race_store_end(const engine_t *e);
+void race_store_end_newtrack(int lap_count, const float *lap_times, float duration_s);
 bool race_store_active(void);
+int  race_store_current_slot(void);
+bool race_store_bind_track(int slot, int track_slot, const char *track_name,
+                           const rb_uuid_t *track_id,
+                           const rb_uuid_t *track_revision_id,
+                           uint32_t track_revision);
 void race_store_abort(void);
 
 void race_store_migrate(void);
