@@ -361,21 +361,35 @@ static void wifi_evt(void *arg, esp_event_base_t base, int32_t id, void *data) {
 }
 
 /* ---------------- scan ---------------- */
-static void do_scan(void) {
+static bool do_scan(void) {
     wifi_scan_config_t sc;
     memset(&sc, 0, sizeof(sc));
-    s_naps = 0;
-    if (!s_started) return;
-    esp_err_t err = esp_wifi_scan_start(&sc, true);
-    if (err != ESP_OK) { ESP_LOGW(TAG, "scan failed: %s", esp_err_to_name(err)); return; }
+    if (!s_started) return false;
+    esp_err_t err = ESP_FAIL;
+    for (int attempt = 0; attempt < 4; attempt++) {
+        err = esp_wifi_scan_start(&sc, true);
+        if (err == ESP_OK) break;
+        vTaskDelay(pdMS_TO_TICKS(120));
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "scan failed: %s (keeping %d cached APs)",
+                 esp_err_to_name(err), s_naps);
+        return false;
+    }
     uint16_t num = 0;
     esp_wifi_scan_get_ap_num(&num);
     if (num > SCAN_MAX) num = SCAN_MAX;
+    wifi_ap_record_t tmp[SCAN_MAX];
     uint16_t got = num;
-    if (got) esp_wifi_scan_get_ap_records(&got, s_aps);
+    if (got && esp_wifi_scan_get_ap_records(&got, tmp) != ESP_OK) {
+        ESP_LOGW(TAG, "scan records failed (keeping %d cached APs)", s_naps);
+        return false;
+    }
+    if (got) memcpy(s_aps, tmp, sizeof(wifi_ap_record_t) * got);
     s_naps = got;
     s_scan_us = esp_timer_get_time();
     ESP_LOGI(TAG, "scan: %d APs", s_naps);
+    return true;
 }
 
 int netcfg_wifi_scan(void) {
@@ -385,9 +399,10 @@ int netcfg_wifi_scan(void) {
     if (s_connecting) {
         s_connecting = false;
         esp_wifi_disconnect();
+        vTaskDelay(pdMS_TO_TICKS(120));
     }
     s_scanning = true;
-    do_scan();
+    if (!do_scan() && s_naps == 0) vTaskDelay(pdMS_TO_TICKS(150));
     s_scanning = false;
     return s_naps;
 }
