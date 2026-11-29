@@ -7,6 +7,7 @@ import android.net.Uri
 import android.provider.Settings
 import android.content.res.ColorStateList
 import android.graphics.Color
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.text.InputFilter
@@ -745,9 +746,10 @@ class RaceActivity : LocalizedActivity() {
                     if (error == null) error = "卫星图解码失败"
                     break
                 }
+                val aligned = applySavedAlignment(track, detail, sat)
                 loaded++
                 main.post {
-                    if (gen == generation) satelliteCache[track.id] = sat
+                    if (gen == generation) satelliteCache[track.id] = aligned
                 }
                 main.post {
                     if (gen != generation) return@post
@@ -2037,42 +2039,128 @@ class RaceActivity : LocalizedActivity() {
         dialog.show()
     }
 
+    private fun satelliteWithOffset(
+        t: RaceTrack,
+        detail: TrackDetail,
+        source: TrackSatellite,
+        dxM: Float,
+        dyM: Float,
+    ): TrackSatellite {
+        val ns = detail.geoRef?.nscale?.toFloat() ?: return source
+        if (ns <= 0f) return source
+        val b = RectF(source.baseBounds)
+        b.offset(dxM * ns, dyM * ns)
+        return source.copy(
+            bounds = b,
+            baseBounds = RectF(source.baseBounds),
+            alignDxM = dxM,
+            alignDyM = dyM,
+        )
+    }
+
+    private fun applySavedAlignment(
+        t: RaceTrack,
+        detail: TrackDetail,
+        source: TrackSatellite,
+    ): TrackSatellite {
+        val uid = discoveredDevice?.uid ?: LocalCache.uid(this) ?: "local"
+        val align = SatelliteAlignStore.get(this, t.uuid, t.id, uid)
+        return satelliteWithOffset(t, detail, source, align.dxM, align.dyM)
+    }
+
+    private fun currentDeviceUid(): String =
+        discoveredDevice?.uid ?: LocalCache.uid(this) ?: "local"
+
     private fun showTrackPreview(t: RaceTrack, detail: TrackDetail?) {
         if (detail == null) {
             toast("赛道轨迹尚未加载")
             return
         }
-        val satellite = satelliteCache[t.id]
+        val base = satelliteCache[t.id]
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(8), dp(16), 0)
         }
         box.addView(meta(
-            "点击预览可查看卫星图叠加；同步后设备端同一赛道也会显示。"
+            "卫星图叠加在轨迹上。用方向键微调卫星图，使道路/场地贴合轨迹；保存后会自动同步设备。"
         ))
-        box.addView(TrackMapView(this).apply {
+        val mapView = TrackMapView(this).apply {
             layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(320),
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(300),
             ).apply { topMargin = dp(8) }
             setLayers(detail.points)
             styleStartLine(this, t, detail)
-            satellite?.let { setSatellite(TrackMapView.Satellite(it.bitmap, it.bounds)) }
-        })
-        if (satellite == null) {
-            box.addView(meta("该赛道没有 GPS 基准，或卫星图加载失败。", warning = true))
-        } else {
-            box.addView(meta(String.format(Locale.US, "卫星图覆盖 %.0f m，透明度 50%%", satellite.spanM)))
+            base?.let { setSatellite(TrackMapView.Satellite(it.bitmap, it.bounds)) }
         }
+        box.addView(mapView)
+        if (base == null) {
+            box.addView(meta("该赛道没有 GPS 基准，或卫星图加载失败。", warning = true))
+            val dialog = AlertDialog.Builder(this)
+                .setTitle("赛道卫星预览")
+                .setView(ScrollView(this).apply { addView(box) })
+                .setPositiveButton("关闭", null)
+                .create()
+            dialog.show()
+            return
+        }
+
+        var dxM = base.alignDxM
+        var dyM = base.alignDyM
+        var current = satelliteWithOffset(t, detail, base, dxM, dyM)
+        val offsetText = TextView(this).apply {
+            setTextColor(0xFFA9C4BE.toInt())
+            textSize = 13f
+            setPadding(0, dp(8), 0, 0)
+        }
+        fun refreshOffset() {
+            current = satelliteWithOffset(t, detail, base, dxM, dyM)
+            mapView.setSatellite(TrackMapView.Satellite(current.bitmap, current.bounds))
+            offsetText.text = String.format(
+                Locale.US,
+                "偏移：左右 %+.1f m  ·  上下 %+.1f m",
+                dxM, dyM,
+            )
+        }
+        refreshOffset()
+        box.addView(offsetText)
+        box.addView(row(
+            button("↑") { dyM += 1f; refreshOffset() },
+            button("↓") { dyM -= 1f; refreshOffset() },
+            button("←") { dxM -= 1f; refreshOffset() },
+            button("→") { dxM += 1f; refreshOffset() },
+        ))
+        box.addView(row(
+            button("上移 0.5m") { dyM += 0.5f; refreshOffset() },
+            button("下移 0.5m") { dyM -= 0.5f; refreshOffset() },
+            button("左移 0.5m") { dxM -= 0.5f; refreshOffset() },
+            button("右移 0.5m") { dxM += 0.5f; refreshOffset() },
+        ))
+        box.addView(row(
+            button("重置") { dxM = 0f; dyM = 0f; refreshOffset() },
+        ))
+        box.addView(meta(String.format(Locale.US, "卫星图覆盖 %.0f m；偏移量会保存并用于设备端。", base.spanM)))
+
         val dialog = AlertDialog.Builder(this)
-            .setTitle("赛道卫星预览")
+            .setTitle("赛道卫星预览 / 手动对位")
             .setView(ScrollView(this).apply { addView(box) })
-            .setPositiveButton("关闭", null)
-            .apply { if (!offlineMode) setNeutralButton("同步到设备", null) }
+            .setNegativeButton("关闭", null)
+            .setPositiveButton("保存并同步", null)
             .create()
-        if (!offlineMode) dialog.setOnShowListener {
-            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).isEnabled = satellite != null
-            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
-                syncTrackSatellite(t, satellite)
+        dialog.setOnShowListener {
+            val save = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            save.setOnClickListener {
+                val uid = currentDeviceUid()
+                SatelliteAlignStore.set(this, t.uuid, t.id, uid, SatelliteAlign(dxM, dyM))
+                satelliteCache[t.id] = current
+                dialog.dismiss()
+                val connected = !offlineMode && t.id >= 0 &&
+                    (discoveredDevice != null || direct.isConnected)
+                if (connected) {
+                    syncTrackSatellite(t, current)
+                } else {
+                    toast("卫星图偏移已保存，连接设备后会自动同步")
+                    status("卫星图偏移已保存，等待设备连接")
+                }
             }
         }
         dialog.show()
