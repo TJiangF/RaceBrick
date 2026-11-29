@@ -19,6 +19,7 @@ data class TrackSatellite(
     val baseBounds: RectF = RectF(bounds),
     val alignDxM: Float = 0f,
     val alignDyM: Float = 0f,
+    val alignZoom: Float = 1f,
 )
 
 object TrackSatelliteApi {

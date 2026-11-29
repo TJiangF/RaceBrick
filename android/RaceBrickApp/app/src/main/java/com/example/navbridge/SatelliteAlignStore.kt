@@ -2,7 +2,11 @@ package com.example.navbridge
 
 import android.content.Context
 
-data class SatelliteAlign(val dxM: Float = 0f, val dyM: Float = 0f)
+data class SatelliteAlign(
+    val dxM: Float = 0f,
+    val dyM: Float = 0f,
+    val zoom: Float = 1f,
+)
 
 object SatelliteAlignStore {
     private const val PREFS = "satellite_alignment"
@@ -18,6 +22,7 @@ object SatelliteAlignStore {
         return SatelliteAlign(
             dxM = parts.getOrNull(0)?.toFloatOrNull() ?: 0f,
             dyM = parts.getOrNull(1)?.toFloatOrNull() ?: 0f,
+            zoom = parts.getOrNull(2)?.toFloatOrNull()?.coerceIn(0.25f, 4f) ?: 1f,
         )
     }
 
@@ -30,7 +35,10 @@ object SatelliteAlignStore {
     ) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
-            .putString(key(trackUuid, trackId, deviceUid), "${align.dxM},${align.dyM}")
+            .putString(
+                key(trackUuid, trackId, deviceUid),
+                "${align.dxM},${align.dyM},${align.zoom.coerceIn(0.25f, 4f)}",
+            )
             .apply()
     }
 }
