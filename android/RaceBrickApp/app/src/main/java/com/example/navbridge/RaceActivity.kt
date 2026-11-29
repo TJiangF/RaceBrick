@@ -167,7 +167,14 @@ class RaceActivity : LocalizedActivity() {
         findViewById<Button>(R.id.btnRaceSessions).setOnClickListener {
             showingSessions = true
             showingLogs = false
+            filterTrack = null
             renderSessions()
+        }
+        findViewById<Button>(R.id.btnRaceLogs).setOnClickListener {
+            showingSessions = false
+            showingLogs = true
+            logFilterName = null
+            renderLogs()
         }
 
         if (offlineMode) {
@@ -641,8 +648,8 @@ class RaceActivity : LocalizedActivity() {
                 val t = RaceApi.tracks(b)
                 publishLoad(gen, 8, "已读取 ${t.size} 条赛道")
                 val s = RaceApi.sessions(b)
-                publishLoad(gen, 15, "已读取 ${s.size} 条 Race Log")
                 val l = runCatching { RaceApi.logs(b) }.getOrElse { emptyList() }
+                publishLoad(gen, 15, "已读取 ${s.size} 条原始场次 / ${l.size} 条圈速记录")
                 val tc = HashMap<Int, Map<Int, TraceData>>()
                 for ((i, session) in s.withIndex()) {
                     runCatching { RaceApi.sessionTraces(b, session.slot) }
@@ -673,8 +680,8 @@ class RaceActivity : LocalizedActivity() {
                     updateBusy(65, "正在加载卫星图…")
                     val geoTracks = loaded.details.values.count { it.geoRef != null }
                     status(
-                        "赛道 ${loaded.tracks.size} 条，Race Log ${loaded.sessions.size} 条，" +
-                            "正在加载卫星图 0/$geoTracks"
+                        "赛道 ${loaded.tracks.size} 条，原始场次 ${loaded.sessions.size} 条，" +
+                            "圈速记录 ${loaded.logs.size} 条，正在加载卫星图 0/$geoTracks"
                     )
                     when {
                         showingLogs -> renderLogs()
@@ -775,7 +782,7 @@ class RaceActivity : LocalizedActivity() {
             else -> ""
         }
         status(
-            "赛道 ${tracks.size} 条，Race Log ${sessions.size} 条，卫星图 $loaded/$total 张$suffix" +
+            "赛道 ${tracks.size} 条，原始场次 ${sessions.size} 条，圈速记录 ${logs.size} 条，卫星图 $loaded/$total 张$suffix" +
                 if (localMode) " · Local App" else " · 设备视图（未写入 Local）"
         )
         main.postDelayed({ if (gen == generation) pbLoad.visibility = View.GONE }, 1200)
@@ -829,20 +836,40 @@ class RaceActivity : LocalizedActivity() {
                     row(
                         button("查看地图") { showTrackPreview(t, trackDetailCache[t.id]) },
                         button("Race Log") {
-                            filterTrack = t.id
-                            showingSessions = true
-                            showingLogs = false
-                            renderSessions()
+                            val hasRaw = sessions.any {
+                                it.trackSlot == t.id || (t.name.isNotBlank() && it.trackName == t.name)
+                            }
+                            if (hasRaw) {
+                                filterTrack = t.id
+                                showingSessions = true
+                                showingLogs = false
+                                renderSessions()
+                            } else {
+                                showingSessions = false
+                                showingLogs = true
+                                logFilterName = t.name
+                                renderLogs()
+                            }
                         },
                     )
                 } else {
                     row(
                         button("编辑") { editTrack(t) },
                         button("Race Log") {
-                            filterTrack = t.id
-                            showingSessions = true
-                            showingLogs = false
-                            renderSessions()
+                            val hasRaw = sessions.any {
+                                it.trackSlot == t.id || (t.name.isNotBlank() && it.trackName == t.name)
+                            }
+                            if (hasRaw) {
+                                filterTrack = t.id
+                                showingSessions = true
+                                showingLogs = false
+                                renderSessions()
+                            } else {
+                                showingSessions = false
+                                showingLogs = true
+                                logFilterName = t.name
+                                renderLogs()
+                            }
                         },
                         button("删除", danger = true) { confirmDeleteTrack(t) },
                     )
