@@ -20,6 +20,18 @@ object SatelliteUploadCache {
         return saved != fingerprint(sat)
     }
 
+    /** Force the next automatic/manual pass to re-upload every image for a device. */
+    fun clearDevice(context: Context, uid: String) {
+        if (uid.isBlank()) return
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val prefix = "$uid:"
+        val edit = prefs.edit()
+        for (key in prefs.all.keys) {
+            if (key.startsWith(prefix)) edit.remove(key)
+        }
+        edit.apply()
+    }
+
     fun markUploaded(context: Context, uid: String, trackId: Int, sat: TrackSatellite) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putString(key(uid, trackId), fingerprint(sat))

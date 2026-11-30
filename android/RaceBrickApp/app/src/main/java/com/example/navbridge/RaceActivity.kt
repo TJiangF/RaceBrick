@@ -157,7 +157,7 @@ class RaceActivity : LocalizedActivity() {
         findViewById<Button>(R.id.btnRacePublic).setOnClickListener {
             startActivityForResult(Intent(this, PublicTracksActivity::class.java), REQUEST_PUBLIC_TRACKS)
         }
-        findViewById<Button>(R.id.btnRaceSat).setOnClickListener { uploadAllSatellites(manual = true) }
+        findViewById<Button>(R.id.btnRaceSat).setOnClickListener { forcePushAllSatellites() }
         findViewById<Button>(R.id.btnRaceLoad).setOnClickListener { loadAll() }
         findViewById<Button>(R.id.btnRaceTracks).setOnClickListener {
             showingSessions = false
@@ -3096,7 +3096,32 @@ class RaceActivity : LocalizedActivity() {
         uploadAllSatellites(manual = false)
     }
 
-    private fun uploadAllSatellites(manual: Boolean) {
+    private fun forcePushAllSatellites() {
+        if (offlineMode) {
+            toast("离线模式不能推送卫星图")
+            return
+        }
+        if (tracks.isEmpty()) {
+            toast("没有赛道")
+            return
+        }
+        val ready = tracks.count { it.id >= 0 && satelliteCache[it.id] != null }
+        val geo = tracks.count { it.id >= 0 && it.geo }
+        if (geo > 0 && ready < geo) {
+            toast("卫星图尚未全部加载完成，请等数据加载完成后再试")
+            return
+        }
+        val count = tracks.count { it.id >= 0 && satelliteCache[it.id] != null }
+        if (count == 0) {
+            toast("当前没有可推送的卫星图")
+            return
+        }
+        confirm("强制推送全部卫星图", "忽略上传缓存，重新向设备推送 $count 张卫星图？") {
+            uploadAllSatellites(manual = true, force = true)
+        }
+    }
+
+    private fun uploadAllSatellites(manual: Boolean, force: Boolean = false) {
         // Automatic retries must not pile duplicate jobs behind a running
         // manual/automatic batch. Manual requests are allowed to queue.
         if (!manual && satelliteUploadRunning) return
@@ -3106,8 +3131,8 @@ class RaceActivity : LocalizedActivity() {
         for (t in tracks) {
             if (t.id < 0) continue
             val sat = satelliteCache[t.id] ?: continue
-            if (manual || SatelliteUploadCache.needsUpload(this, uid, t.id, sat)) {
-                jobs += SatelliteJob(t, sat, b, manual)
+            if (force || manual || SatelliteUploadCache.needsUpload(this, uid, t.id, sat)) {
+                jobs += SatelliteJob(t, sat, b, manual || force)
             }
         }
         if (jobs.isEmpty()) {
@@ -3118,7 +3143,7 @@ class RaceActivity : LocalizedActivity() {
             toast("请先连接设备热点")
             return
         }
-        enqueueSatelliteJobs(jobs, manual)
+        enqueueSatelliteJobs(jobs, manual || force)
     }
 
     /** All uploads share one queue/worker: automatic and manual sync cannot

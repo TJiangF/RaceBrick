@@ -540,9 +540,11 @@ class SyncActivity : AppCompatActivity() {
                     db.markTrackDeviceClean(t.uuid)
                 }
                 RaceApi.transferBusy(base, false)
+                val uidNow = uid?.takeIf { it.isNotBlank() } ?: LocalCache.uid(this)
+                SatelliteUploadCache.clearDevice(this, uidNow.orEmpty())
                 main.post {
                     busy?.dismiss(); busy = null
-                    toast("Local -> Device 完成：${tracks.size} 条 Track")
+                    toast("Local -> Device 完成：${tracks.size} 条 Track；卫星图将重新全量推送")
                     refresh()
                 }
             } catch (e: Exception) {
