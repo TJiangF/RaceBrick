@@ -258,7 +258,7 @@ class MainActivity : LocalizedActivity() {
                     }
                 }
             }
-            main.postDelayed(this, 100)
+            main.postDelayed(this, 25)
         }
     }
     private val logLines = ArrayDeque<String>()
@@ -811,7 +811,7 @@ class MainActivity : LocalizedActivity() {
         sendPosition(f, lat, lng, hdg, kmh)
         status("${effectiveSpeedKmh()} km/h  ·  剩余 ${formatDistance(remainM)}")
         val now = System.currentTimeMillis()
-        if (now - lastPreviewAt >= 500) {
+        if (now - lastPreviewAt >= 100) {
             lastPreviewAt = now
             updatePreview()
         }
@@ -1254,9 +1254,9 @@ class MainActivity : LocalizedActivity() {
         btnPreviewMode.text = if (showSdkPreview) "预览：SDK 原图" else "预览：Racebrick 风格"
         btnOrientation.text = if (headingUp) "视角：车头朝上" else "视角：朝北"
 
-        // 手机整帧：320×240 → 16 色 → RLE。约 1 秒一帧，编码放在后台线程。
+        // 手机整帧：320×240 → 16 色 → RLE。尽量保持最新帧，BLE 忙时丢旧帧。
         val now = System.currentTimeMillis()
-        if (!encodingFrame && now - lastEncodeAt >= 650) {
+        if (!encodingFrame && now - lastEncodeAt >= 180) {
             lastEncodeAt = now
             val id = (++frameId) and 0xFF
             val gen = ++frameGen
