@@ -143,6 +143,19 @@ bool track_img_clear(int track_slot) {
     return true;
 }
 
+bool track_img_clear_all(void) {
+    const esp_partition_t *p = part();
+    if (!p) return false;
+    bool ok = true;
+    for (int i = 0; i < SAT_SLOTS; i++) {
+        esp_err_t e = esp_partition_erase_range(p, slot_off(i), SAT_SLOT_SIZE);
+        if (e != ESP_OK) ok = false;
+    }
+    track_img_invalidate();
+    ESP_LOGI(TAG, "cleared all satellite slots ok=%d", ok);
+    return ok;
+}
+
 bool track_img_save(int track_slot, const uint8_t *pal16, int len,
                     float x0, float y0, float x1, float y1) {
     const esp_partition_t *p = part();

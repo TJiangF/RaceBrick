@@ -545,6 +545,22 @@ object RaceApi {
         }
     }
 
+    /** Erase every satellite image slot before a forced full re-upload. */
+    fun clearTrackImages(base: String) {
+        val conn = open(base, "/api/track/image?clear=1", "POST")
+        try {
+            val code = conn.responseCode
+            if (code !in 200..299) throw IllegalStateException("HTTP $code")
+            val body = drain(conn)
+            val ok = runCatching {
+                JSONObject(body.toString(StandardCharsets.UTF_8)).optInt("ok", 0) != 0
+            }.getOrDefault(false)
+            if (!ok) throw IllegalStateException("设备未清空卫星图")
+        } finally {
+            conn.disconnect()
+        }
+    }
+
     fun uploadTrackImage(
         base: String, trackSlot: Int, pal16: ByteArray,
         x0: Float, y0: Float, x1: Float, y1: Float,

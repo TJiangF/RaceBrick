@@ -1629,6 +1629,12 @@ static esp_err_t h_api_track_import(httpd_req_t *req) {
 }
 
 static esp_err_t h_api_track_image(httpd_req_t *req) {
+    if (query_int(req, "clear", 0) != 0) {
+        bool ok = track_img_clear_all();
+        httpd_resp_set_type(req, "application/json");
+        return httpd_resp_send(req, ok ? "{\"ok\":1}" : "{\"ok\":0}",
+                               HTTPD_RESP_USE_STRLEN);
+    }
     int id = query_int(req, "id", -1);
     double x0 = query_double(req, "x0", NAN);
     double y0 = query_double(req, "y0", NAN);

@@ -3116,8 +3116,21 @@ class RaceActivity : LocalizedActivity() {
             toast("当前没有可推送的卫星图")
             return
         }
-        confirm("强制推送全部卫星图", "忽略上传缓存，重新向设备推送 $count 张卫星图？") {
-            uploadAllSatellites(manual = true, force = true)
+        confirm("强制推送全部卫星图", "清空设备旧卫星图，并重新推送 $count 张卫星图？") {
+            val b = discoveredDevice?.baseUrl ?: base()
+            status("正在清空设备旧卫星图…")
+            worker.execute {
+                runCatching { RaceApi.clearTrackImages(b) }
+                    .onSuccess {
+                        main.post {
+                            toast("设备卫星图已清空，开始全量推送")
+                            uploadAllSatellites(manual = true, force = true)
+                        }
+                    }
+                    .onFailure { e ->
+                        main.post { fail("清空设备卫星图失败：${e.message}") }
+                    }
+            }
         }
     }
 

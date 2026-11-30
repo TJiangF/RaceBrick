@@ -517,6 +517,7 @@ class SyncActivity : AppCompatActivity() {
         worker.execute {
             try {
                 RaceApi.transferBusy(base, true)
+                RaceApi.clearTrackImages(base)
                 val deviceTracks = RaceApi.tracks(base)
                 for ((i, t) in deviceTracks.withIndex()) {
                     main.post { msg.text = "清空设备 Track ${i + 1}/${deviceTracks.size}" }
