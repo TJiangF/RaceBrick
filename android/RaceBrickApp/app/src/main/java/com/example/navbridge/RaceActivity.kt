@@ -810,7 +810,7 @@ class RaceActivity : LocalizedActivity() {
                     setLayers(detail.points)
                     styleStartLine(this, t, detail)
                     satelliteCache[t.id]?.let { setSatellite(TrackMapView.Satellite(it.bitmap, it.bounds)) }
-                    setOnClickListener { showTrackPreview(t, detail) }
+                    setOnClickListener { editTrack(t) }
                 }
                 card.addView(preview)
             }
