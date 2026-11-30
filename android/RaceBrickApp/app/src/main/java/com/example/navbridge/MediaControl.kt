@@ -157,8 +157,11 @@ object MediaControl {
             val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
             val cur = am.getStreamVolume(AudioManager.STREAM_MUSIC)
             if (max <= 0) return@runCatching false
-            val step = ((max * kotlin.math.abs(deltaPercent) + 50) / 100).coerceAtLeast(1)
-            val direction = if (deltaPercent >= 0) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER
+            // Cap a single command to 5% so stale/large queued deltas cannot
+            // jump the phone from 50% to 100%.
+            val pct = deltaPercent.coerceIn(-5, 5)
+            val step = ((max * kotlin.math.abs(pct) + 50) / 100).coerceAtLeast(1)
+            val direction = if (pct >= 0) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER
             repeat(step) {
                 am.adjustStreamVolume(AudioManager.STREAM_MUSIC, direction, AudioManager.FLAG_SHOW_UI)
             }
