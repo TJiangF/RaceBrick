@@ -157,17 +157,10 @@ object MediaControl {
             val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
             val cur = am.getStreamVolume(AudioManager.STREAM_MUSIC)
             if (max <= 0) return@runCatching false
-            val step = (max * kotlin.math.abs(deltaPercent) + 50) / 100
-            val direction = if (deltaPercent >= 0) 1 else -1
-            val target = (cur + direction * step.coerceAtLeast(1)).coerceIn(0, max)
-            am.setStreamVolume(AudioManager.STREAM_MUSIC, target, AudioManager.FLAG_SHOW_UI)
-            val after = am.getStreamVolume(AudioManager.STREAM_MUSIC)
-            if (after == cur) {
-                am.adjustStreamVolume(
-                    AudioManager.STREAM_MUSIC,
-                    if (direction > 0) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER,
-                    AudioManager.FLAG_SHOW_UI,
-                )
+            val step = ((max * kotlin.math.abs(deltaPercent) + 50) / 100).coerceAtLeast(1)
+            val direction = if (deltaPercent >= 0) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER
+            repeat(step) {
+                am.adjustStreamVolume(AudioManager.STREAM_MUSIC, direction, AudioManager.FLAG_SHOW_UI)
             }
             am.getStreamVolume(AudioManager.STREAM_MUSIC) != cur
         }.getOrDefault(false)

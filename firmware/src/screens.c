@@ -2492,6 +2492,8 @@ static void render_phone(void) {
 /* ================= MEDIA (phone Bluetooth playback control) ================= */
 static int s_media_hit = -1;
 static int64_t s_media_hit_us = 0;
+static int s_vol_pending_steps;
+static int64_t s_vol_last_enc_us;
 
 static bool media_pressed(int idx) {
     return s_media_hit == idx && (esp_timer_get_time() - s_media_hit_us) < 220000;
@@ -2953,7 +2955,7 @@ static void render_btn_debug(void) {
     int enc_delta = b.enc_count - last_enc_count;
     if (enc_delta) {
         last_enc_count = b.enc_count;
-        last_enc_dir = enc_delta < 0 ? -1 : 1;
+        last_enc_dir = enc_delta < 0 ? 1 : -1;
         last_enc_us = esp_timer_get_time();
     }
     if (last_enc_dir != 0 && esp_timer_get_time() - last_enc_us > 500000LL)
@@ -3441,6 +3443,22 @@ void screens_enter(scid_t id) {
 /* ================= update ================= */
 void screens_update(float dt) {
     engine_t *e = &g.engine;
+    /* Coalesce rapid encoder detents into one relative volume command. */
+    if (s_vol_pending_steps != 0 &&
+        esp_timer_get_time() - s_vol_last_enc_us >= 500000LL) {
+        int delta = s_vol_pending_steps * 5;
+        s_vol_pending_steps = 0;
+        if (btmap_subscribed()) {
+            char c[24], msg[24];
+            snprintf(c, sizeof c, "VOLSTEP,%d", delta);
+            snprintf(msg, sizeof msg, "VOL %+d", delta);
+            btmap_media_cmd(c);
+            app_toast(msg);
+        } else {
+            app_toast("NO BT LINK");
+        }
+        g.toastT = 0.45f;
+    }
     switch (g.cur) {
     case SC_MEDIA: {
         int enc = input_take_encoder_delta();
@@ -3450,17 +3468,8 @@ void screens_update(float dt) {
             int det = enc_acc / 2;   /* this encoder emits two edges per detent */
             enc_acc -= det * 2;
             if (det) {
-                int delta = -det * 5;  /* one detent = 5/100 volume; UI direction */
-                char c[24];
-                snprintf(c, sizeof c, "VOLSTEP,%d", delta);
-                if (btmap_subscribed()) {
-                    btmap_media_cmd(c);
-                    app_toast(delta > 0 ? "VOL +5" : "VOL -5");
-                    g.toastT = 0.45f;
-                } else {
-                    app_toast("NO BT LINK");
-                    g.toastT = 0.45f;
-                }
+                s_vol_pending_steps -= det;  /* UI direction */
+                s_vol_last_enc_us = esp_timer_get_time();
             }
         }
         break;
