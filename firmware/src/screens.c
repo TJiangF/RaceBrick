@@ -4577,7 +4577,7 @@ void screens_handle(const event_t *ev) {
         if (d) { s_edit_field = (s_edit_field + d + 4) % 4; return; }
         if (lr) {
             if (s_edit_field == 0) {
-                g.start_f = fmodf(g.start_f + lr * 0.002f + 1.0f, 1.0f);
+                g.start_f = fmodf(g.start_f + lr * 0.01f + 1.0f, 1.0f);
             } else if (s_edit_field == 1) {
                 s_edit_width += lr * 0.5f;
                 if (s_edit_width < 1.0f) s_edit_width = 1.0f;
