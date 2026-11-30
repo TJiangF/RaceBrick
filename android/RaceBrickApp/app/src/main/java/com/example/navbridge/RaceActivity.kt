@@ -309,6 +309,7 @@ class RaceActivity : LocalizedActivity() {
         localMode = true
         status("正在读取 Local App 数据…")
         worker.execute {
+            var deviceLogs: List<RaceLogEntry> = emptyList()
             runCatching {
                 val trackEntities = localDb.tracks()
                 val sessionEntities = localDb.sessions()
@@ -377,6 +378,11 @@ class RaceActivity : LocalizedActivity() {
                         },
                     )
                 }
+                if (!offlineMode) {
+                    deviceLogs = runCatching {
+                        RaceApi.logs(RaceApi.baseUrl(this))
+                    }.getOrElse { emptyList() }
+                }
                 Triple(trackList, details, sessionList to traces)
             }.onSuccess { (t, d, s) ->
                 main.post {
@@ -392,7 +398,7 @@ class RaceActivity : LocalizedActivity() {
                             session, s.second[session.slot].orEmpty()
                         )
                     }
-                    logs = emptyList()
+                    logs = deviceLogs
                     filterTrack = null
                     localMode = true
                     localUpdatedAt = localDb.summary().updatedAt
@@ -857,6 +863,9 @@ class RaceActivity : LocalizedActivity() {
         renderLogs()
     }
 
+    private fun sameTrackName(a: String, b: String): Boolean =
+        a.trim().equals(b.trim(), ignoreCase = true)
+
     private fun vehicleLabel(value: Int): String = when (value and 0x0F) {
         0 -> "200cc"
         1 -> "SUPER 4T"
@@ -870,13 +879,15 @@ class RaceActivity : LocalizedActivity() {
     private fun sessionForLog(l: RaceLogEntry): RaceSession? {
         if (sessions.isEmpty()) return null
         fun diff(s: RaceSession) = kotlin.math.abs(s.durationMs / 1000.0 - l.durationS)
-        val sameTrack = sessions.filter { it.trackName == l.trackName }
+        val sameTrack = sessions.filter { sameTrackName(it.trackName, l.trackName) }
         val exact = sameTrack.filter { it.laps == l.laps }.minByOrNull { diff(it) }
         if (exact != null && diff(exact) <= 15.0) return exact
         val byName = sameTrack.minByOrNull { diff(it) }
         if (byName != null && diff(byName) <= 30.0) return byName
+        sameTrack.singleOrNull()?.let { return it }
         val byLaps = sessions.filter { it.laps == l.laps }.minByOrNull { diff(it) }
         if (byLaps != null && diff(byLaps) <= 15.0) return byLaps
+        sessions.filter { it.laps == l.laps }.singleOrNull()?.let { return it }
         return null
     }
 
@@ -891,7 +902,7 @@ class RaceActivity : LocalizedActivity() {
                 "  ·  " + if (t.reverse) "CCW" else "CW"
         ))
 
-        val trackLogs = logs.filter { it.trackName == t.name }
+        val trackLogs = logs.filter { sameTrackName(it.trackName, t.name) }
         content.addView(TextView(this).apply {
             text = "最快圈 · 按车型"
             setTextColor(0xFFF2B95C.toInt())
@@ -1121,7 +1132,7 @@ class RaceActivity : LocalizedActivity() {
             sessions
         } else {
             sessions.filter {
-                it.trackName == filter || it.trackSlot == filterTrack
+                sameTrackName(it.trackName, filter) || it.trackSlot == filterTrack
             }
         }
         if (filter != null) {
