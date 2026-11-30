@@ -185,10 +185,10 @@ void app_main(void) {
             int64_t render_start = esp_timer_get_time();
             app_render();
             render_ms = (int)((esp_timer_get_time() - render_start) / 1000);
-            char fps_buf[40];
-            snprintf(fps_buf, sizeof fps_buf, "FPS %d R%d L%d", fps_value, render_ms, flush_ms);
+            char fps_buf[48];
+            snprintf(fps_buf, sizeof fps_buf, "FPS %d R%d L%d S%d", fps_value, render_ms, flush_ms, (int)g.cur);
             gfx_reset_view();
-            gfx_fill(0, 0, 110, 10, RGB565(0, 0, 0));
+            gfx_fill(0, 0, 130, 10, RGB565(0, 0, 0));
             gfx_text(2, 2, fps_buf, RGB565(0x66, 0xe0, 0xd2), 0);
             static bool cover_hold_flushed;
             static scid_t last_cur = SC_COUNT;

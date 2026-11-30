@@ -27,7 +27,7 @@ static esp_lcd_panel_io_handle_t s_io;
 static esp_lcd_panel_handle_t    s_panel;
 static SemaphoreHandle_t         s_flush_done;
 static uint16_t                 *s_bounce;      /* internal DMA strip buffer */
-#define BOUNCE_LINES 16
+#define BOUNCE_LINES 40
 
 #define BL_LEDC_MODE  LEDC_LOW_SPEED_MODE
 #define BL_LEDC_TIMER LEDC_TIMER_0

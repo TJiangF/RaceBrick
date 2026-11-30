@@ -86,7 +86,10 @@ void gfx_set_clip(int x, int y, int w, int h) {
 }
 
 void gfx_clear(uint16_t c) {
-    for (int i = 0; i < LCD_W * LCD_H; i++) s_fb[i] = c;
+    uint32_t v = (uint32_t)c | ((uint32_t)c << 16);
+    int words = LCD_W * LCD_H / 2;
+    uint32_t *p = (uint32_t *)s_fb;
+    for (int i = 0; i < words; i++) p[i] = v;
 }
 
 void gfx_pixel(int x, int y, uint16_t c) {
@@ -128,9 +131,17 @@ void gfx_fill(int x, int y, int w, int h, uint16_t c) {
     if (y0 < s_cy0) y0 = s_cy0;
     if (x1 > s_cx1) x1 = s_cx1;
     if (y1 > s_cy1) y1 = s_cy1;
+    uint32_t v = (uint32_t)c | ((uint32_t)c << 16);
     for (int yy = y0; yy < y1; yy++) {
         uint16_t *row = &s_fb[yy * LCD_W];
-        for (int xx = x0; xx < x1; xx++) row[xx] = c;
+        int xx = x0;
+        if ((xx & 1) && xx < x1) row[xx++] = c;
+        uint32_t *wp = (uint32_t *)(row + xx);
+        while (xx + 1 < x1) {
+            *wp++ = v;
+            xx += 2;
+        }
+        if (xx < x1) row[xx] = c;
     }
 }
 
