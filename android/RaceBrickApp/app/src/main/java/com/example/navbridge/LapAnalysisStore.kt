@@ -10,6 +10,7 @@ object LapAnalysisStore {
         val base: String = "",
         val localMode: Boolean = false,
         val offlineMode: Boolean = false,
+        val initialLap: Int? = null,
     )
 
     var payload: Payload? = null

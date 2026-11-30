@@ -869,6 +869,19 @@ class RaceActivity : LocalizedActivity() {
         else -> "Vehicle ${value and 0x0F}"
     }
 
+    private fun sessionForLog(l: RaceLogEntry): RaceSession? {
+        if (sessions.isEmpty()) return null
+        fun diff(s: RaceSession) = kotlin.math.abs(s.durationMs / 1000.0 - l.durationS)
+        val sameTrack = sessions.filter { it.trackName == l.trackName }
+        val exact = sameTrack.filter { it.laps == l.laps }.minByOrNull { diff(it) }
+        if (exact != null && diff(exact) <= 15.0) return exact
+        val byName = sameTrack.minByOrNull { diff(it) }
+        if (byName != null && diff(byName) <= 30.0) return byName
+        val byLaps = sessions.filter { it.laps == l.laps }.minByOrNull { diff(it) }
+        if (byLaps != null && diff(byLaps) <= 15.0) return byLaps
+        return null
+    }
+
     private fun showTrackDetails(t: RaceTrack) {
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -929,13 +942,21 @@ class RaceActivity : LocalizedActivity() {
             })
             block.addView(head)
             if (record != null) {
-                block.addView(meta(
-                    "${record.log.date}  ·  ${record.log.laps} 圈  ·  " +
-                        "最佳 L${record.log.bestIndex}  ·  点击打开完整 Race Log"
-                ))
-                block.addView(row(button("打开 Race Log") {
-                    showLogDetail(record.log)
-                }))
+                val raw = sessionForLog(record.log)
+                if (raw != null) {
+                    block.addView(meta(
+                        "${record.log.date}  ·  ${record.log.laps} 圈  ·  " +
+                            "最佳 L${record.log.bestIndex}  ·  点击打开该圈 RAW 分析"
+                    ))
+                    block.addView(row(button("打开 RAW 分析") {
+                        showSessionAnalysis(raw, record.log.bestIndex)
+                    }))
+                } else {
+                    block.addView(meta(
+                        "${record.log.date}  ·  ${record.log.laps} 圈  ·  " +
+                            "最快 ${formatLap(record.seconds)} · 暂无完整 RAW 数据"
+                    ))
+                }
             } else {
                 block.addView(meta("暂无完整 RAW 数据"))
             }
@@ -1098,12 +1119,7 @@ class RaceActivity : LocalizedActivity() {
     private fun renderLogs() {
         llList.removeAllViews()
         val filter = logFilterName
-        val visibleLogs = if (filter == null) {
-            logs
-        } else {
-            logs.filter { it.trackName == filter }
-        }
-        val visibleSessions = if (filter == null) {
+        val visible = if (filter == null) {
             sessions
         } else {
             sessions.filter {
@@ -1129,17 +1145,15 @@ class RaceActivity : LocalizedActivity() {
             })
             llList.addView(header)
         }
-        if (visibleLogs.isEmpty() && visibleSessions.isEmpty()) {
+        if (visible.isEmpty()) {
             empty(
-                if (filter == null) "没有 Race Log 记录。RaceBrick 上完成比赛并选择 KEEP RACE LOG 后会出现在这里。"
-                else "该赛道暂无 Race Log。"
+                if (filter == null) "没有 Race Log RAW 记录。RaceBrick 保存的原始场次会显示在这里。"
+                else "该赛道暂无 Race Log RAW 记录。"
             )
             return
         }
-        val logGroups = visibleLogs.groupBy { it.trackName.ifBlank { "未命名赛道" } }
-        val sessionGroups = visibleSessions.groupBy { it.trackName.ifBlank { "未命名赛道" } }
-        val names = (logGroups.keys + sessionGroups.keys).sorted()
-        for (trackName in names) {
+        val groups = visible.groupBy { it.trackName.ifBlank { "未命名赛道" } }
+        for ((trackName, rawSessions) in groups) {
             if (filter == null) {
                 llList.addView(TextView(this).apply {
                     text = trackName
@@ -1149,38 +1163,8 @@ class RaceActivity : LocalizedActivity() {
                     setPadding(dp(4), dp(10), dp(4), dp(4))
                 })
             }
-            for (l in logGroups[trackName].orEmpty()) {
-                val card = card()
-                card.addView(title(l.date.ifBlank { "Race Log" }))
-                card.addView(
-                    meta(
-                        "${l.laps} 圈  ·  ${formatDuration((l.durationS * 1000).toLong())}  ·  " +
-                            if (l.hasBest) "最佳 ${formatLap(l.bestS)}（L${l.bestIndex}）" else "无最佳圈"
-                    )
-                )
-                card.addView(
-                    if (offlineMode) {
-                        row(button("圈速详情") { showLogDetail(l) })
-                    } else {
-                        row(
-                            button("圈速详情") { showLogDetail(l) },
-                            button("关联到赛道") { associateLog(l) },
-                        )
-                    }
-                )
-                llList.addView(card)
-            }
-            val raw = sessionGroups[trackName].orEmpty()
-            if (raw.isNotEmpty()) {
-                llList.addView(TextView(this).apply {
-                    text = "原始场次 · RAW"
-                    setTextColor(0xFFF2B95C.toInt())
-                    textSize = 12f
-                    setPadding(dp(4), dp(8), dp(4), dp(2))
-                })
-                for (s in raw.sortedByDescending { it.startEpoch }) {
-                    llList.addView(buildSessionCard(s))
-                }
+            for (s in rawSessions.sortedByDescending { it.startEpoch }) {
+                llList.addView(buildSessionCard(s))
             }
         }
     }
@@ -1420,7 +1404,7 @@ class RaceActivity : LocalizedActivity() {
         return localSessionTraces(entity, track, 4000)
     }
 
-    private fun showSessionAnalysis(s: RaceSession) {
+    private fun showSessionAnalysis(s: RaceSession, initialLap: Int? = null) {
         status("正在准备速度分析…")
         val cachedLaps = sessionLapCache[s.slot].orEmpty()
         val cachedTraces = traceCache[s.slot].orEmpty()
@@ -1459,6 +1443,7 @@ class RaceActivity : LocalizedActivity() {
                             base = base(),
                             localMode = localMode,
                             offlineMode = offlineMode,
+                            initialLap = initialLap,
                         )
                         startActivityForResult(
                             Intent(this, LapAnalysisActivity::class.java),
@@ -2015,68 +2000,7 @@ class RaceActivity : LocalizedActivity() {
             }
         }
         box.addView(map)
-        if (baseSat != null) {
-            val satText = TextView(this).apply {
-                setTextColor(0xFFA9C4BE.toInt())
-                textSize = 12f
-                setPadding(0, dp(6), 0, 0)
-            }
-            fun refreshSatellite() {
-                currentSat = satelliteWithOffset(t, detail, baseSat, satDx, satDy, satZoom)
-                currentSat?.let {
-                    map.setSatellite(TrackMapView.Satellite(it.bitmap, it.bounds))
-                }
-                satText.text = String.format(
-                    Locale.US,
-                    "卫星偏移：左右 %+.1f m · 上下 %+.1f m · 缩放 %.0f%%",
-                    satDx, satDy, satZoom * 100f,
-                )
-            }
-            refreshSatellite()
-            box.addView(satText)
-            box.addView(row(
-                button("↑") { satDy += 1f; refreshSatellite() },
-                button("↓") { satDy -= 1f; refreshSatellite() },
-                button("←") { satDx -= 1f; refreshSatellite() },
-                button("→") { satDx += 1f; refreshSatellite() },
-            ))
-            box.addView(row(
-                button("上移 0.5m") { satDy += 0.5f; refreshSatellite() },
-                button("下移 0.5m") { satDy -= 0.5f; refreshSatellite() },
-                button("左移 0.5m") { satDx -= 0.5f; refreshSatellite() },
-                button("右移 0.5m") { satDx += 0.5f; refreshSatellite() },
-            ))
-            val tvZoom = TextView(this).apply {
-                setTextColor(0xFF66E0D2.toInt())
-                textSize = 14f
-            }
-            box.addView(tvZoom)
-            val sbZoom = SeekBar(this).apply {
-                max = 375
-                progress = ((satZoom - 0.25f) * 100f).toInt().coerceIn(0, 375)
-            }
-            sbZoom.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                    satZoom = 0.25f + progress / 100f
-                    tvZoom.text = String.format(Locale.US, "卫星缩放 %.0f%%", satZoom * 100f)
-                    refreshSatellite()
-                }
-                override fun onStartTrackingTouch(seekBar: SeekBar?) {}
-                override fun onStopTrackingTouch(seekBar: SeekBar?) {}
-            })
-            box.addView(sbZoom)
-            tvZoom.text = String.format(Locale.US, "卫星缩放 %.0f%%", satZoom * 100f)
-            box.addView(meta("卫星图上下左右和缩放会随赛道一起保存；保存后自动同步设备。"))
-        } else {
-            box.addView(meta("该赛道暂无卫星图；可先关闭编辑，在赛道卡片点击地图加载。", warning = true))
-        }
-        val satButton = button("同步卫星图到设备") {
-            syncTrackSatellite(t, currentSat)
-        }
-        satButton.layoutParams = LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-        ).apply { topMargin = dp(6) }
-        box.addView(satButton)
+        addLabel("起始线设置")
         addLabel("起始线位置")
         val tvStart = TextView(this).apply {
             text = String.format(Locale.US, "%.1f%%", t.startF * 100.0)
@@ -2157,6 +2081,68 @@ class RaceActivity : LocalizedActivity() {
             textSize = 11f
             setPadding(0, dp(8), 0, 0)
         })
+        if (baseSat != null) {
+            val satText = TextView(this).apply {
+                setTextColor(0xFFA9C4BE.toInt())
+                textSize = 12f
+                setPadding(0, dp(6), 0, 0)
+            }
+            fun refreshSatellite() {
+                currentSat = satelliteWithOffset(t, detail, baseSat, satDx, satDy, satZoom)
+                currentSat?.let {
+                    map.setSatellite(TrackMapView.Satellite(it.bitmap, it.bounds))
+                }
+                satText.text = String.format(
+                    Locale.US,
+                    "卫星偏移：左右 %+.1f m · 上下 %+.1f m · 缩放 %.0f%%",
+                    satDx, satDy, satZoom * 100f,
+                )
+            }
+            refreshSatellite()
+            box.addView(satText)
+            box.addView(row(
+                button("↑") { satDy += 1f; refreshSatellite() },
+                button("↓") { satDy -= 1f; refreshSatellite() },
+                button("←") { satDx -= 1f; refreshSatellite() },
+                button("→") { satDx += 1f; refreshSatellite() },
+            ))
+            box.addView(row(
+                button("上移 0.5m") { satDy += 0.5f; refreshSatellite() },
+                button("下移 0.5m") { satDy -= 0.5f; refreshSatellite() },
+                button("左移 0.5m") { satDx -= 0.5f; refreshSatellite() },
+                button("右移 0.5m") { satDx += 0.5f; refreshSatellite() },
+            ))
+            val tvZoom = TextView(this).apply {
+                setTextColor(0xFF66E0D2.toInt())
+                textSize = 14f
+            }
+            box.addView(tvZoom)
+            val sbZoom = SeekBar(this).apply {
+                max = 375
+                progress = ((satZoom - 0.25f) * 100f).toInt().coerceIn(0, 375)
+            }
+            sbZoom.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                    satZoom = 0.25f + progress / 100f
+                    tvZoom.text = String.format(Locale.US, "卫星缩放 %.0f%%", satZoom * 100f)
+                    refreshSatellite()
+                }
+                override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+                override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+            })
+            box.addView(sbZoom)
+            tvZoom.text = String.format(Locale.US, "卫星缩放 %.0f%%", satZoom * 100f)
+            box.addView(meta("卫星图上下左右和缩放会随赛道一起保存；保存后自动同步设备。"))
+        } else {
+            box.addView(meta("该赛道暂无卫星图；可先关闭编辑，在赛道卡片点击地图加载。", warning = true))
+        }
+        val satButton = button("同步卫星图到设备") {
+            syncTrackSatellite(t, currentSat)
+        }
+        satButton.layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { topMargin = dp(6) }
+        box.addView(satButton)
         val scroll = ScrollView(this).apply { addView(box) }
         val dialog = AlertDialog.Builder(this)
             .setTitle("编辑赛道")

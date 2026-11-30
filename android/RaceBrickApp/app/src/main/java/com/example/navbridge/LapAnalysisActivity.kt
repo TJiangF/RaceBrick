@@ -102,7 +102,9 @@ class LapAnalysisActivity : LocalizedActivity() {
             selected.addAll(saved.filter { usable.containsKey(it) })
         }
         if (selected.isEmpty()) {
-            fastest?.let { selected.add(it) }
+            val initial = payload.initialLap?.takeIf { usable.containsKey(it) }
+            if (initial != null) selected.add(initial)
+            else fastest?.let { selected.add(it) }
         }
 
         for (lap in usable.keys.sorted()) {
