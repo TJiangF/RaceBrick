@@ -2844,8 +2844,8 @@ static void render_media(void) {
         gfx_set_cn_size(24);
         int lines = media_wrap(cur, 10, 108, CW - 20, 2, 2, 25, PAL.cyan);
         int ny = 108 + lines * 25 + 4;
-        gfx_set_cn_size(16);
-        if (next[0]) media_wrap(next, 10, ny, CW - 20, 1, 1, 17, PAL.dim);
+        gfx_set_cn_size(20);
+        if (next[0]) media_wrap(next, 10, ny, CW - 20, 1, 1, 20, PAL.dim);
         gfx_set_cn_size(0);
     } else {
         gfx_text(10, 112, "NO LYRICS", PAL.dim, 0);
@@ -3337,7 +3337,10 @@ void screens_enter(scid_t id) {
         break;
     case SC_NAV: g.entered = false; g.nav_menu = 0; g.nav_sel = 0; break;
     case SC_PHONE: g.entered = false; break;
-    case SC_MEDIA: g.entered = false; s_media_hit = -1; s_lyr_menu = false; break;
+    case SC_MEDIA:
+        g.entered = false; s_media_hit = -1; s_lyr_menu = false;
+        input_reset_encoder();
+        break;
     case SC_WIFI_SETUP:
         s_wifi_list_mode = false;
         s_wifi_scan_sel = 0;
@@ -3470,6 +3473,7 @@ void screens_update(float dt) {
     switch (g.cur) {
     case SC_MEDIA: {
         int enc = input_take_encoder_delta();
+        if (!g.entered || s_lyr_menu) enc = 0;
         if (g.entered && !s_lyr_menu && enc) {
             static int enc_acc;
             enc_acc += enc;

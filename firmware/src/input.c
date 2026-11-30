@@ -193,6 +193,12 @@ int input_take_encoder_delta(void) {
     return v;
 }
 
+void input_reset_encoder(void) {
+    portENTER_CRITICAL(&s_lock);
+    s_enc_pending = 0;
+    portEXIT_CRITICAL(&s_lock);
+}
+
 void input_debug(btn_debug_t *out) {
     if (!out) return;
     portENTER_CRITICAL(&s_lock);
