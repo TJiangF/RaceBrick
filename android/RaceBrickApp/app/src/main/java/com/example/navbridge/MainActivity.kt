@@ -2132,6 +2132,14 @@ class MainActivity : LocalizedActivity() {
             cycleLyricMode()
             return
         }
+        if (cmd.startsWith("VOLSTEP,")) {
+            val delta = cmd.substringAfter(',').toIntOrNull()?.coerceIn(-50, 50) ?: return
+            val ok = MediaControl.volumeStep(this, delta)
+            log(if (ok) "媒体音量：${delta}%" else "媒体音量调整失败")
+            status(if (ok) "音乐音量 $delta%" else "音量调整失败")
+            main.postDelayed({ sendMediaVolume() }, 200)
+            return
+        }
         if (cmd.startsWith("LYRSET,")) {
             cmd.substringAfter(',').toIntOrNull()?.let { setLyricMode(it) }
             return

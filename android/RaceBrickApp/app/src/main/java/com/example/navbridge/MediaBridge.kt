@@ -21,6 +21,10 @@ object MediaBridge {
     fun handleLine(context: Context, line: String) {
         if (mainActive || !line.startsWith("M,")) return
         val cmd = line.removePrefix("M,").trim()
+        if (cmd.startsWith("VOLSTEP,")) {
+            cmd.substringAfter(',').toIntOrNull()?.let { MediaControl.volumeStep(context, it) }
+            return
+        }
         when (cmd) {
             "TOGGLE" -> MediaControl.toggle(context)
             "NEXT" -> MediaControl.next(context)

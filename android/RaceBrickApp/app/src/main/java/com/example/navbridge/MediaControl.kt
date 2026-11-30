@@ -150,6 +150,21 @@ object MediaControl {
         }
     }
 
+    /** Adjust music volume by a percentage of the stream maximum. */
+    fun volumeStep(context: Context, deltaPercent: Int): Boolean {
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return false
+        return runCatching {
+            val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+            val cur = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+            if (max <= 0) return@runCatching false
+            val step = (max * kotlin.math.abs(deltaPercent) + 50) / 100
+            val direction = if (deltaPercent >= 0) 1 else -1
+            val target = (cur + direction * step.coerceAtLeast(1)).coerceIn(0, max)
+            am.setStreamVolume(AudioManager.STREAM_MUSIC, target, AudioManager.FLAG_SHOW_UI)
+            true
+        }.getOrDefault(false)
+    }
+
     fun volumeDown(context: Context): Boolean {
         val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return false
         return runCatching {

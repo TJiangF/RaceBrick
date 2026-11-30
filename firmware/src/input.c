@@ -25,6 +25,7 @@ static bool s_logical[BTN_COUNT];
 static bool s_center_blocked;
 static int  s_enc_prev;
 static int  s_enc_count;
+static int  s_enc_pending;
 static bool s_enc_a, s_enc_b;
 
 #if BTN_ENABLE
@@ -88,6 +89,7 @@ void input_init(void) {
     s_enc_b = !gpio_get_level((gpio_num_t)PIN_ENC_B);
     s_enc_prev = (s_enc_a << 1) | s_enc_b;
     s_enc_count = 0;
+    s_enc_pending = 0;
     xTaskCreate(button_task, "buttons", 3072, NULL, 5, NULL);
 #endif
 }
@@ -183,6 +185,14 @@ float input_held_ms(btn_id_t b) {
     return held;
 }
 
+int input_take_encoder_delta(void) {
+    portENTER_CRITICAL(&s_lock);
+    int v = s_enc_pending;
+    s_enc_pending = 0;
+    portEXIT_CRITICAL(&s_lock);
+    return v;
+}
+
 void input_debug(btn_debug_t *out) {
     if (!out) return;
     portENTER_CRITICAL(&s_lock);
@@ -236,7 +246,9 @@ static void input_scan_once(void) {
     portENTER_CRITICAL(&s_lock);
     for (int i = 0; i < BTN_COUNT; i++) s_raw[i] = raw[i];
     s_enc_a = ea; s_enc_b = eb;
-    s_enc_count += qdec[(s_enc_prev << 2) | estate];
+    int eq = qdec[(s_enc_prev << 2) | estate];
+    s_enc_count += eq;
+    s_enc_pending += eq;
     s_enc_prev = estate;
     portEXIT_CRITICAL(&s_lock);
 

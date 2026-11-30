@@ -3425,6 +3425,27 @@ void screens_enter(scid_t id) {
 void screens_update(float dt) {
     engine_t *e = &g.engine;
     switch (g.cur) {
+    case SC_MEDIA: {
+        int enc = input_take_encoder_delta();
+        if (g.entered && !s_lyr_menu && enc) {
+            static int enc_acc;
+            enc_acc += enc;
+            int det = enc_acc / 4;   /* EC11: four quadrature edges per detent */
+            enc_acc -= det * 4;
+            if (det) {
+                int delta = det * 5;  /* one detent = 5/100 volume */
+                char c[24];
+                snprintf(c, sizeof c, "VOLSTEP,%d", delta);
+                if (btmap_subscribed()) {
+                    btmap_media_cmd(c);
+                    app_toast(delta > 0 ? "VOL +5" : "VOL -5");
+                } else {
+                    app_toast("NO BT LINK");
+                }
+            }
+        }
+        break;
+    }
     case SC_IMU_CALIB: {
         if (g.imu_phase == 0) {
             imu6_t s;
