@@ -2944,8 +2944,25 @@ static void render_btn_debug(void) {
              b.push ? PAL.yellow : PAL.dim, 0);
     gfx_text_right(CW - 6, 216, b.back ? "BACK LOW" : "BACK HIGH",
                    b.back ? PAL.cyan : PAL.dim, 0);
-    snprintf(btxt, sizeof btxt, "ENC CNT %+d - BACK EXIT", b.enc_count);
-    gfx_text_center(cx, 229, btxt, PAL.dim, 0);
+
+    /* Encoder rotation direction: latch the last movement so it remains
+     * visible long enough to identify the encoder/detent type. */
+    static int last_enc_count;
+    static int last_enc_dir;
+    static int64_t last_enc_us;
+    int enc_delta = b.enc_count - last_enc_count;
+    if (enc_delta) {
+        last_enc_count = b.enc_count;
+        last_enc_dir = enc_delta < 0 ? -1 : 1;
+        last_enc_us = esp_timer_get_time();
+    }
+    if (last_enc_dir != 0 && esp_timer_get_time() - last_enc_us > 500000LL)
+        last_enc_dir = 0;
+    btn_arrow_box(30, 226, 26, 16, 2, last_enc_dir < 0);
+    btn_arrow_box(CW - 30, 226, 26, 16, 3, last_enc_dir > 0);
+    snprintf(btxt, sizeof btxt, "ENC %+d", b.enc_count);
+    gfx_text_center(cx, 224, btxt, PAL.dim, 0);
+    gfx_text_center(cx, 232, "BACK EXIT", PAL.dim, 0);
 }
 
 /* ================= CHINA MAP (flat map + GPS) ================= */
@@ -3430,8 +3447,8 @@ void screens_update(float dt) {
         if (g.entered && !s_lyr_menu && enc) {
             static int enc_acc;
             enc_acc += enc;
-            int det = enc_acc / 4;   /* EC11: four quadrature edges per detent */
-            enc_acc -= det * 4;
+            int det = enc_acc / 2;   /* this encoder emits two edges per detent */
+            enc_acc -= det * 2;
             if (det) {
                 int delta = -det * 5;  /* one detent = 5/100 volume; UI direction */
                 char c[24];
