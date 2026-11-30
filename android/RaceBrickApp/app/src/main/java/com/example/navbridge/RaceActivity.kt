@@ -825,28 +825,26 @@ class RaceActivity : LocalizedActivity() {
                     warning = true,
                 ))
             }
-            card.addView(
-                if (t.id < 0) {
-                    row(button("查看地图") { showTrackPreview(t, trackDetailCache[t.id]) })
-                } else if (offlineMode) {
-                    row(
-                        button("查看地图") { showTrackPreview(t, trackDetailCache[t.id]) },
-                        button("详情") { showTrackDetails(t) },
-                    )
-                    row(
-                        button("Race Log") { openTrackLogs(t) },
-                    )
-                } else {
-                    row(
-                        button("编辑") { editTrack(t) },
-                        button("详情") { showTrackDetails(t) },
-                    )
-                    row(
-                        button("Race Log") { openTrackLogs(t) },
-                        button("删除", danger = true) { confirmDeleteTrack(t) },
-                    )
-                }
-            )
+            if (t.id < 0) {
+                card.addView(row(button("查看地图") { showTrackPreview(t, trackDetailCache[t.id]) }))
+            } else if (offlineMode) {
+                card.addView(row(
+                    button("查看地图") { showTrackPreview(t, trackDetailCache[t.id]) },
+                    button("详情") { showTrackDetails(t) },
+                ))
+                card.addView(row(
+                    button("Race Log") { openTrackLogs(t) },
+                ))
+            } else {
+                card.addView(row(
+                    button("编辑") { editTrack(t) },
+                    button("详情") { showTrackDetails(t) },
+                ))
+                card.addView(row(
+                    button("Race Log") { openTrackLogs(t) },
+                    button("删除", danger = true) { confirmDeleteTrack(t) },
+                ))
+            }
             llList.addView(card)
         }
     }
