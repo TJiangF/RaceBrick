@@ -160,24 +160,15 @@ static const char *fix_str(int fix) {
 static void draw_home_logo(int x, int y, int idx) {
     if (idx < 0 || idx >= 4) return;
     const home_logo_t *logo = &HOME_LOGOS[idx];
-    for (int py = 0; py < 64; py++) {
-        for (int px = 0; px < 64; px++) {
-            uint8_t v = logo->idx[py * 64 + px];
-            if (v) gfx_pixel(x + px, y + py, logo->pal[v]);
-        }
-    }
+    gfx_blit_indexed(x, y, logo->idx, logo->pal, 64, 64, 64);
 }
 
 
 static void draw_f1_logo(int x, int y, int idx) {
     if (idx < 0 || idx >= 4) return;
     const f1_logo_t *logo = &F1_HOME_LOGOS[idx];
-    for (int py = 0; py < F1_LOGO_SIZE; py++) {
-        for (int px = 0; px < F1_LOGO_SIZE; px++) {
-            uint8_t v = logo->idx[py * F1_LOGO_SIZE + px];
-            if (v) gfx_pixel(x + px, y + py, logo->pal[v]);
-        }
-    }
+    gfx_blit_indexed(x, y, logo->idx, logo->pal, F1_LOGO_SIZE, F1_LOGO_SIZE,
+                     F1_LOGO_SIZE);
 }
 
 static bool blink_fast(void) {
@@ -305,7 +296,7 @@ static void render_home_f1(void) {
     gfx_text_center(CW / 2, CH - 14, "UP/DN/L/R SELECT   PUSH OPEN", PAL.dim, 0);
 }
 
-static void render_home(void) {
+static void render_home_draw(void) {
     if (f1_ui()) { render_home_f1(); return; }
     gfx_fill(0, 0, CW, CH, PAL.stage);
     gfx_text(10, 7, "RACEBRICK", PAL.white, 2);
@@ -332,6 +323,34 @@ static void render_home(void) {
         gfx_text(x + 76, y + 33, items[i], on ? PAL.cyan : PAL.white, 2);
     }
     gfx_text_center(CW / 2, 214, "UP/DN/L/R SELECT   PUSH OPEN", PAL.dim, 0);
+}
+
+static uint16_t *s_home_cache;
+static int s_home_cache_key = -1;
+
+static void render_home(void) {
+    int key = (g.homeIndex & 3) | ((g.ui_style & 1) << 2) |
+              ((g.theme_light & 1) << 3);
+    if (s_home_cache && s_home_cache_key == key) {
+        gfx_blit(0, 0, s_home_cache, CW, CH, CW);
+        return;
+    }
+    render_home_draw();
+    if (!s_home_cache) {
+        s_home_cache = (uint16_t *)heap_caps_malloc(
+            (size_t)CW * CH * sizeof(uint16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    }
+    if (s_home_cache) {
+        memcpy(s_home_cache, gfx_fb(), (size_t)CW * CH * sizeof(uint16_t));
+        s_home_cache_key = key;
+    }
+}
+
+bool screens_home_cache_valid(void) {
+    if (!s_home_cache) return false;
+    int key = (g.homeIndex & 3) | ((g.ui_style & 1) << 2) |
+              ((g.theme_light & 1) << 3);
+    return s_home_cache_key == key;
 }
 
 static void render_race_menu(void) {

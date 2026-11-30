@@ -121,6 +121,25 @@ void gfx_blit(int x, int y, const uint16_t *src, int w, int h, int stride) {
     }
 }
 
+void gfx_blit_indexed(int x, int y, const uint8_t *idx, const uint16_t *pal,
+                      int w, int h, int stride) {
+    for (int r = 0; r < h; r++) {
+        int dy = y + r + s_dy;
+        if (dy < s_cy0 || dy >= s_cy1) continue;
+        const uint8_t *src = idx + (size_t)r * stride;
+        int sx = x + s_dx;
+        int x0 = sx, x1 = sx + w;
+        if (x0 < s_cx0) x0 = s_cx0;
+        if (x1 > s_cx1) x1 = s_cx1;
+        if (x1 <= x0) continue;
+        uint16_t *dst = s_fb + (size_t)dy * LCD_W + x0;
+        for (int xx = x0; xx < x1; xx++) {
+            uint8_t v = src[xx - sx];
+            if (v) dst[xx - x0] = pal[v];
+        }
+    }
+}
+
 void gfx_fill(int x, int y, int w, int h, uint16_t c) {
     if (w <= 0 || h <= 0) return;
     int x0 = (int)lroundf(x * s_scale) + s_dx;

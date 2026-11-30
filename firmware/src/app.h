@@ -204,6 +204,7 @@ void screens_handle(const event_t *ev);
 void screens_handle_racing_common(const event_t *ev);
 void screens_update(float dt);
 void screens_render(void);
+bool screens_home_cache_valid(void);
 void screens_chrome(void);
 
 void app_init(void);

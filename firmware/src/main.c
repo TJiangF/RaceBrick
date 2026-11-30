@@ -242,6 +242,9 @@ void app_main(void) {
         int64_t fps_now = esp_timer_get_time();
         if (fps_now - fps_window_us >= 1000000) {
             fps_value = (int)((int64_t)fps_frames * 1000000 / (fps_now - fps_window_us));
+            printf("PERF FPS=%d R=%d L=%d G=%d S=%d C=%d P=%d\n",
+                   fps_value, render_ms, flush_ms, app_perf_clear_ms,
+                   app_perf_screens_ms, app_perf_chrome_ms, (int)g.cur);
             fps_frames = 0;
             fps_window_us = fps_now;
         }

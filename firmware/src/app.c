@@ -622,19 +622,31 @@ static void render_overlay(void) {
 }
 
 void app_render(void) {
-    int64_t t0 = esp_timer_get_time();
-    gfx_reset_view();
-    gfx_clear(PAL.stage);
-    app_perf_clear_ms = (int)((esp_timer_get_time() - t0) / 1000);
+    static scid_t last_screen = SC_COUNT;
+    bool home_static = (g.cur == SC_HOME && last_screen == SC_HOME &&
+                        screens_home_cache_valid());
+    if (!home_static) {
+        int64_t t0 = esp_timer_get_time();
+        gfx_reset_view();
+        gfx_clear(PAL.stage);
+        app_perf_clear_ms = (int)((esp_timer_get_time() - t0) / 1000);
 
-    int64_t t1 = esp_timer_get_time();
-    gfx_set_offset(0, CONTENT_Y);
-    gfx_set_scale(1.0f);
-    gfx_set_clip(0, CONTENT_Y, LCD_W, CONTENT_H);
-    screens_render();
+        int64_t t1 = esp_timer_get_time();
+        gfx_set_offset(0, CONTENT_Y);
+        gfx_set_scale(1.0f);
+        gfx_set_clip(0, CONTENT_Y, LCD_W, CONTENT_H);
+        screens_render();
 
-    if (g.overlay_active) render_overlay();
-    app_perf_screens_ms = (int)((esp_timer_get_time() - t1) / 1000);
+        if (g.overlay_active) render_overlay();
+        app_perf_screens_ms = (int)((esp_timer_get_time() - t1) / 1000);
+    } else {
+        app_perf_clear_ms = 0;
+        app_perf_screens_ms = 0;
+        if (g.overlay_active) {
+            gfx_reset_view();
+            render_overlay();
+        }
+    }
 
     int64_t t2 = esp_timer_get_time();
     gfx_reset_view();
@@ -654,6 +666,7 @@ void app_render(void) {
     render_toast();
     ledfx_update();
     app_perf_chrome_ms = (int)((esp_timer_get_time() - t2) / 1000);
+    last_screen = g.cur;
 }
 
 /* ================= persistent settings (NVS) ================= */
