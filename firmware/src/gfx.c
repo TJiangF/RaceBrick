@@ -1,5 +1,6 @@
 #include "gfx.h"
 #include "font_cn_data.h"
+#include "font_cn_big_data.h"
 #include "config.h"
 #include "font5x7.h"
 #include "font_f1.h"
@@ -365,7 +366,17 @@ static int cn_lookup(uint32_t cp) {
 
 typedef struct { const uint8_t *bits; int box; } cn_font_t;
 
+static int s_cn_size_override;
+
+void gfx_set_cn_size(int px) {
+    s_cn_size_override = (px == 20 || px == 24) ? px : 0;
+}
+
+int gfx_cn_size(void) { return s_cn_size_override; }
+
 static cn_font_t cn_font_for(int scale) {
+    if (s_cn_size_override == 24) return (cn_font_t){ &CN_NOTO24[0][0], 24 };
+    if (s_cn_size_override == 20) return (cn_font_t){ &CN_NOTO20[0][0], 20 };
     if (gfx_font_is_f1()) {
         if (scale >= 2) return (cn_font_t){ &CN_NOTO16[0][0], 16 };
         return (cn_font_t){ &CN_NOTO12[0][0], 12 };

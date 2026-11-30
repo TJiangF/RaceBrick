@@ -2660,7 +2660,9 @@ static void media_scroll_text(const char *s, int x, int y, int w, int scale, uin
     if (!s || !*s) return;
     int tw = gfx_text_i18n_w(s, scale);
     if (tw <= w) { gfx_text_i18n(x, y, s, col, scale); return; }
-    gfx_set_clip(x, y, w, scale >= 2 ? 18 : (scale == 1 ? 13 : 9));
+    int clip_h = gfx_cn_size() > 0 ? gfx_cn_size() + 2 :
+                 (scale >= 2 ? 18 : (scale == 1 ? 13 : 9));
+    gfx_set_clip(x, y, w, clip_h);
     int span = tw + 26;
     int off = (int)(g.now * 0.024f) % span;
     gfx_text_i18n(x - off, y, s, col, scale);
@@ -2808,9 +2810,12 @@ static void render_media(void) {
     const char *title = btmap_media_title();
     const char *artist = btmap_media_artist();
     const char *album = btmap_media_album();
-    media_scroll_text(title[0] ? title : "NO TRACK", rx, 28, rw, 2, PAL.white);
-    media_scroll_text(artist[0] ? artist : "UNKNOWN ARTIST", rx, 52, rw, 1, PAL.text2);
-    media_scroll_text(album, rx, 70, rw, 1, PAL.dim);
+    gfx_set_cn_size(20);
+    media_scroll_text(title[0] ? title : "NO TRACK", rx, 24, rw, 2, PAL.white);
+    gfx_set_cn_size(16);
+    media_scroll_text(artist[0] ? artist : "UNKNOWN ARTIST", rx, 48, rw, 1, PAL.text2);
+    media_scroll_text(album, rx, 66, rw, 1, PAL.dim);
+    gfx_set_cn_size(0);
     const char *lyr_src = btmap_media_lyric_src();
     snprintf(b, sizeof b, "LYR:%s", (lyr_src && lyr_src[0]) ? lyr_src : "--");
     gfx_text(rx, 84, b, PAL.dim, 0);
@@ -2836,9 +2841,12 @@ static void render_media(void) {
     if (btmap_media_lyrics(&ly_active, lyrics)) {
         const char *cur = lyrics[ly_active];
         const char *next = (ly_active + 1 < 5) ? lyrics[ly_active + 1] : "";
-        int lines = media_wrap(cur, 10, 112, CW - 20, 2, 2, 18, PAL.cyan);
-        int ny = 112 + lines * 18 + 8;
-        if (next[0]) media_wrap(next, 10, ny, CW - 20, 1, 2, 13, PAL.dim);
+        gfx_set_cn_size(24);
+        int lines = media_wrap(cur, 10, 108, CW - 20, 2, 2, 25, PAL.cyan);
+        int ny = 108 + lines * 25 + 4;
+        gfx_set_cn_size(16);
+        if (next[0]) media_wrap(next, 10, ny, CW - 20, 1, 1, 17, PAL.dim);
+        gfx_set_cn_size(0);
     } else {
         gfx_text(10, 112, "NO LYRICS", PAL.dim, 0);
     }
