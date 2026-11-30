@@ -477,9 +477,10 @@ class MainActivity : LocalizedActivity() {
     }
 
     override fun onStop() {
-        MediaBridge.setUiActive(false)
-        main.removeCallbacks(mediaStatePump)
-        BleSession.unbind(bleListener)
+        // Keep the rich media/lyrics/cover pump alive in the background.
+        // MediaKeepAliveService keeps the process/BLE link alive; stopping
+        // here leaves only the limited MediaBridge fallback.
+        MediaBridge.setUiActive(true)
         super.onStop()
     }
 
@@ -2181,6 +2182,8 @@ class MainActivity : LocalizedActivity() {
     }
 
     override fun onDestroy() {
+        MediaBridge.setUiActive(false)
+        BleSession.unbind(bleListener)
         NavKeepAliveService.stop(this)
         searchHandler.removeCallbacksAndMessages(null)
         main.removeCallbacks(framePump)
