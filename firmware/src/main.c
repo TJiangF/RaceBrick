@@ -185,11 +185,17 @@ void app_main(void) {
             int64_t render_start = esp_timer_get_time();
             app_render();
             render_ms = (int)((esp_timer_get_time() - render_start) / 1000);
-            char fps_buf[40];
-            snprintf(fps_buf, sizeof fps_buf, "FPS %d R%d L%d", fps_value, render_ms, flush_ms);
+            char fps_buf[80];
+            snprintf(fps_buf, sizeof fps_buf,
+                     "FPS%d R%d L%d G%d S%d C%d P%d",
+                     fps_value, render_ms, flush_ms, app_perf_clear_ms,
+                     app_perf_screens_ms, app_perf_chrome_ms, (int)g.cur);
+            int old_font = gfx_font_is_f1();
             gfx_reset_view();
-            gfx_fill(0, 0, 110, 10, RGB565(0, 0, 0));
+            gfx_fill(0, 0, 280, 12, RGB565(0, 0, 0));
+            gfx_set_font(0);
             gfx_text(2, 2, fps_buf, RGB565(0x66, 0xe0, 0xd2), 0);
+            gfx_set_font(old_font);
             static bool cover_hold_flushed;
             static scid_t last_cur = SC_COUNT;
             static uint32_t last_art_seq = 0xFFFFFFFFu;
