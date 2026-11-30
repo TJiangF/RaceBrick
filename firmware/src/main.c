@@ -130,9 +130,12 @@ void app_main(void) {
     ESP_LOGI("racebrick", "RaceBrick UI up (%dx%d) reset_reason=%d",
              LCD_W, LCD_H, (int)esp_reset_reason());
 
-    const float target_dt = 1.0f / 30.0f;
+    const float target_dt = 1.0f / 40.0f;
     int64_t last = esp_timer_get_time();
     int64_t last_gps_log = 0;
+    int64_t fps_window_us = last;
+    int fps_frames = 0;
+    int fps_value = 0;
     for (;;) {
         int64_t now = esp_timer_get_time();
         gps_poll();
@@ -179,6 +182,11 @@ void app_main(void) {
         app_update(dt);
         if (!g_ui_freeze) {
             app_render();
+            char fps_buf[24];
+            snprintf(fps_buf, sizeof fps_buf, "FPS %d", fps_value);
+            gfx_reset_view();
+            gfx_fill(0, 0, 48, 10, RGB565(0, 0, 0));
+            gfx_text(2, 2, fps_buf, RGB565(0x66, 0xe0, 0xd2), 0);
             static bool cover_hold_flushed;
             static scid_t last_cur = SC_COUNT;
             static uint32_t last_art_seq = 0xFFFFFFFFu;
@@ -214,6 +222,13 @@ void app_main(void) {
             }
             last_cur = g.cur;
             last_media_live = media_live;
+        }
+        fps_frames++;
+        int64_t fps_now = esp_timer_get_time();
+        if (fps_now - fps_window_us >= 1000000) {
+            fps_value = (int)((int64_t)fps_frames * 1000000 / (fps_now - fps_window_us));
+            fps_frames = 0;
+            fps_window_us = fps_now;
         }
 
         int64_t spent = esp_timer_get_time() - now;

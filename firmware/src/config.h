@@ -14,7 +14,7 @@
 #define LCD_BL     38
 
 #define LCD_HOST    SPI2_HOST
-#define LCD_PCLK_HZ (40 * 1000 * 1000)
+#define LCD_PCLK_HZ (60 * 1000 * 1000)
 
 /* 1 = boot straight into a color/geometry test pattern instead of the UI */
 #define LCD_SELFTEST 0
