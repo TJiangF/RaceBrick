@@ -136,6 +136,7 @@ void app_main(void) {
     int64_t fps_window_us = last;
     int fps_frames = 0;
     int fps_value = 0;
+    int render_ms = 0, flush_ms = 0;
     for (;;) {
         int64_t now = esp_timer_get_time();
         gps_poll();
@@ -181,11 +182,13 @@ void app_main(void) {
 
         app_update(dt);
         if (!g_ui_freeze) {
+            int64_t render_start = esp_timer_get_time();
             app_render();
-            char fps_buf[24];
-            snprintf(fps_buf, sizeof fps_buf, "FPS %d", fps_value);
+            render_ms = (int)((esp_timer_get_time() - render_start) / 1000);
+            char fps_buf[40];
+            snprintf(fps_buf, sizeof fps_buf, "FPS %d R%d L%d", fps_value, render_ms, flush_ms);
             gfx_reset_view();
-            gfx_fill(0, 0, 48, 10, RGB565(0, 0, 0));
+            gfx_fill(0, 0, 110, 10, RGB565(0, 0, 0));
             gfx_text(2, 2, fps_buf, RGB565(0x66, 0xe0, 0xd2), 0);
             static bool cover_hold_flushed;
             static scid_t last_cur = SC_COUNT;
@@ -196,7 +199,9 @@ void app_main(void) {
             bool media_live = (g.cur == SC_MEDIA && g.entered);
             if (cover_hold) {
                 if (!cover_hold_flushed) {
+                    int64_t f0 = esp_timer_get_time();
                     lcd_flush(gfx_fb());
+                    flush_ms = (int)((esp_timer_get_time() - f0) / 1000);
                     cover_hold_flushed = true;
                 }
             } else {
@@ -206,7 +211,9 @@ void app_main(void) {
                 uint32_t art_seq = btmap_album_art_seq();
                 if (!media_live || screen_changed || media_entered || g.overlay_active ||
                     media_full || art_seq != last_art_seq) {
+                    int64_t f0 = esp_timer_get_time();
                     lcd_flush(gfx_fb());
+                    flush_ms = (int)((esp_timer_get_time() - f0) / 1000);
                     media_full = false;
                     last_art_seq = art_seq;
                 } else {
@@ -214,10 +221,12 @@ void app_main(void) {
                      * GRAM area every frame causes visible shimmer/flicker on
                      * this panel, so keep those pixels untouched and refresh
                      * only the surrounding UI. */
+                    int64_t f0 = esp_timer_get_time();
                     lcd_flush_rect(gfx_fb(), 0, 0, LCD_W, 10);
                     lcd_flush_rect(gfx_fb(), 0, 106, LCD_W, LCD_H - 106);
                     lcd_flush_rect(gfx_fb(), 0, 10, 14, 96);
                     lcd_flush_rect(gfx_fb(), 110, 10, LCD_W - 110, 96);
+                    flush_ms = (int)((esp_timer_get_time() - f0) / 1000);
                 }
             }
             last_cur = g.cur;
