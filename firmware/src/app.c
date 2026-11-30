@@ -592,6 +592,8 @@ static void render_battery(void) {
     gfx_text(x + 11, y + 3, s, c, 0);
 }
 
+int app_perf_clear_ms, app_perf_screens_ms, app_perf_chrome_ms;
+
 static void render_toast(void) {
     if (g.toastT <= 0 || !g.toastMsg[0]) return;
     int w = gfx_text_w(g.toastMsg, 1) + 16;
@@ -620,15 +622,21 @@ static void render_overlay(void) {
 }
 
 void app_render(void) {
+    int64_t t0 = esp_timer_get_time();
     gfx_reset_view();
     gfx_clear(PAL.stage);
+    app_perf_clear_ms = (int)((esp_timer_get_time() - t0) / 1000);
+
+    int64_t t1 = esp_timer_get_time();
     gfx_set_offset(0, CONTENT_Y);
     gfx_set_scale(1.0f);
     gfx_set_clip(0, CONTENT_Y, LCD_W, CONTENT_H);
     screens_render();
 
     if (g.overlay_active) render_overlay();
+    app_perf_screens_ms = (int)((esp_timer_get_time() - t1) / 1000);
 
+    int64_t t2 = esp_timer_get_time();
     gfx_reset_view();
     screens_chrome();
     if (netcfg_transfer_active()) {
@@ -645,6 +653,7 @@ void app_render(void) {
     }
     render_toast();
     ledfx_update();
+    app_perf_chrome_ms = (int)((esp_timer_get_time() - t2) / 1000);
 }
 
 /* ================= persistent settings (NVS) ================= */

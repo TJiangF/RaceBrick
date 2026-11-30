@@ -178,6 +178,7 @@ typedef struct {
 } app_t;
 
 extern app_t g;
+extern int app_perf_clear_ms, app_perf_screens_ms, app_perf_chrome_ms;
 extern volatile bool g_ui_freeze;   /* debug: stop rendering for a stable framebuffer dump */
 
 void app_go(scid_t id, int dir);
