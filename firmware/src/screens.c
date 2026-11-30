@@ -3433,14 +3433,16 @@ void screens_update(float dt) {
             int det = enc_acc / 4;   /* EC11: four quadrature edges per detent */
             enc_acc -= det * 4;
             if (det) {
-                int delta = det * 5;  /* one detent = 5/100 volume */
+                int delta = -det * 5;  /* one detent = 5/100 volume; UI direction */
                 char c[24];
                 snprintf(c, sizeof c, "VOLSTEP,%d", delta);
                 if (btmap_subscribed()) {
                     btmap_media_cmd(c);
                     app_toast(delta > 0 ? "VOL +5" : "VOL -5");
+                    g.toastT = 0.45f;
                 } else {
                     app_toast("NO BT LINK");
+                    g.toastT = 0.45f;
                 }
             }
         }

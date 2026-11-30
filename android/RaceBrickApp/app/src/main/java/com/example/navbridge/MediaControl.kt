@@ -161,7 +161,15 @@ object MediaControl {
             val direction = if (deltaPercent >= 0) 1 else -1
             val target = (cur + direction * step.coerceAtLeast(1)).coerceIn(0, max)
             am.setStreamVolume(AudioManager.STREAM_MUSIC, target, AudioManager.FLAG_SHOW_UI)
-            true
+            val after = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+            if (after == cur) {
+                am.adjustStreamVolume(
+                    AudioManager.STREAM_MUSIC,
+                    if (direction > 0) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER,
+                    AudioManager.FLAG_SHOW_UI,
+                )
+            }
+            am.getStreamVolume(AudioManager.STREAM_MUSIC) != cur
         }.getOrDefault(false)
     }
 
