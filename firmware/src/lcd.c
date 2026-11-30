@@ -26,7 +26,7 @@ static const char *TAG = "lcd";
 static esp_lcd_panel_io_handle_t s_io;
 static esp_lcd_panel_handle_t    s_panel;
 static SemaphoreHandle_t         s_flush_done;
-static uint16_t                 *s_bounce;      /* internal DMA strip buffer */
+static uint16_t                 *s_bounce[2];   /* internal DMA strip buffers */
 #define BOUNCE_LINES 16
 
 #define BL_LEDC_MODE  LEDC_LOW_SPEED_MODE
@@ -75,9 +75,12 @@ void lcd_set_brightness(int percent) {
 }
 
 void lcd_init(void) {
-    s_flush_done = xSemaphoreCreateBinary();
-    s_bounce = (uint16_t *)heap_caps_malloc((size_t)LCD_W * BOUNCE_LINES * sizeof(uint16_t),
-                                            MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT | MALLOC_CAP_DMA);
+    s_flush_done = xSemaphoreCreateCounting(32, 0);
+    for (int i = 0; i < 2; i++) {
+        s_bounce[i] = (uint16_t *)heap_caps_malloc(
+            (size_t)LCD_W * BOUNCE_LINES * sizeof(uint16_t),
+            MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT | MALLOC_CAP_DMA);
+    }
 
     /* ---- SPI bus ---- */
     spi_bus_config_t buscfg = {
@@ -140,6 +143,27 @@ void lcd_set_gap(int x, int y) {
     esp_lcd_panel_set_gap(s_panel, x, y);
 }
 
+static void flush_strips(const uint16_t *fb, int x, int y, int w, int h, int stride) {
+    int buf = 0;
+    int queued = 0;
+    for (int yy = 0; yy < h; yy += BOUNCE_LINES) {
+        int n = (h - yy) < BOUNCE_LINES ? (h - yy) : BOUNCE_LINES;
+        if (queued >= 2) {
+            xSemaphoreTake(s_flush_done, portMAX_DELAY);
+            queued--;
+        }
+        for (int r = 0; r < n; r++) {
+            memcpy(s_bounce[buf] + (size_t)r * w,
+                   fb + (size_t)(y + yy + r) * stride + x,
+                   (size_t)w * sizeof(uint16_t));
+        }
+        esp_lcd_panel_draw_bitmap(s_panel, x, y + yy, x + w, y + yy + n, s_bounce[buf]);
+        buf ^= 1;
+        queued++;
+    }
+    while (queued-- > 0) xSemaphoreTake(s_flush_done, portMAX_DELAY);
+}
+
 void lcd_flush_rect(const uint16_t *fb, int x, int y, int w, int h) {
     if (!fb || w <= 0 || h <= 0) return;
     if (x < 0) { w += x; x = 0; }
@@ -147,31 +171,18 @@ void lcd_flush_rect(const uint16_t *fb, int x, int y, int w, int h) {
     if (x + w > LCD_W) w = LCD_W - x;
     if (y + h > LCD_H) h = LCD_H - y;
     if (w <= 0 || h <= 0) return;
-    if (!s_bounce) { lcd_flush(fb); return; }
-    for (int yy = 0; yy < h; yy += BOUNCE_LINES) {
-        int n = (h - yy) < BOUNCE_LINES ? (h - yy) : BOUNCE_LINES;
-        for (int r = 0; r < n; r++) {
-            memcpy(s_bounce + (size_t)r * w,
-                   fb + (size_t)(y + yy + r) * LCD_W + x,
-                   (size_t)w * sizeof(uint16_t));
-        }
-        esp_lcd_panel_draw_bitmap(s_panel, x, y + yy, x + w, y + yy + n, s_bounce);
-        xSemaphoreTake(s_flush_done, portMAX_DELAY);
-    }
+    if (!s_bounce[0] || !s_bounce[1]) { lcd_flush(fb); return; }
+    flush_strips(fb, x, y, w, h, LCD_W);
 }
 
 void lcd_flush(const uint16_t *fb) {
-    if (!s_bounce) {   /* fallback (may not work with a PSRAM framebuffer) */
+    if (!fb) return;
+    if (!s_bounce[0] || !s_bounce[1]) {   /* fallback (may not work with a PSRAM framebuffer) */
         esp_lcd_panel_draw_bitmap(s_panel, 0, 0, LCD_W, LCD_H, fb);
         xSemaphoreTake(s_flush_done, portMAX_DELAY);
         return;
     }
-    /* the framebuffer lives in PSRAM; SPI DMA is happier with internal RAM, so
-     * copy it to a small internal strip buffer and send the frame in strips */
-    for (int y = 0; y < LCD_H; y += BOUNCE_LINES) {
-        int h = (LCD_H - y) < BOUNCE_LINES ? (LCD_H - y) : BOUNCE_LINES;
-        memcpy(s_bounce, fb + (size_t)y * LCD_W, (size_t)h * LCD_W * sizeof(uint16_t));
-        esp_lcd_panel_draw_bitmap(s_panel, 0, y, LCD_W, y + h, s_bounce);
-        xSemaphoreTake(s_flush_done, portMAX_DELAY);
-    }
+    /* Two internal strips are queued at a time: PSRAM copy of strip N+1
+     * overlaps the SPI DMA of strip N. */
+    flush_strips(fb, 0, 0, LCD_W, LCD_H, LCD_W);
 }
