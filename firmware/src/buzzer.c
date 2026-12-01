@@ -54,6 +54,7 @@ static const note_t *s_seq = 0;
 static int  s_n = 0, s_i = 0;
 static int64_t s_next = 0;
 static bool s_active = false;
+static bool s_force_volume = false;
 
 void buzzer_set_volume(int volume_percent) {
     if (volume_percent < 0) volume_percent = 0;
@@ -74,8 +75,9 @@ void buzzer_update(void) {
     int64_t now = esp_timer_get_time();
     if (now < s_next) return;
     s_i++;
-    if (s_i >= s_n) { s_active = false; buzzer_off(); return; }
-    if (s_seq[s_i].freq == 0) buzzer_off(); else buzzer_tone(s_seq[s_i].freq, s_vol);
+    if (s_i >= s_n) { s_active = false; s_force_volume = false; buzzer_off(); return; }
+    int vol = s_force_volume ? 100 : s_vol;
+    if (s_seq[s_i].freq == 0) buzzer_off(); else buzzer_tone(s_seq[s_i].freq, vol);
     s_next = now + (int64_t)s_seq[s_i].ms * 1000;
 }
 
@@ -107,5 +109,18 @@ void buzzer_play_id(int id) {
     case SND_CALIB:   buzzer_play(calib, 4); break;
     case SND_FIX:     buzzer_play(fix, 3); break;
     case SND_MAX_DUDUDU: buzzer_play(maxd, (int)(sizeof(maxd) / sizeof(maxd[0]))); break;
+    case SND_LAP: {
+        static const note_t lap[] = {{988, 110}, {1319, 120}, {1568, 180}};
+        buzzer_play(lap, (int)(sizeof(lap) / sizeof(lap[0])));
+        break;
     }
+    }
+}
+
+void buzzer_play_id_force(int id) {
+    s_force_volume = true;
+    int old = s_vol;
+    s_vol = 100;
+    buzzer_play_id(id);
+    s_vol = old;
 }

@@ -3752,6 +3752,9 @@ void screens_update(float dt) {
             if (e->lap_event) {
                 e->lap_event = false;
                 g.rec_flash = 2.0f;
+                /* Outlap and every subsequent start-line crossing: alert even
+                 * when Settings volume is muted. */
+                buzzer_play_id_force(SND_LAP);
             }
         }
         break;
@@ -3860,7 +3863,7 @@ static void cb_race_saved_home(void) {
 
 static void cb_abandon_race_yes(void) {
     race_store_abort();
-    app_back();
+    app_go(SC_RACE_MENU, 1);
 }
 
 static void cb_abandon_race_no(void) {
