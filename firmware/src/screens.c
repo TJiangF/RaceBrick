@@ -443,6 +443,11 @@ static void perf_update(float dt) {
                         g.perf_speed0 = spd;
                         g.perf_time = 0;
                         g.perf_dist = 0;
+                        g.perf_curve_n = 0;
+                        g.perf_curve[g.perf_curve_n++] = (perf_sample_t){
+                            0, (int16_t)lroundf(spd * 10.0f),
+                            (int16_t)lroundf(live_fwd * 100.0f)
+                        };
                         g.perf_state = 2;
                         break;
                     }
@@ -457,13 +462,24 @@ static void perf_update(float dt) {
         perf_range(&start, &end);
         bool accel = start < end;
         bool done = accel ? (spd >= (float)end) : (spd <= (float)end + 1.0f);
+        int t_ms = (int)lroundf(g.perf_time * 1000.0f);
+        int last_ms = g.perf_curve_n ? g.perf_curve[g.perf_curve_n - 1].t_ms : -1000;
+        if (g.perf_curve_n < PERF_CURVE_POINTS && t_ms - last_ms >= 250) {
+            g.perf_curve[g.perf_curve_n++] = (perf_sample_t){
+                (uint16_t)(t_ms > 65535 ? 65535 : t_ms),
+                (int16_t)lroundf(spd * 10.0f),
+                (int16_t)lroundf(live_fwd * 100.0f)
+            };
+        }
         if (done) {
             g.perf_state = 3;
-            app_perf_record_add(g.perf_mode, start, end, g.perf_time, g.perf_dist);
+            app_perf_record_add(g.perf_mode, start, end, g.perf_time, g.perf_dist,
+                                g.perf_curve, g.perf_curve_n);
         } else if (g.perf_time > 30.0f) {
             g.perf_state = 0;
             g.perf_time = 0;
             g.perf_dist = 0;
+            g.perf_curve_n = 0;
         }
     }
 }
@@ -495,7 +511,60 @@ static void render_perf_records(void) {
         gfx_text_right(CW - 12, y + 4, b, r->mode == 1 ? PAL.orange : PAL.cyan, 0);
         gfx_text(12, y + 20, i == 0 ? "LATEST" : "RECORD", PAL.dim, 0);
     }
-    gfx_text_center(CW / 2, HINT_Y, "UP/DN SELECT   BACK", PAL.dim, 0);
+    gfx_text_center(CW / 2, HINT_Y, "UP/DN SELECT   PUSH DETAIL   BACK", PAL.dim, 0);
+}
+
+static void render_perf_record_detail(void) {
+    if (g.sel < 0 || g.sel >= g.perf_rec_n) { app_back(); return; }
+    perf_record_t *r = &g.perf_records[g.sel];
+    char b[48], b2[32];
+    gfx_fill(0, 0, CW, CH, PAL.stage);
+    gfx_text(6, 2, "PERF RECORD", PAL.cyan, 1);
+    gfx_text_right(CW - 6, 2, r->car[0] ? r->car : "unknown", PAL.text, 1);
+    const char *mode = r->mode == 0 ? "0-100" : (r->mode == 1 ? "100-0" : "CUSTOM");
+    snprintf(b, sizeof b, "%s  %d-%d KM/H", mode, r->speed_a, r->speed_b);
+    gfx_text(6, 20, b, PAL.dim, 0);
+    u_fmt_time(b2, sizeof b2, r->seconds);
+    snprintf(b, sizeof b, "%s   %.0f M", b2, (double)r->distance_m);
+    gfx_text(6, 34, b, PAL.text, 0);
+
+    int gx = 22, gy = 54, gw = CW - 38, gh = 172;
+    gfx_rect(gx, gy, gw, gh, PAL.line);
+    gfx_text(gx, gy + gh + 2, "TIME", PAL.dim, 0);
+    gfx_text(gx + gw - 10, gy - 12, "SPEED", PAL.cyan, 0);
+    gfx_text(gx + gw - 70, gy - 12, "G", PAL.yellow, 0);
+    for (int i = 1; i < 4; i++) {
+        int y = gy + gh * i / 4;
+        gfx_hline(gx + 1, y, gw - 2, PAL.line2);
+    }
+    if (r->sample_count < 2) {
+        gfx_text_center(gx + gw / 2, gy + gh / 2, "NO CURVE DATA", PAL.dim, 1);
+    } else {
+        int max_t = r->samples[r->sample_count - 1].t_ms;
+        if (max_t < 1) max_t = 1;
+        int max_sp = 1, max_g = 1;
+        for (int i = 0; i < r->sample_count; i++) {
+            if (r->samples[i].speed10 > max_sp) max_sp = r->samples[i].speed10;
+            int ag = abs(r->samples[i].g100);
+            if (ag > max_g) max_g = ag;
+        }
+        int px = gx + 1, py = gy + gh - 1;
+        int pgx = gx + 1, pgy = gy + gh / 2;
+        for (int i = 0; i < r->sample_count; i++) {
+            perf_sample_t *s = &r->samples[i];
+            int x = gx + 1 + (int)((int64_t)(gw - 2) * s->t_ms / max_t);
+            int y = gy + gh - 2 - (int)((int64_t)(gh - 4) * s->speed10 / max_sp);
+            int gy2 = gy + gh / 2 - (int)((int64_t)(gh / 2 - 2) * s->g100 / max_g);
+            if (i > 0) {
+                gfx_line(px, py, x, y, PAL.cyan);
+                gfx_line(pgx, pgy, x, gy2, PAL.yellow);
+            }
+            px = x; py = y; pgx = x; pgy = gy2;
+        }
+        snprintf(b, sizeof b, "MAX %d KM/H", (max_sp + 9) / 10);
+        gfx_text_right(gx + gw, gy + 4, b, PAL.cyan, 0);
+    }
+    gfx_text_center(CW / 2, HINT_Y, "BACK EXIT", PAL.dim, 0);
 }
 
 static void render_perf_mode_boxes(void) {
@@ -3395,6 +3464,8 @@ void screens_enter(scid_t id) {
     case SC_PERF_RECORDS:
         g.sel = 0;
         break;
+    case SC_PERF_RECORD_DETAIL:
+        break;
     case SC_NAV: g.entered = false; g.nav_menu = 0; g.nav_sel = 0; break;
     case SC_PHONE: g.entered = false; break;
     case SC_MEDIA:
@@ -4971,6 +5042,9 @@ void screens_chrome(void) {
     case SC_NAV_MENU: snprintf(g.status, sizeof g.status, "NAVIGATION MENU"); break;
     case SC_PERF_RECORDS:
         snprintf(g.status, sizeof g.status, "PERF RECORDS - %d", g.perf_rec_n);
+        break;
+    case SC_PERF_RECORD_DETAIL:
+        snprintf(g.status, sizeof g.status, "PERF RECORD DETAIL");
         break;
     case SC_PERF: {
         char mode[24];

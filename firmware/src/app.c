@@ -909,13 +909,18 @@ typedef struct {
 static void perf_records_load(void) {
     nvs_handle_t h;
     if (nvs_open("rb", NVS_READONLY, &h) != ESP_OK) return;
-    perf_blob_t blob;
-    size_t len = sizeof(blob);
-    if (nvs_get_blob(h, "perfrec", &blob, &len) == ESP_OK &&
-        len >= offsetof(perf_blob_t, rec) && blob.count <= PERF_REC_MAX) {
-        g.perf_rec_n = (int)blob.count;
-        if (g.perf_rec_n > 0)
-            memcpy(g.perf_records, blob.rec, sizeof(perf_record_t) * (size_t)g.perf_rec_n);
+    perf_blob_t *blob = (perf_blob_t *)heap_caps_malloc(
+        sizeof(perf_blob_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (blob) {
+        size_t len = sizeof(*blob);
+        if (nvs_get_blob(h, "perfrec2", blob, &len) == ESP_OK &&
+            len >= offsetof(perf_blob_t, rec) && blob->count <= PERF_REC_MAX) {
+            g.perf_rec_n = (int)blob->count;
+            if (g.perf_rec_n > 0)
+                memcpy(g.perf_records, blob->rec,
+                       sizeof(perf_record_t) * (size_t)g.perf_rec_n);
+        }
+        free(blob);
     }
     nvs_close(h);
 }
@@ -923,18 +928,23 @@ static void perf_records_load(void) {
 static void perf_records_save(void) {
     nvs_handle_t h;
     if (nvs_open("rb", NVS_READWRITE, &h) != ESP_OK) return;
-    perf_blob_t blob;
-    memset(&blob, 0, sizeof(blob));
-    blob.count = (uint32_t)g.perf_rec_n;
-    if (g.perf_rec_n > 0)
-        memcpy(blob.rec, g.perf_records, sizeof(perf_record_t) * (size_t)g.perf_rec_n);
-    nvs_set_blob(h, "perfrec", &blob, sizeof(blob));
-    nvs_commit(h);
+    perf_blob_t *blob = (perf_blob_t *)heap_caps_calloc(
+        1, sizeof(perf_blob_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (blob) {
+        blob->count = (uint32_t)g.perf_rec_n;
+        if (g.perf_rec_n > 0)
+            memcpy(blob->rec, g.perf_records,
+                   sizeof(perf_record_t) * (size_t)g.perf_rec_n);
+        nvs_set_blob(h, "perfrec2", blob, sizeof(*blob));
+        nvs_commit(h);
+        free(blob);
+    }
     nvs_close(h);
 }
 
 void app_perf_record_add(int mode, int speed_a, int speed_b,
-                         float seconds, float distance_m) {
+                         float seconds, float distance_m,
+                         const perf_sample_t *samples, int sample_count) {
     if (g.perf_rec_n >= PERF_REC_MAX) {
         memmove(&g.perf_records[1], &g.perf_records[0],
                 sizeof(perf_record_t) * (PERF_REC_MAX - 1));
@@ -952,7 +962,21 @@ void app_perf_record_add(int mode, int speed_a, int speed_b,
     r->seconds = seconds;
     r->distance_m = distance_m;
     r->timestamp = (uint32_t)time(NULL);
+    snprintf(r->car, sizeof(r->car), "unknown");
+    if (samples && sample_count > 0) {
+        if (sample_count > PERF_CURVE_POINTS) sample_count = PERF_CURVE_POINTS;
+        r->sample_count = (uint16_t)sample_count;
+        memcpy(r->samples, samples, sizeof(perf_sample_t) * (size_t)sample_count);
+    }
     perf_records_save();
+}
+
+bool app_perf_rename(int index, const char *car) {
+    if (index < 0 || index >= g.perf_rec_n) return false;
+    snprintf(g.perf_records[index].car, sizeof(g.perf_records[index].car), "%s",
+             car && car[0] ? car : "unknown");
+    perf_records_save();
+    return true;
 }
 
 void app_init(void) {

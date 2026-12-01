@@ -79,6 +79,24 @@ data class RaceLogEntry(
     val lapTimes: List<Double>,
 )
 
+data class PerfSample(
+    val tMs: Int,
+    val speedKmh: Double,
+    val g: Double,
+)
+
+data class PerfRecord(
+    val index: Int,
+    val mode: Int,
+    val speedA: Int,
+    val speedB: Int,
+    val seconds: Double,
+    val distanceM: Double,
+    val timestamp: Long,
+    val car: String,
+    val samples: List<PerfSample>,
+)
+
 data class RaceLogDetail(
     val entry: RaceLogEntry,
     val trace: List<android.graphics.PointF>,
@@ -207,6 +225,43 @@ object RaceApi {
             geoRef = geoRef,
             sections = sections,
         )
+    }
+
+    fun perfRecords(base: String): List<PerfRecord> {
+        val root = JSONObject(get(base, "/api/perf/records").toString(StandardCharsets.UTF_8))
+        val arr = root.optJSONArray("records") ?: JSONArray()
+        val out = ArrayList<PerfRecord>(arr.length())
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val samples = ArrayList<PerfSample>()
+            val sa = o.optJSONArray("samples")
+            if (sa != null) for (j in 0 until sa.length()) {
+                val q = sa.optJSONArray(j) ?: continue
+                if (q.length() < 3) continue
+                samples += PerfSample(
+                    tMs = q.optInt(0),
+                    speedKmh = q.optInt(1) / 10.0,
+                    g = q.optInt(2) / 100.0,
+                )
+            }
+            out += PerfRecord(
+                index = o.optInt("index", i),
+                mode = o.optInt("mode", 0),
+                speedA = o.optInt("speed_a", 0),
+                speedB = o.optInt("speed_b", 0),
+                seconds = o.optDouble("seconds", 0.0),
+                distanceM = o.optDouble("distance_m", 0.0),
+                timestamp = o.optLong("timestamp", 0L),
+                car = o.optString("car", "unknown").ifBlank { "unknown" },
+                samples = samples,
+            )
+        }
+        return out
+    }
+
+    fun renamePerfRecord(base: String, index: Int, car: String) {
+        val encoded = URLEncoder.encode(car, StandardCharsets.UTF_8.name())
+        post(base, "/api/perf/rename?index=$index&car=$encoded")
     }
 
     fun renameLogs(base: String, from: String, to: String) {

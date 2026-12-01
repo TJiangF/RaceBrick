@@ -1668,6 +1668,45 @@ static esp_err_t h_api_track_image(httpd_req_t *req) {
     return httpd_resp_send(req, ok ? "{\"ok\":1}" : "{\"ok\":0}", HTTPD_RESP_USE_STRLEN);
 }
 
+static esp_err_t h_api_perf_records(httpd_req_t *req) {
+    const int cap = 65536;
+    char *b = (char *)heap_caps_malloc(cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!b) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "oom");
+        return ESP_FAIL;
+    }
+    int n = snprintf(b, cap, "{\"count\":%d,\"records\":[", g.perf_rec_n);
+    for (int i = 0; i < g.perf_rec_n && n < cap - 4096; i++) {
+        const perf_record_t *r = &g.perf_records[i];
+        n += snprintf(b + n, cap - n,
+            "%s{\"index\":%d,\"mode\":%u,\"speed_a\":%d,\"speed_b\":%d,"
+            "\"seconds\":%.3f,\"distance_m\":%.2f,\"timestamp\":%lu,\"car\":\"%s\",\"samples\":[",
+            i ? "," : "", i, (unsigned)r->mode, r->speed_a, r->speed_b,
+            (double)r->seconds, (double)r->distance_m,
+            (unsigned long)r->timestamp, r->car[0] ? r->car : "unknown");
+        for (int k = 0; k < r->sample_count && k < PERF_CURVE_POINTS && n < cap - 64; k++) {
+            const perf_sample_t *s = &r->samples[k];
+            n += snprintf(b + n, cap - n, "%s[%u,%d,%d]",
+                          k ? "," : "", (unsigned)s->t_ms, s->speed10, s->g100);
+        }
+        n += snprintf(b + n, cap - n, "]}");
+    }
+    n += snprintf(b + n, cap - n, "]}");
+    httpd_resp_set_type(req, "application/json");
+    esp_err_t rr = httpd_resp_send(req, b, n);
+    free(b);
+    return rr;
+}
+static esp_err_t h_api_perf_rename(httpd_req_t *req) {
+    int index = query_int(req, "index", -1);
+    char car[16] = {0};
+    bool has = query_str(req, "car", car, sizeof(car)) && car[0];
+    bool ok = has && app_perf_rename(index, car);
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_send(req, ok ? "{\"ok\":1}" : "{\"ok\":0}",
+                           HTTPD_RESP_USE_STRLEN);
+}
+
 static esp_err_t h_api_track_image_info(httpd_req_t *req) {
     int id = query_int(req, "id", -1);
     int w = 0, h = 0;
@@ -1690,7 +1729,7 @@ static void start_httpd(void) {
     if (s_httpd) return;
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.stack_size = 16384;
-    cfg.max_uri_handlers = 32;   /* UI + debug + race storage + satellite */
+    cfg.max_uri_handlers = 34;   /* UI + debug + race storage + satellite */
     if (httpd_start(&s_httpd, &cfg) != ESP_OK) { s_httpd = NULL; return; }
     httpd_uri_t u1 = { .uri = "/", .method = HTTP_GET, .handler = h_index };
     httpd_uri_t u2 = { .uri = "/status", .method = HTTP_GET, .handler = h_status };
@@ -1723,6 +1762,8 @@ static void start_httpd(void) {
     httpd_uri_t u27 = { .uri = "/api/v2/manifest", .method = HTTP_GET, .handler = h_api_v2_manifest };
     httpd_uri_t u28 = { .uri = "/api/session/chunk", .method = HTTP_GET, .handler = h_api_session_chunk };
     httpd_uri_t u29 = { .uri = "/api/transfer", .method = HTTP_POST, .handler = h_api_transfer };
+    httpd_uri_t u32 = { .uri = "/api/perf/records", .method = HTTP_GET, .handler = h_api_perf_records };
+    httpd_uri_t u33 = { .uri = "/api/perf/rename", .method = HTTP_POST, .handler = h_api_perf_rename };
     httpd_register_uri_handler(s_httpd, &u1);
     httpd_register_uri_handler(s_httpd, &u2);
     httpd_register_uri_handler(s_httpd, &u3);
@@ -1752,6 +1793,8 @@ static void start_httpd(void) {
     httpd_register_uri_handler(s_httpd, &u27);
     httpd_register_uri_handler(s_httpd, &u28);
     httpd_register_uri_handler(s_httpd, &u29);
+    httpd_register_uri_handler(s_httpd, &u32);
+    httpd_register_uri_handler(s_httpd, &u33);
     httpd_register_uri_handler(s_httpd, &u30);
     httpd_register_uri_handler(s_httpd, &u31);
 }

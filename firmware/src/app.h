@@ -12,7 +12,7 @@ typedef enum {
     SC_IMU_CALIB, SC_HOME, SC_RACE_MENU, SC_NAV_MENU, SC_TRACK_EDIT, SC_SETTINGS, SC_MODE_SELECT,
     SC_NEW_TRACK_MARK_START, SC_REC_LAP_SELECT, SC_REC_PREVIEW, SC_RACING, SC_RACING_RECORDED, SC_LAP_SELECT, SC_SECTION_MARKING,
     SC_VEHICLE_SELECT, SC_TRACK_NAMING, SC_TRACK_LIST, SC_HISTORY, SC_HISTORY_DETAIL,
-    SC_GPS_DEBUG, SC_LOCATION, SC_SOUND, SC_IMU_DEBUG, SC_BTN_DEBUG, SC_FLASH, SC_TRACK_START, SC_TRACK_DETAIL, SC_PERF, SC_PERF_RECORDS, SC_WIFI_SETUP, SC_NAV, SC_PHONE, SC_MEDIA, SC_CONFIRM, SC_COVER_TEST, SC_COLOR_TUNE, SC_COUNT
+    SC_GPS_DEBUG, SC_LOCATION, SC_SOUND, SC_IMU_DEBUG, SC_BTN_DEBUG, SC_FLASH, SC_TRACK_START, SC_TRACK_DETAIL, SC_PERF, SC_PERF_RECORDS, SC_PERF_RECORD_DETAIL, SC_WIFI_SETUP, SC_NAV, SC_PHONE, SC_MEDIA, SC_CONFIRM, SC_COVER_TEST, SC_COLOR_TUNE, SC_COUNT
 } scid_t;
 
 typedef void (*action_fn)(void);
@@ -42,7 +42,14 @@ typedef struct {
     bool valid;
 } reclap_t;
 
-#define PERF_REC_MAX 24
+#define PERF_REC_MAX 16
+#define PERF_CURVE_POINTS 128
+
+typedef struct {
+    uint16_t t_ms;
+    int16_t  speed10;    /* km/h * 10 */
+    int16_t  g100;       /* forward acceleration * 100 */
+} perf_sample_t;
 
 typedef struct {
     uint8_t  mode;       /* 0=0-100, 1=100-0, 2=custom */
@@ -51,6 +58,9 @@ typedef struct {
     float    seconds;
     float    distance_m;
     uint32_t timestamp;
+    char     car[16];
+    uint16_t sample_count;
+    perf_sample_t samples[PERF_CURVE_POINTS];
 } perf_record_t;
 
 typedef struct {
@@ -163,6 +173,8 @@ typedef struct {
     float   perf_dist;         /* metres travelled during current run */
     perf_record_t perf_records[PERF_REC_MAX];
     int     perf_rec_n;
+    perf_sample_t perf_curve[PERF_CURVE_POINTS];
+    int     perf_curve_n;
     int prev_fix;              /* last GPS fix_type, for the 3D-fix sound */
     bool marked; float postTimer;
     int panel;
@@ -200,7 +212,9 @@ extern volatile bool g_ui_freeze;   /* debug: stop rendering for a stable frameb
 void app_go(scid_t id, int dir);
 void app_sort_tracks(void);
 void app_perf_record_add(int mode, int speed_a, int speed_b,
-                         float seconds, float distance_m);
+                         float seconds, float distance_m,
+                         const perf_sample_t *samples, int sample_count);
+bool app_perf_rename(int index, const char *car);
 void app_back(void);
 void app_go_home(int delta);
 void app_go_home_to(int idx);

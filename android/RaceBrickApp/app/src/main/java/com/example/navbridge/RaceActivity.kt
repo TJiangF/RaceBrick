@@ -80,6 +80,7 @@ class RaceActivity : LocalizedActivity() {
     private var tracks: List<RaceTrack> = emptyList()
     private var sessions: List<RaceSession> = emptyList()
     private var logs: List<RaceLogEntry> = emptyList()
+    private var perfRecords: List<PerfRecord> = emptyList()
     private val traceCache = HashMap<Int, Map<Int, TraceData>>()
     private val sessionLapCache = HashMap<Int, List<LapDetail>>()
     private val logTraceCache = HashMap<Int, List<android.graphics.PointF>>()
@@ -89,6 +90,7 @@ class RaceActivity : LocalizedActivity() {
     private var logFilterName: String? = null
     private var showingSessions = false
     private var showingLogs = false
+    private var showingPerfRecords = false
     private var directPending = false
     private var awaitingWriteSettings = false
     private var offlineMode = false
@@ -132,6 +134,7 @@ class RaceActivity : LocalizedActivity() {
         val traces: Map<Int, Map<Int, TraceData>>,
         val details: Map<Int, TrackDetail>,
         val satellites: Map<Int, TrackSatellite>,
+        val perf: List<PerfRecord> = emptyList(),
         val satelliteError: String? = null,
     )
 
@@ -164,14 +167,22 @@ class RaceActivity : LocalizedActivity() {
         findViewById<Button>(R.id.btnRaceTracks).setOnClickListener {
             showingSessions = false
             showingLogs = false
+            showingPerfRecords = false
             logFilterName = null
             renderTracks()
         }
         findViewById<Button>(R.id.btnRaceLogs).setOnClickListener {
             showingSessions = false
             showingLogs = true
+            showingPerfRecords = false
             logFilterName = null
             renderLogs()
+        }
+        findViewById<Button>(R.id.btnRacePerf).setOnClickListener {
+            showingSessions = false
+            showingLogs = false
+            showingPerfRecords = true
+            renderPerfRecords()
         }
 
         if (offlineMode) {
@@ -312,6 +323,7 @@ class RaceActivity : LocalizedActivity() {
         status("正在读取 Local App 数据…")
         worker.execute {
             var deviceLogs: List<RaceLogEntry> = emptyList()
+            var devicePerf: List<PerfRecord> = emptyList()
             runCatching {
                 val trackEntities = localDb.tracks()
                 val sessionEntities = localDb.sessions()
@@ -384,6 +396,9 @@ class RaceActivity : LocalizedActivity() {
                     deviceLogs = runCatching {
                         RaceApi.logs(RaceApi.baseUrl(this))
                     }.getOrElse { emptyList() }
+                    devicePerf = runCatching {
+                        RaceApi.perfRecords(RaceApi.baseUrl(this))
+                    }.getOrElse { emptyList() }
                 }
                 Triple(trackList, details, sessionList to traces)
             }.onSuccess { (t, d, s) ->
@@ -401,6 +416,7 @@ class RaceActivity : LocalizedActivity() {
                         )
                     }
                     logs = deviceLogs
+                    perfRecords = devicePerf
                     filterTrack = null
                     localMode = true
                     localUpdatedAt = localDb.summary().updatedAt
@@ -652,6 +668,7 @@ class RaceActivity : LocalizedActivity() {
                 publishLoad(gen, 8, "已读取 ${t.size} 条赛道")
                 val s = RaceApi.sessions(b)
                 val l = runCatching { RaceApi.logs(b) }.getOrElse { emptyList() }
+                val perf = runCatching { RaceApi.perfRecords(b) }.getOrElse { emptyList() }
                 publishLoad(gen, 15, "已读取 ${s.size} 条原始场次 / ${l.size} 条圈速记录")
                 val tc = HashMap<Int, Map<Int, TraceData>>()
                 for ((i, session) in s.withIndex()) {
@@ -667,7 +684,7 @@ class RaceActivity : LocalizedActivity() {
                     publishLoad(gen, 45 + 20 * (i + 1) / t.size.coerceAtLeast(1),
                         "正在读取赛道几何 ${i + 1}/${t.size}")
                 }
-                LoadedData(t, s, l, tc, details, emptyMap(), null)
+                LoadedData(t, s, l, tc, details, emptyMap(), perf, null)
             }.onSuccess { loaded ->
                 main.post {
                     if (gen != generation) return@post
@@ -675,6 +692,7 @@ class RaceActivity : LocalizedActivity() {
                     tracks = loaded.tracks
                     sessions = loaded.sessions
                     logs = loaded.logs
+                    perfRecords = loaded.perf
                     traceCache.clear()
                     traceCache.putAll(loaded.traces)
                     trackDetailCache.clear()
@@ -690,6 +708,7 @@ class RaceActivity : LocalizedActivity() {
                     when {
                         showingLogs -> renderLogs()
                         showingSessions -> renderSessions()
+                        showingPerfRecords -> renderPerfRecords()
                         else -> renderTracks()
                     }
                     loadSatellites(gen, loaded.tracks, loaded.details, directBound, internetNetwork)
@@ -768,6 +787,7 @@ class RaceActivity : LocalizedActivity() {
                 when {
                     showingLogs -> renderLogs()
                     showingSessions -> renderSessions()
+                    showingPerfRecords -> renderPerfRecords()
                     else -> renderTracks()
                 }
                 finishSatelliteLoad(gen, loaded, geo.size, error)
@@ -1175,6 +1195,98 @@ class RaceActivity : LocalizedActivity() {
             )
         }
         return card
+    }
+
+    private fun perfModeLabel(r: PerfRecord): String = when (r.mode) {
+        0 -> "0-100"
+        1 -> "100-0"
+        else -> "${r.speedA}-${r.speedB}"
+    }
+
+    private fun renderPerfRecords() {
+        llList.removeAllViews()
+        if (perfRecords.isEmpty()) {
+            empty("没有 Performance Records。设备端完成一次 0-100 / 100-0 / 自定义加减速后会出现在这里。")
+            return
+        }
+        for (r in perfRecords) {
+            val card = card()
+            card.addView(title(r.car.ifBlank { "unknown" }))
+            card.addView(meta(
+                "${perfModeLabel(r)} km/h  ·  ${formatLap(r.seconds)}  ·  " +
+                    String.format(Locale.US, "%.0f m", r.distanceM)
+            ))
+            card.addView(row(
+                button("曲线") { showPerfRecord(r) },
+                button("修改车型") { renamePerfRecord(r) },
+            ))
+            llList.addView(card)
+        }
+    }
+
+    private fun showPerfRecord(r: PerfRecord) {
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(8), dp(16), 0)
+        }
+        content.addView(title(r.car.ifBlank { "unknown" }))
+        content.addView(meta(
+            "${perfModeLabel(r)} km/h  ·  ${formatLap(r.seconds)}  ·  " +
+                String.format(Locale.US, "%.0f m", r.distanceM)
+        ))
+        content.addView(PerfCurveView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(280),
+            ).apply { topMargin = dp(10) }
+            setData(r.samples)
+        })
+        content.addView(row(button("修改车型") { renamePerfRecord(r) }))
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Performance Record")
+            .setView(ScrollView(this).apply { addView(content) })
+            .setPositiveButton("关闭", null)
+            .create()
+        dialog.show()
+        Lang.localizeDialog(dialog)
+    }
+
+    private fun renamePerfRecord(r: PerfRecord) {
+        val et = EditText(this).apply {
+            setText(r.car.ifBlank { "unknown" })
+            filters = arrayOf(InputFilter.LengthFilter(15))
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("修改车型名称")
+            .setView(et)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("保存", null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val name = et.text.toString().trim().ifBlank { "unknown" }
+                dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = false
+                status("正在同步车型名称…")
+                worker.execute {
+                    runCatching { RaceApi.renamePerfRecord(base(), r.index, name) }
+                        .onSuccess {
+                            main.post {
+                                perfRecords = perfRecords.map {
+                                    if (it.index == r.index) it.copy(car = name) else it
+                                }
+                                status("车型名称已同步：$name")
+                                toast("已同步到设备")
+                                if (showingPerfRecords) renderPerfRecords()
+                                dialog.dismiss()
+                            }
+                        }
+                        .onFailure { e -> main.post {
+                            dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = true
+                            fail("车型名称同步失败：${e.message}")
+                        } }
+                }
+            }
+        }
+        dialog.show()
     }
 
     private fun renderLogs() {
