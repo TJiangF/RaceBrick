@@ -678,7 +678,15 @@ static void engine_led_state(engine_t *e) {
     int *out = e->leds;
     for (int i = 0; i < LED_COUNT; i++) out[i] = 0;
     float diff = e->deltaSeg;
-    if (isnan(diff) || fabsf(diff) < 0.02f) return;
+    if (isnan(diff) || fabsf(diff) < DELTA_DEADBAND_S) {
+        /* Within the deadband: the two centre LEDs are yellow, not a
+         * flickering red/green pair. */
+        if (e->hasBestLap) {
+            out[4] = 3;
+            out[5] = 3;
+        }
+        return;
+    }
     int n = (int)ceilf(fabsf(diff) / LED_SEG_PER_LED);
     if (n < 1) n = 1;
     if (n > MAX_LED) n = MAX_LED;

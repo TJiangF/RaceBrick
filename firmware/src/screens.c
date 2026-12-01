@@ -1522,6 +1522,20 @@ static void racing_map(bool recorded, engine_t *e, float dt) {
     }
 }
 
+static float delta_display_value(engine_t *e) {
+    static int last_lap = -1;
+    static float shown = 0.0f;
+    static bool valid = false;
+    if (!valid || e->lap != last_lap) {
+        last_lap = e->lap;
+        shown = e->diff;
+        valid = true;
+    } else if (fabsf(e->diff - shown) >= DELTA_DEADBAND_S) {
+        shown = e->diff;
+    }
+    return shown;
+}
+
 static void render_racing_panel(bool recorded, engine_t *e, float dt) {
     char b[24], b2[24];
     if (g.panel == 0) {
@@ -1535,8 +1549,9 @@ static void render_racing_panel(bool recorded, engine_t *e, float dt) {
             gfx_text_right(CW - 10, 4, b2, PAL.dim, 1);
             u_fmt_time(b, sizeof b, e->elapsed);
             gfx_text_center(CW / 2, 20, b, PAL.white, 5);
-            u_fmt_delta(b2, sizeof b2, e->diff, 3);
-            uint16_t dc = fabsf(e->diff) < 0.02f ? PAL.dim : (e->diff > 0 ? PAL.red : PAL.green);
+            float delta_show = delta_display_value(e);
+            u_fmt_delta(b2, sizeof b2, delta_show, 3);
+            uint16_t dc = fabsf(delta_show) < DELTA_DEADBAND_S ? PAL.dim : (delta_show > 0 ? PAL.red : PAL.green);
             gfx_text_center(CW / 2, 66, b2, dc, 4);
 
             int lx = 190, ly = 100, lw = CW - lx - 8, rh = 32;
@@ -1569,8 +1584,9 @@ static void render_racing_panel(bool recorded, engine_t *e, float dt) {
             gfx_text(rx, 6, "LIVE", PAL.dim, 1);
             u_fmt_time(b, sizeof b, e->elapsed);
             gfx_text(rx, 20, b, PAL.white, 2);
-            u_fmt_delta(b2, sizeof b2, e->diff, 3);
-            uint16_t dc = fabsf(e->diff) < 0.02f ? PAL.dim : (e->diff > 0 ? PAL.red : PAL.green);
+            float delta_show = delta_display_value(e);
+            u_fmt_delta(b2, sizeof b2, delta_show, 3);
+            uint16_t dc = fabsf(delta_show) < DELTA_DEADBAND_S ? PAL.dim : (delta_show > 0 ? PAL.red : PAL.green);
             gfx_text(rx, 44, b2, dc, 2);
             int shown = e->nLaps < 4 ? e->nLaps : 4;
             for (int k = 0; k < shown; k++) {
@@ -1596,8 +1612,9 @@ static void render_racing_panel(bool recorded, engine_t *e, float dt) {
             }
         }
     } else if (g.panel == 1) {
-        bool neutral = !isfinite((double)e->diff) || fabsf(e->diff) < 0.02f;
-        uint16_t top_bg = neutral ? PAL.surface : (e->diff > 0 ? PAL.red : PAL.green);
+        float delta_show = delta_display_value(e);
+        bool neutral = !isfinite((double)delta_show) || fabsf(delta_show) < DELTA_DEADBAND_S;
+        uint16_t top_bg = neutral ? PAL.surface : (delta_show > 0 ? PAL.red : PAL.green);
         gfx_fill(0, 0, CW, CH, PAL.stage);
         gfx_fill(0, 0, CW, CH / 2, top_bg);
 
@@ -1606,7 +1623,7 @@ static void render_racing_panel(bool recorded, engine_t *e, float dt) {
         snprintf(b2, sizeof b2, e->outlap_pending ? "OUTLAP" : "LAP %d", e->lap);
         gfx_text_right(CW - 12, 5, b2, PAL.white, 1);
         if (neutral) snprintf(b, sizeof b, "--.---");
-        else u_fmt_delta(b, sizeof b, e->diff, 3);
+        else u_fmt_delta(b, sizeof b, delta_show, 3);
         gfx_text_center(CW / 2, 18, b, PAL.white, 5);
 
         /* Live lap time is the second line. */

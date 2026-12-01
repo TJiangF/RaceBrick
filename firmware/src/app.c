@@ -571,6 +571,7 @@ static void ledfx_update(void) {
         for (int i = 0; i < LED_COUNT; i++) {
             if (g.leds[i] == 1) ws2812_set(i, 255, 0, 0);       /* slower -> red */
             else if (g.leds[i] == 2) ws2812_set(i, 0, 255, 0);  /* faster -> green */
+            else if (g.leds[i] == 3) ws2812_set(i, 255, 255, 0); /* neutral -> yellow */
         }
         break;
     default: break;
