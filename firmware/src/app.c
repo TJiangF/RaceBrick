@@ -157,6 +157,22 @@ static void seed_tracks(void) {
 
 
 /* ================= navigation ================= */
+static int track_sort_cmp(const void *a, const void *b) {
+    const track_t *ta = (const track_t *)a;
+    const track_t *tb = (const track_t *)b;
+    /* Highest revision first = most recently updated track. Equal revisions
+     * are ordered by name as requested. */
+    if (ta->revision != tb->revision)
+        return ta->revision < tb->revision ? 1 : -1;
+    int c = strcasecmp(ta->name, tb->name);
+    if (c) return c;
+    return strcmp(ta->name, tb->name);
+}
+
+void app_sort_tracks(void) {
+    if (g.ntracks > 1) qsort(g.tracks, (size_t)g.ntracks, sizeof(g.tracks[0]), track_sort_cmp);
+}
+
 void app_go(scid_t id, int dir) {
     if (id != g.cur && g.cur != SC_CONFIRM) {
         /* Navigating to a screen already in the history must trim the
@@ -984,6 +1000,7 @@ void app_init(void) {
                 g.ntracks++;
             }
         }
+        app_sort_tracks();
         if (g.ntracks > 0) {
             track_t *verify = (track_t *)malloc(sizeof(track_t));
             if (verify) {

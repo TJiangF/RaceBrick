@@ -1890,8 +1890,7 @@ static void render_track_detail(void) {
         map_start_line_arrow_m(&s_map, line_p, line_d, t->start_width,
                                t->reverse ? PAL.orange : PAL.red);
     }
-    title_c("TRACK", 3);
-    gfx_text_center(CW / 2, 174, t->name, PAL.cyan, 1);
+    gfx_text(6, 4, t->name, PAL.cyan, 1);
     gfx_text(190, 4, "BEST LAP", PAL.dim, 0);
     gfx_text(254, 16, "CW", PAL.green, 0);
     gfx_text_right(314, 16, "CCW", PAL.orange, 0);
@@ -4600,6 +4599,7 @@ void screens_handle(const event_t *ev) {
             t->store_slot = stored ? slot : -1;
             if (stored) track_img_clear(slot);
             if (g.ntracks < MAX_TRACKS) g.tracks[g.ntracks++] = *t;
+            app_sort_tracks();
             if (g.rec_raw_slot >= 0) {
                 if (stored) {
                     race_store_bind_track(g.rec_raw_slot, slot, t->name,
