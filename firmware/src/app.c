@@ -132,6 +132,8 @@ void app_rec_reset(void) {
     g.rec_last_fix_seq = 0;
     g.rec_prev_fix_us = 0;
     g.rec_lap_start_us = 0;
+    g.rec_lap_samples = 0;
+    g.rec_lap_bad_fix = false;
     if (g.rec_cap <= 0) app_rec_reserve(REC_INITIAL);
 }
 

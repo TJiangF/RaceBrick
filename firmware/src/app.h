@@ -129,6 +129,8 @@ typedef struct {
     float  rec_lap_time;       /* current lap elapsed (s) */
     float  rec_last_lap, rec_best_lap, rec_delta;
     int    rec_laps;           /* completed laps */
+    int    rec_lap_samples;    /* GNSS samples in current lap */
+    bool   rec_lap_bad_fix;    /* current lap lost full 3D lock */
 
     /* performance tests (0-100 / 100-0) */
     int     perf_mode;         /* 0 = 0-100, 1 = 100-0, 2 = custom range */

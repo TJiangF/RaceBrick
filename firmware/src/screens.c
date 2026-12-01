@@ -1226,13 +1226,16 @@ static void rec_capture_lap(void) {
         l->points[i].x = (g.sessionTrack.points[i].x - g.sessionTrack.nox) / g.sessionTrack.nscale;
         l->points[i].y = (g.sessionTrack.points[i].y - g.sessionTrack.noy) / g.sessionTrack.nscale;
     }
-    l->valid = true;
+    l->valid = !g.rec_lap_bad_fix && g.rec_lap_samples > 0;
     g.rec_lap_n++;
+    g.rec_lap_samples = 0;
+    g.rec_lap_bad_fix = false;
 }
 
 static int rec_selected_count(void) {
     int n = 0;
-    for (int i = 0; i < g.rec_lap_n; i++) if (g.rec_lap_sel & (1u << i)) n++;
+    for (int i = 0; i < g.rec_lap_n; i++)
+        if ((g.rec_lap_sel & (1u << i)) && g.rec_lap_data[i].valid) n++;
     return n;
 }
 
@@ -1242,7 +1245,7 @@ static bool rec_build_fusion(void) {
     static pt_t avg[TRK_N];
     memset(avg, 0, sizeof(avg));
     for (int i = 0; i < g.rec_lap_n; i++) {
-        if (!(g.rec_lap_sel & (1u << i))) continue;
+        if (!(g.rec_lap_sel & (1u << i)) || !g.rec_lap_data[i].valid) continue;
         for (int k = 0; k < TRK_N; k++) {
             avg[k].x += g.rec_lap_data[i].points[k].x;
             avg[k].y += g.rec_lap_data[i].points[k].y;
@@ -1372,7 +1375,7 @@ static void render_record_track(void) {
     }
     else if (gp->fix_type >= 2) { hint = "PUSH START"; hc = PAL.cyan; }
     else { hint = "WAIT 3D FIX"; hc = PAL.orange; }
-    gfx_text(rx, 112, hint, hc, 1);
+    gfx_text(rx, 132, hint, hc, 1);
     if (gp->fix_type < 2)
         gfx_text(6, 210, "DOWN: GPS DEBUG   BACK CANCEL", PAL.orange, 0);
     else
@@ -1416,14 +1419,20 @@ static void render_rec_lap_select(void) {
     for (int i = start; i < end; i++) {
         bool cur = i == g.rec_sel_cursor;
         if (i < g.rec_lap_n) {
-            bool on = (g.rec_lap_sel & (1u << i)) != 0;
-            gfx_pxbox(x, y, CW - x - 6, rh - 4, cur ? PAL.white : PAL.line, 1,
-                      cur ? PAL.seltint : PAL.surface);
+            bool valid = g.rec_lap_data[i].valid;
+            bool on = valid && (g.rec_lap_sel & (1u << i)) != 0;
+            uint16_t edge = !valid ? PAL.line2 : (cur ? PAL.white : PAL.line);
+            uint16_t fill = !valid ? PAL.stage : (cur ? PAL.seltint : PAL.surface);
+            gfx_pxbox(x, y, CW - x - 6, rh - 4, edge, 1, fill);
             gfx_fill(x + 6, y + 7, 9, 9, on ? PAL.green : PAL.checkboxoff);
             char b[24]; snprintf(b, sizeof b, "L%d", i + 1);
-            gfx_text(x + 20, y + 4, b, PAL.white, 1);
-            u_fmt_time(b, sizeof b, g.rec_lap_data[i].time);
-            gfx_text_right(CW - 10, y + 5, b, PAL.text, 0);
+            gfx_text(x + 20, y + 4, b, valid ? PAL.white : PAL.dim, 1);
+            if (!valid) {
+                gfx_text_right(CW - 10, y + 5, "NO FIX", PAL.orange, 0);
+            } else {
+                u_fmt_time(b, sizeof b, g.rec_lap_data[i].time);
+                gfx_text_right(CW - 10, y + 5, b, PAL.text, 0);
+            }
         } else {
             gfx_pxbox(x, y, CW - x - 6, rh - 4, cur ? PAL.cyan : PAL.line, 1,
                       cur ? PAL.seltint : PAL.panel);
@@ -3349,7 +3358,8 @@ void screens_enter(scid_t id) {
     case SC_REC_LAP_SELECT:
         g.rec_sel_cursor = 0;
         g.rec_lap_sel = 0;
-        for (int i = 0; i < g.rec_lap_n; i++) g.rec_lap_sel |= (1u << i);
+        for (int i = 0; i < g.rec_lap_n; i++)
+            if (g.rec_lap_data[i].valid) g.rec_lap_sel |= (1u << i);
         break;
     case SC_REC_PREVIEW:
         break;
@@ -3548,7 +3558,13 @@ void screens_update(float dt) {
         break;
     case SC_NEW_TRACK_MARK_START: {
         gps_state_t *gp = gps_get();
-        if (g.rec_state != 1 || !gp->has_pos || gp->fix_type < 2) break;
+        if (g.rec_state != 1) break;
+        if (gp->fix_seq && gp->fix_seq == g.rec_last_fix_seq) break;
+        if (gp->fix_seq) g.rec_last_fix_seq = gp->fix_seq;
+        if (!gp->has_pos || gp->fix_type < 2) {
+            if (g.rec_has_ref) g.rec_lap_bad_fix = true;
+            break;
+        }
         if (!g.rec_has_ref) {
             g.rec_has_ref = true;
             g.rec_lat0 = gp->lat; g.rec_lon0 = gp->lon;
@@ -3564,9 +3580,8 @@ void screens_update(float dt) {
             break;
         }
         /* New-track lap timing also follows GNSS fixes, not UI frames. */
-        if (gp->fix_seq == g.rec_last_fix_seq) break;
-        g.rec_last_fix_seq = gp->fix_seq;
         g.rec_warm_fixes++;
+        g.rec_lap_samples++;
         if (g.rec_raw_slot >= 0 && gp->has_pos && gp->fix_type >= 1 && gp->fix_time_valid) {
             race_store_sample(gp->lat, gp->lon, gp->speed_kmh, g.rec_laps + 1, true,
                               gp->fix_seq, gp->fix_time_us, gp->hacc,
@@ -3676,6 +3691,8 @@ void screens_update(float dt) {
             g.sessionTrack_valid = true;
             g.rec_lap_time = lap_time;
             rec_capture_lap();
+            g.rec_lap_samples = 1;
+            g.rec_lap_bad_fix = false;
             g.rec_laps++;
             g.rec_last_lap = lap_time;
             if (g.rec_laps == 1 || lap_time < g.rec_best_lap) g.rec_best_lap = lap_time;
@@ -3812,7 +3829,7 @@ static void rec_make_log(void) {
     int best_lap = -1;
     float best_time = 0;
     for (int i = 0; i < g.rec_lap_n && r->lapCount < HISTORY_LAPS; i++) {
-        if (!(g.rec_lap_sel & (1u << i))) continue;
+        if (!(g.rec_lap_sel & (1u << i)) || !g.rec_lap_data[i].valid) continue;
         int k = r->lapCount++;
         r->lapTime[k] = g.rec_lap_data[i].time;
         r->lapIndex[k] = i + 1;
@@ -4420,6 +4437,7 @@ void screens_handle(const event_t *ev) {
                 g.rec_laps = 0; g.rec_last_lap = g.rec_best_lap = g.rec_delta = 0;
                 g.rec_lap_time = 0;
                 g.rec_last_fix_seq = 0; g.rec_prev_fix_us = 0; g.rec_lap_start_us = 0;
+                g.rec_lap_samples = 0; g.rec_lap_bad_fix = false;
                 app_toast("RECORDING - STABILIZING");
             } else {
                 if (g.rec_lap_n == 0) {
@@ -4613,6 +4631,10 @@ void screens_handle(const event_t *ev) {
         if (ev->type != EV_PRESS) return;
         if (ev->button == BTN_PUSH) {
             if (g.rec_sel_cursor < g.rec_lap_n) {
+                if (!g.rec_lap_data[g.rec_sel_cursor].valid) {
+                    app_toast("NO FIX - LAP NOT SELECTABLE");
+                    return;
+                }
                 g.rec_lap_sel ^= (1u << g.rec_sel_cursor);
             } else {
                 if (rec_selected_count() == 0) { app_toast("SELECT AT LEAST 1 LAP"); return; }
