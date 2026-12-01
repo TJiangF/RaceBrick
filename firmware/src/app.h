@@ -171,7 +171,7 @@ typedef struct {
     int     perf_trig_cnt;
     int     perf_trig_g100;    /* launch trigger threshold in 0.01 g (e.g. 15 = 0.15 g) */
     float   perf_dist;         /* metres travelled during current run */
-    perf_record_t perf_records[PERF_REC_MAX];
+    perf_record_t *perf_records;   /* PSRAM-backed, see app_init */
     int     perf_rec_n;
     perf_sample_t perf_curve[PERF_CURVE_POINTS];
     int     perf_curve_n;

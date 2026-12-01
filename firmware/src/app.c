@@ -916,7 +916,7 @@ static void perf_records_load(void) {
         if (nvs_get_blob(h, "perfrec2", blob, &len) == ESP_OK &&
             len >= offsetof(perf_blob_t, rec) && blob->count <= PERF_REC_MAX) {
             g.perf_rec_n = (int)blob->count;
-            if (g.perf_rec_n > 0)
+            if (g.perf_rec_n > 0 && g.perf_records)
                 memcpy(g.perf_records, blob->rec,
                        sizeof(perf_record_t) * (size_t)g.perf_rec_n);
         }
@@ -945,6 +945,7 @@ static void perf_records_save(void) {
 void app_perf_record_add(int mode, int speed_a, int speed_b,
                          float seconds, float distance_m,
                          const perf_sample_t *samples, int sample_count) {
+    if (!g.perf_records) return;
     if (g.perf_rec_n >= PERF_REC_MAX) {
         memmove(&g.perf_records[1], &g.perf_records[0],
                 sizeof(perf_record_t) * (PERF_REC_MAX - 1));
@@ -972,7 +973,7 @@ void app_perf_record_add(int mode, int speed_a, int speed_b,
 }
 
 bool app_perf_rename(int index, const char *car) {
-    if (index < 0 || index >= g.perf_rec_n) return false;
+    if (!g.perf_records || index < 0 || index >= g.perf_rec_n) return false;
     snprintf(g.perf_records[index].car, sizeof(g.perf_records[index].car), "%s",
              car && car[0] ? car : "unknown");
     perf_records_save();
@@ -1009,6 +1010,9 @@ void app_init(void) {
         nvs_flash_init();
     }
     settings_load();
+    g.perf_records = (perf_record_t *)heap_caps_malloc(
+        sizeof(perf_record_t) * PERF_REC_MAX,
+        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     perf_records_load();
     btmap_set_color_tuning(g.media_near_black, g.media_black_pct);
     theme_set_style(g.ui_style);
