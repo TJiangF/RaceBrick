@@ -174,6 +174,7 @@
 #define IMU_STABLE_WIN      20
 #define IMU_STABLE_PEAK_A   0.15f
 #define IMU_STABLE_PEAK_G   15.0f
+#define IMU_STABLE_GRAVITY  0.20f
 #define IMU_ACC_NOISE   0.012f
 #define IMU_GYRO_NOISE  0.35f
 #define GPS_NOISE       0.017f

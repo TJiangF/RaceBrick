@@ -408,6 +408,12 @@ static bool perf_read_g(float *gmag) {
     return perf_read_g2(gmag, &gfwd);
 }
 
+static void perf_range(int *a, int *b) {
+    if (g.perf_mode == 0) { *a = 0; *b = 100; }
+    else if (g.perf_mode == 1) { *a = 100; *b = 0; }
+    else { *a = g.perf_speed_a; *b = g.perf_speed_b; }
+}
+
 static void perf_update(float dt) {
     (void)dt;
     gps_state_t *gp = gps_get();
@@ -416,60 +422,80 @@ static void perf_update(float dt) {
     float live_g = 0, live_fwd = 0;
     perf_read_g2(&live_g, &live_fwd);
     s_perf_g = live_g;
-    float prev_spd = s_perf_prev_spd;
-    s_perf_prev_spd = spd;
 
     if (g.perf_state == 1) {
-        /* Fast-poll the IMU for a precise launch/brake timestamp (~2 ms).
-         * No debounce: a single sample over threshold fires, like the original
-         * MotoNav/race timer behaviour. */
-        for (int k = 0; k < 8 && g.perf_state == 1; k++) {
-            float gm;
-            if (perf_read_g(&gm)) {
-                s_perf_g = gm;
-                float th = (float)g.perf_trig_g100 / 100.0f;
-                bool trig = false;
-                if (g.perf_mode == 0) {
-                    trig = gm > th;
-                } else if (g.perf_mode == 1) {
-                    trig = (spd > 30.0f && gm > PERF_BRAKE_G);
-                } else {
-                    int a = g.perf_speed_a, b = g.perf_speed_b;
-                    bool accel = a < b;
-                    if (accel) {
-                        trig = ((prev_spd <= (float)a && spd > (float)a) ||
-                                (spd >= (float)a && spd <= (float)a + 5.0f)) &&
-                               (live_fwd > th);
-                    } else {
-                        trig = ((prev_spd >= (float)a && spd < (float)a) ||
-                                (spd <= (float)a && spd >= (float)a - 5.0f)) &&
-                               (live_fwd < -PERF_BRAKE_G);
+        int start = 0, end = 100;
+        perf_range(&start, &end);
+        bool accel = start < end;
+        float th = (float)g.perf_trig_g100 / 100.0f;
+        /* A run only starts at its configured start speed. 0-60 must be
+         * stationary; 100-0 must be at/above 100 km/h, etc. */
+        bool speed_ready = accel ? fabsf(spd - (float)start) <= 2.0f
+                                 : spd >= (float)start - 2.0f;
+        if (speed_ready) {
+            for (int k = 0; k < 8 && g.perf_state == 1; k++) {
+                float gm = 0, gfwd = 0;
+                if (perf_read_g2(&gm, &gfwd)) {
+                    s_perf_g = gm;
+                    bool trig = accel ? (gfwd > th) : (gfwd < -th);
+                    if (trig) {
+                        g.perf_t0_us = esp_timer_get_time();
+                        g.perf_speed0 = spd;
+                        g.perf_time = 0;
+                        g.perf_dist = 0;
+                        g.perf_state = 2;
+                        break;
                     }
-                    if (a == b) trig = false;
                 }
-                if (trig) {
-                    g.perf_t0_us = esp_timer_get_time();
-                    g.perf_speed0 = spd;
-                    g.perf_time = 0;
-                    g.perf_state = 2;
-                    ESP_LOGI("perf", "trigger %.2fG mode=%d spd=%.1f", gm, g.perf_mode, spd);
-                    break;
-                }
+                vTaskDelay(pdMS_TO_TICKS(2));
             }
-            vTaskDelay(pdMS_TO_TICKS(2));
         }
     } else if (g.perf_state == 2) {
         g.perf_time = (float)(esp_timer_get_time() - g.perf_t0_us) / 1e6f;
-        bool done;
-        if (g.perf_mode == 0) done = spd >= 100.0f;
-        else if (g.perf_mode == 1) done = spd <= 1.0f;
-        else {
-            int a = g.perf_speed_a, b = g.perf_speed_b;
-            done = (a < b) ? (spd >= (float)b) : (spd <= (float)b);
+        g.perf_dist += (spd / 3.6f) * dt;
+        int start = 0, end = 100;
+        perf_range(&start, &end);
+        bool accel = start < end;
+        bool done = accel ? (spd >= (float)end) : (spd <= (float)end + 1.0f);
+        if (done) {
+            g.perf_state = 3;
+            app_perf_record_add(g.perf_mode, start, end, g.perf_time, g.perf_dist);
+        } else if (g.perf_time > 30.0f) {
+            g.perf_state = 0;
+            g.perf_time = 0;
+            g.perf_dist = 0;
         }
-        if (done) g.perf_state = 3;
-        else if (g.perf_time > 30.0f) { g.perf_state = 0; g.perf_time = 0; }
     }
+}
+static void render_perf_records(void) {
+    char b[48], b2[32];
+    gfx_fill(0, 0, CW, CH, PAL.stage);
+    gfx_text(6, 2, "PERFORMANCE RECORDS", PAL.cyan, 1);
+    gfx_text_right(CW - 6, 2, g.perf_rec_n ? "UP/DN - BACK" : "BACK", PAL.dim, 0);
+    if (g.perf_rec_n == 0) {
+        gfx_text_center(CW / 2, 100, "NO RECORDS", PAL.dim, 2);
+        gfx_text_center(CW / 2, 130, "COMPLETE A PERFORMANCE RUN", PAL.dim, 0);
+        return;
+    }
+    if (g.sel >= g.perf_rec_n) g.sel = g.perf_rec_n - 1;
+    int start, end;
+    windowed(g.perf_rec_n, g.sel, 5, &start, &end);
+    for (int i = start; i < end; i++) {
+        perf_record_t *r = &g.perf_records[i];
+        int y = 22 + (i - start) * 40;
+        bool sel = i == g.sel;
+        gfx_pxbox(6, y, CW - 12, 35, sel ? PAL.cyan : PAL.line, 1,
+                  sel ? PAL.seltint : PAL.surface);
+        const char *mode = r->mode == 0 ? "0-100" :
+                           (r->mode == 1 ? "100-0" : "CUSTOM");
+        snprintf(b, sizeof b, "%s  %d-%d KM/H", mode, r->speed_a, r->speed_b);
+        gfx_text(12, y + 4, b, sel ? PAL.white : PAL.text, 1);
+        u_fmt_time(b2, sizeof b2, r->seconds);
+        snprintf(b, sizeof b, "%s   %.0f M", b2, (double)r->distance_m);
+        gfx_text_right(CW - 12, y + 4, b, r->mode == 1 ? PAL.orange : PAL.cyan, 0);
+        gfx_text(12, y + 20, i == 0 ? "LATEST" : "RECORD", PAL.dim, 0);
+    }
+    gfx_text_center(CW / 2, HINT_Y, "UP/DN SELECT   BACK", PAL.dim, 0);
 }
 
 static void render_perf_mode_boxes(void) {
@@ -566,6 +592,9 @@ static void render_perf(void) {
     float t = (g.perf_state == 2) ? (float)(esp_timer_get_time() - g.perf_t0_us) / 1e6f : g.perf_time;
     snprintf(b, sizeof b, "%.3f", t);
     gfx_text(182, 92, b, g.perf_state == 3 ? PAL.gold : PAL.white, 4);
+    gfx_text(186, 118, "DIST", PAL.dim, 0);
+    snprintf(b, sizeof b, "%.0f M", (double)g.perf_dist);
+    gfx_text(182, 128, b, PAL.text, 1);
 
     bool has_fix = (gp->fix_type >= 1 && gp->has_pos);
     const char *st;
@@ -581,7 +610,10 @@ static void render_perf(void) {
     gfx_text(186, 140, b, PAL.dim, 0);
     gfx_text_center(CW / 2, 170, st, sc, 1);
     if (!has_fix) gfx_text(6, HINT_Y, "PUSH: GPS DEBUG (ACQUIRE) - BACK", PAL.orange, 0);
-    else gfx_text(6, HINT_Y, "PUSH ARM/CANCEL - UP MODE - BACK", PAL.dim, 0);
+    else if (g.perf_state == 0 || g.perf_state == 3)
+        gfx_text(6, HINT_Y, "PUSH ARM - DOWN RECORDS - UP MODE - BACK", PAL.dim, 0);
+    else
+        gfx_text(6, HINT_Y, "PUSH CANCEL - BACK", PAL.dim, 0);
     if (g.perf_edit) render_perf_edit();
 }
 
@@ -3117,10 +3149,10 @@ static bool imu_win_is_stable(void) {
             if (fabsf(dg) > pg) pg = fabsf(dg);
         }
     }
-    /* Do not gate calibration on |a| == 1 g. This board's accelerometer
-     * reports a consistently lower magnitude (~0.4 g), and rejecting it made
-     * a still board look like free-fall forever. Variance/peak checks plus the
-     * gravity direction are sufficient; app_apply_imu_reference normalizes it. */
+    /* The replacement MPU6050 is healthy again, so require gravity near 1 g
+     * as well as low variance. app_apply_imu_reference still normalizes it. */
+    float amag = sqrtf(ma[0] * ma[0] + ma[1] * ma[1] + ma[2] * ma[2]);
+    if (fabsf(amag - 1.0f) > IMU_STABLE_GRAVITY) return false;
     if (pa > IMU_STABLE_PEAK_A || pg > IMU_STABLE_PEAK_G) return false;
     for (int k = 0; k < 3; k++) {
         if (sqrtf(va[k] / (float)s_imu_win_n) > IMU_STABLE_TILT) return false;
@@ -3358,6 +3390,9 @@ void screens_enter(scid_t id) {
         g.perf_mode_sel = g.perf_mode;
         g.perf_custom_focus = 0;
         g.perf_edit = false; g.perf_edit_anim = 0;
+        g.sel = 0;
+        break;
+    case SC_PERF_RECORDS:
         g.sel = 0;
         break;
     case SC_NAV: g.entered = false; g.nav_menu = 0; g.nav_sel = 0; break;
@@ -4241,6 +4276,11 @@ void screens_handle(const event_t *ev) {
             break;
         }
         if (ev->type != EV_PRESS) return;
+        if (ev->button == BTN_DOWN && !(g.perf_mode == 2 && g.perf_state == 0) &&
+            g.perf_state != 2) {
+            app_go(SC_PERF_RECORDS, 1);
+            return;
+        }
         if (g.perf_mode == 2 && g.perf_state == 0) {
             if (ev->button == BTN_LEFT) { g.perf_custom_focus = 0; return; }
             if (ev->button == BTN_RIGHT) { g.perf_custom_focus = 1; return; }
@@ -4264,7 +4304,7 @@ void screens_handle(const event_t *ev) {
                     if (g.perf_speed_a == g.perf_speed_b) { app_toast("START = END"); break; }
                     bool fix = (gps_get()->fix_type >= 1 && gps_get()->has_pos);
                     if (!fix) { app_toast("NEED GPS FIX"); break; }
-                    g.perf_state = 1; g.perf_time = 0; g.perf_trig_cnt = 0;
+                    g.perf_state = 1; g.perf_time = 0; g.perf_dist = 0; g.perf_trig_cnt = 0;
                     g.perf_speed0 = gps_get()->speed_kmh;
                     s_perf_prev_spd = g.perf_speed0;
                     app_save_settings();
@@ -4292,7 +4332,7 @@ void screens_handle(const event_t *ev) {
             bool fix = (gps_get()->fix_type >= 1 && gps_get()->has_pos);
             if (g.perf_state == 0 || g.perf_state == 3) {
                 if (!fix) { app_toast("NEED GPS FIX"); app_go(SC_GPS_DEBUG, 1); break; }
-                g.perf_state = 1; g.perf_time = 0; g.perf_trig_cnt = 0;
+                g.perf_state = 1; g.perf_time = 0; g.perf_dist = 0; g.perf_trig_cnt = 0;
                 g.perf_speed0 = gps_get()->speed_kmh;
                 s_perf_prev_spd = g.perf_speed0;
                 bool accel = g.perf_mode == 0 ||
@@ -4929,6 +4969,9 @@ void screens_chrome(void) {
     case SC_HOME: snprintf(g.status, sizeof g.status, "MAIN MENU"); break;
     case SC_RACE_MENU: snprintf(g.status, sizeof g.status, "RACE MENU"); break;
     case SC_NAV_MENU: snprintf(g.status, sizeof g.status, "NAVIGATION MENU"); break;
+    case SC_PERF_RECORDS:
+        snprintf(g.status, sizeof g.status, "PERF RECORDS - %d", g.perf_rec_n);
+        break;
     case SC_PERF: {
         char mode[24];
         if (g.perf_mode == 0) strcpy(mode, "0-100");

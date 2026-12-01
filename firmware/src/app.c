@@ -18,7 +18,9 @@
 #include "math.h"
 #include "string.h"
 #include <stdio.h>
+#include <time.h>
 #include <stdlib.h>
+#include <stddef.h>
 #include "esp_random.h"
 #include "esp_timer.h"
 #include "esp_log.h"
@@ -899,6 +901,60 @@ void app_recover_logs_once(void) {
     ESP_LOGI("maint", "recovered %d Race Logs from raw sessions", made);
 }
 
+typedef struct {
+    uint32_t count;
+    perf_record_t rec[PERF_REC_MAX];
+} perf_blob_t;
+
+static void perf_records_load(void) {
+    nvs_handle_t h;
+    if (nvs_open("rb", NVS_READONLY, &h) != ESP_OK) return;
+    perf_blob_t blob;
+    size_t len = sizeof(blob);
+    if (nvs_get_blob(h, "perfrec", &blob, &len) == ESP_OK &&
+        len >= offsetof(perf_blob_t, rec) && blob.count <= PERF_REC_MAX) {
+        g.perf_rec_n = (int)blob.count;
+        if (g.perf_rec_n > 0)
+            memcpy(g.perf_records, blob.rec, sizeof(perf_record_t) * (size_t)g.perf_rec_n);
+    }
+    nvs_close(h);
+}
+
+static void perf_records_save(void) {
+    nvs_handle_t h;
+    if (nvs_open("rb", NVS_READWRITE, &h) != ESP_OK) return;
+    perf_blob_t blob;
+    memset(&blob, 0, sizeof(blob));
+    blob.count = (uint32_t)g.perf_rec_n;
+    if (g.perf_rec_n > 0)
+        memcpy(blob.rec, g.perf_records, sizeof(perf_record_t) * (size_t)g.perf_rec_n);
+    nvs_set_blob(h, "perfrec", &blob, sizeof(blob));
+    nvs_commit(h);
+    nvs_close(h);
+}
+
+void app_perf_record_add(int mode, int speed_a, int speed_b,
+                         float seconds, float distance_m) {
+    if (g.perf_rec_n >= PERF_REC_MAX) {
+        memmove(&g.perf_records[1], &g.perf_records[0],
+                sizeof(perf_record_t) * (PERF_REC_MAX - 1));
+        g.perf_rec_n = PERF_REC_MAX - 1;
+    } else {
+        memmove(&g.perf_records[1], &g.perf_records[0],
+                sizeof(perf_record_t) * (size_t)g.perf_rec_n);
+        g.perf_rec_n++;
+    }
+    perf_record_t *r = &g.perf_records[0];
+    memset(r, 0, sizeof(*r));
+    r->mode = (uint8_t)mode;
+    r->speed_a = (int16_t)speed_a;
+    r->speed_b = (int16_t)speed_b;
+    r->seconds = seconds;
+    r->distance_m = distance_m;
+    r->timestamp = (uint32_t)time(NULL);
+    perf_records_save();
+}
+
 void app_init(void) {
     memset(&g, 0, sizeof(g));
     g.seed = esp_random();
@@ -929,6 +985,7 @@ void app_init(void) {
         nvs_flash_init();
     }
     settings_load();
+    perf_records_load();
     btmap_set_color_tuning(g.media_near_black, g.media_black_pct);
     theme_set_style(g.ui_style);
     theme_set(g.theme_light);
