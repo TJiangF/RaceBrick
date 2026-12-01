@@ -24,6 +24,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
 import android.widget.EditText
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
@@ -102,6 +103,7 @@ class RaceActivity : LocalizedActivity() {
     private val satelliteUploadQueue = java.util.ArrayDeque<SatelliteJob>()
     private var autoSyncUid: String? = null
     private var forceLocalSync = false
+    private var detailsLogsFetchAttempted = false
     private val analysisPalette = intArrayOf(
         0xFFFF3B30.toInt(), 0xFF2979FF.toInt(), 0xFFFFD60A.toInt(),
         0xFF34C759.toInt(), 0xFFFF2D95.toInt(), 0xFF32D4FF.toInt(),
@@ -669,6 +671,7 @@ class RaceActivity : LocalizedActivity() {
             }.onSuccess { loaded ->
                 main.post {
                     if (gen != generation) return@post
+                    detailsLogsFetchAttempted = false
                     tracks = loaded.tracks
                     sessions = loaded.sessions
                     logs = loaded.logs
@@ -863,6 +866,35 @@ class RaceActivity : LocalizedActivity() {
         renderLogs()
     }
 
+    private fun vehicleLogoRes(value: Int): Int = when (value and 0x0F) {
+        0 -> R.drawable.vehicle_0
+        1 -> R.drawable.vehicle_1
+        2 -> R.drawable.vehicle_2
+        3 -> R.drawable.vehicle_3
+        4 -> R.drawable.vehicle_4
+        else -> R.drawable.vehicle_5
+    }
+
+    private fun vehicleBadge(value: Int, sizeDp: Int = 26): ImageView = ImageView(this).apply {
+        setImageResource(vehicleLogoRes(value))
+        scaleType = ImageView.ScaleType.FIT_CENTER
+        layoutParams = LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp)).apply {
+            marginEnd = dp(6)
+        }
+    }
+
+    private fun vehicleBadgeRow(value: Int, text: String): LinearLayout =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(vehicleBadge(value))
+            addView(TextView(this@RaceActivity).apply {
+                this.text = text
+                setTextColor(0xFFA9C4BE.toInt())
+                textSize = 13f
+            })
+        }
+
     private fun sameTrackName(a: String, b: String): Boolean =
         a.trim().equals(b.trim(), ignoreCase = true)
 
@@ -892,6 +924,25 @@ class RaceActivity : LocalizedActivity() {
     }
 
     private fun showTrackDetails(t: RaceTrack) {
+        val existing = logs.filter { sameTrackName(it.trackName, t.name) }
+        if (!offlineMode && existing.isEmpty() && !detailsLogsFetchAttempted) {
+            detailsLogsFetchAttempted = true
+            showBusy("正在加载圈速记录", "正在读取设备 Race Log，请稍候…")
+            worker.execute {
+                runCatching { RaceApi.logs(base()) }
+                    .onSuccess { fetched -> main.post {
+                        hideBusy()
+                        logs = fetched
+                        showTrackDetails(t)
+                    } }
+                    .onFailure { e -> main.post {
+                        hideBusy()
+                        status("圈速记录读取失败：${e.message}")
+                        showTrackDetails(t)
+                    } }
+            }
+            return
+        }
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(8), dp(20), 0)
@@ -934,6 +985,7 @@ class RaceActivity : LocalizedActivity() {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
             }
+            head.addView(vehicleBadge(vehicle))
             head.addView(TextView(this).apply {
                 text = vehicleLabel(vehicle)
                 setTextColor(0xFF66E0D2.toInt())
@@ -1241,7 +1293,8 @@ class RaceActivity : LocalizedActivity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(8), dp(16), 0)
         }
-        content.addView(meta("${l.date}  ·  ${l.laps} 圈  ·  Vehicle ${l.vehicle}"))
+        content.addView(vehicleBadgeRow(l.vehicle, "车型 ${vehicleLabel(l.vehicle)}"))
+        content.addView(meta("${l.date}  ·  ${l.laps} 圈"))
         if (d.trace.isNotEmpty()) {
             content.addView(TrackMapView(this).apply {
                 layoutParams = LinearLayout.LayoutParams(
@@ -1415,6 +1468,7 @@ class RaceActivity : LocalizedActivity() {
 
     private fun showSessionAnalysis(s: RaceSession, initialLap: Int? = null) {
         status("正在准备速度分析…")
+        showBusy("正在加载分析", "正在读取圈速和轨迹，请稍候…")
         val cachedLaps = sessionLapCache[s.slot].orEmpty()
         val cachedTraces = traceCache[s.slot].orEmpty()
         val isLocal = localMode || offlineMode
@@ -1439,6 +1493,7 @@ class RaceActivity : LocalizedActivity() {
                 Triple(effectiveLaps, traces, s)
             }.onSuccess { (laps, traces, session) ->
                 main.post {
+                    hideBusy()
                     if (isFinishing) return@post
                     if (traces.isEmpty()) {
                         fail("没有可用的速度数据")
@@ -1460,7 +1515,10 @@ class RaceActivity : LocalizedActivity() {
                         )
                     }
                 }
-            }.onFailure { e -> main.post { fail("分析读取失败：${e.message}") } }
+            }.onFailure { e -> main.post {
+                hideBusy()
+                fail("分析读取失败：${e.message}")
+            } }
         }
     }
 
