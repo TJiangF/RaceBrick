@@ -1,6 +1,7 @@
 /* rowing.c — 赛艇 IMU 采集任务（MPU6050 @100Hz） */
 #include "rowing.h"
 #include "stroke.h"
+#include "rowsim.h"
 #include "mpu6050.h"
 #include "esp_timer.h"
 #include "esp_log.h"
@@ -16,6 +17,7 @@ static const char *TAG = "rowing";
 #define ROWING_TASK_PRIO  4
 
 static stroke_t s_st;
+static rowsim_t s_sim;
 static SemaphoreHandle_t s_lock;
 static rowing_live_t s_live;
 static bool s_started;
@@ -48,9 +50,21 @@ static void rowing_task(void *arg) {
     s_live.fs = ROWING_FS_HZ;
     TickType_t last = xTaskGetTickCount();
     for (;;) {
-        float ax, ay, az, gx, gy, gz, tp;
-        if (mpu6050_read(&ax, &ay, &az, &gx, &gy, &gz, &tp)) {
-            bool done = stroke_feed(&s_st, ax * 9.81f, ay * 9.81f, az * 9.81f);
+        float ax = 0, ay = 0, az = 0, gx = 0, gy = 0, gz = 0, tp = 0;
+        bool ok = false, sim = false;
+        if (xSemaphoreTake(s_lock, portMAX_DELAY)) {
+            if (s_sim.on) {                       /* 台架自测：合成信号已是 m/s² */
+                float a[3];
+                rowsim_step(&s_sim, 1.0f / ROWING_FS_HZ, a, NULL);
+                ax = a[0]; ay = a[1]; az = a[2];
+                ok = true; sim = true;
+            }
+            xSemaphoreGive(s_lock);
+        }
+        if (!ok) ok = mpu6050_read(&ax, &ay, &az, &gx, &gy, &gz, &tp);
+        if (ok) {
+            bool done = sim ? stroke_feed(&s_st, ax, ay, az)
+                            : stroke_feed(&s_st, ax * 9.81f, ay * 9.81f, az * 9.81f);
             if (xSemaphoreTake(s_lock, portMAX_DELAY)) {
                 if (done) s_live.stroke_seq++;
                 live_publish();
@@ -128,3 +142,32 @@ void rowing_feed_gps_speed(float v_ms) {
         xSemaphoreGive(s_lock);
     }
 }
+
+/* ---------- 台架自测：合成信号 ---------- */
+void rowing_sim_enable(bool on, float spm, float drive_ratio, float mount_yaw_deg) {
+    if (!s_started || !s_lock) return;
+    if (xSemaphoreTake(s_lock, portMAX_DELAY)) {
+        if (on) {
+            float grav[3] = {
+                s_grav_ref[0] * 9.81f, s_grav_ref[1] * 9.81f, s_grav_ref[2] * 9.81f
+            };
+            if (!s_grav_valid) { grav[0] = 0.0f; grav[1] = 0.0f; grav[2] = 9.81f; }
+            rowsim_init(&s_sim, spm, drive_ratio, 4.8f, mount_yaw_deg, 0.0f, grav);
+            /* 换一组合成参数 = 全新场景：检测器整体复位，重力参考与合成信号一致 */
+            stroke_init(&s_st, ROWING_FS_HZ);
+            stroke_set_gravity(&s_st, grav[0], grav[1], grav[2]);
+            s_live.stroke_seq = 0;
+            s_live.stroke_count = 0;
+            s_live.spm = 0.0f;
+            s_live.spm_avg = 0.0f;
+            live_publish();
+        } else {
+            s_sim.on = false;
+        }
+        xSemaphoreGive(s_lock);
+    }
+}
+
+bool rowing_sim_active(void) { return s_sim.on; }
+
+float rowing_sim_speed(void) { return s_sim.on ? s_sim.speed : 0.0f; }

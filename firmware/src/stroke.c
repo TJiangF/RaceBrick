@@ -9,6 +9,8 @@
 #define STROKE_THR_FLOOR      0.30f   /* 迟滞阈值下限 m/s² */
 #define STROKE_PEAK_FLOOR     0.50f   /* 出力归一化参考下限 m/s² */
 
+static void sign_check(stroke_t *s);
+
 static inline float buf_get(const stroke_t *s, int64_t idx) {
     return s->buf[(size_t)(idx & (STROKE_BUF - 1u))];
 }
@@ -78,6 +80,7 @@ static void sign_update(stroke_t *s, float proj) {
     const float km = 1.0f / (3.0f * s->fs);
     s->m2 += km * (proj * proj - s->m2);
     s->m3 += km * (proj * proj * proj - s->m3);
+    s->duty += km * ((proj > 0.0f ? 1.0f : 0.0f) - s->duty);
     if (s->gps_new && s->gps_ok) {
         int64_t span = s->n - s->gps_n;
         if (s->gps_n >= 0 && span >= (int64_t)(0.4f * s->fs) && span <= (int64_t)(3.0f * s->fs)) {
@@ -100,17 +103,13 @@ static void sign_update(stroke_t *s, float proj) {
         float r = s->corr_a / sqrtf(s->corr_b * s->corr_c);
         if (fabsf(r) > 0.10f) { score = r; have = true; }
     }
-    /* 判据 2：偏度。drive 短而强、recovery 长而弱 → 正偏 */
-    if (!have && s->m2 > 1e-4f) {
-        float sk = s->m3 / powf(s->m2, 1.5f);
-        if (fabsf(sk) > 0.20f) { score = sk; have = true; }
-    }
-    if (!have) { s->flip_cnt = 0; return; }
-    if ((score < 0.0f && s->sign > 0.0f) || (score > 0.0f && s->sign < 0.0f)) {
-        if (++s->flip_cnt >= 6) { s->sign = -s->sign; s->flip_cnt = 0; }   /* 连续 3s 才翻转 */
-    } else {
-        s->flip_cnt = 0;
-    }
+    /* 判据 2（逐桨，在 stroke_commit 里累加）：负峰→正峰（drive）应比
+     * 正峰→负峰（recovery）短。占空比/偏度在这个模型里都不成立：
+     * 桨手在 finish 后减速会把船继续往前推，加速度正半周占到 53%。 */
+    if (!have) return;
+    float ev = score * s->sign;              /* > 0 表示当前符号正确 */
+    s->sign_acc += ev * 0.5f;
+    sign_check(s);
 }
 
 void stroke_feed_speed(stroke_t *s, float v_ms) {
@@ -118,6 +117,11 @@ void stroke_feed_speed(stroke_t *s, float v_ms) {
     s->gps_v = v_ms;
     s->gps_ok = true;
     s->gps_new = true;
+}
+
+static void sign_check(stroke_t *s) {
+    if (s->sign_acc <= -1.5f) { s->sign = -s->sign; s->sign_acc = 0.0f; }
+    else if (s->sign_acc > 3.0f) s->sign_acc = 3.0f;
 }
 
 /* ---------- 一桨结束时提取判定点与出力曲线 ---------- */
@@ -205,6 +209,17 @@ static void stroke_commit(stroke_t *s, int64_t i_catch) {
         if (p > 100.0f) p = 100.0f;
         o->curve[k] = (uint8_t)(p + 0.5f);
     }
+
+    /* 判向证据：drive（负峰→正峰）比 recovery（正峰→负峰）短才是正确符号。
+     * 按比值加权：2:1 的典型比值给满证据，临界比值几乎不给，两桨就能定号。 */
+    float t_rise = (float)(i_pk - ic) / s->fs;
+    float t_fall = (float)(i_catch - i_pk) / s->fs;
+    float ratio = (t_rise + t_fall) > 0.01f ? (t_fall - t_rise) / (t_fall + t_rise) : 0.0f;
+    float ev = ratio * 4.0f;
+    if (ev > 1.0f) ev = 1.0f;
+    if (ev < -1.0f) ev = -1.0f;
+    s->sign_acc += ev;
+    sign_check(s);
 
     /* 统计 */
     s->period_hist[s->period_n & 3] = span_s;

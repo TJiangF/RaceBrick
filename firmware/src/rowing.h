@@ -45,3 +45,7 @@ void rowing_reset_stats(void);
 void rowing_set_gravity_ref(float ax_g, float ay_g, float az_g);
 /* 送入 GPS 速度（m/s），用于前后判向 */
 void rowing_feed_gps_speed(float v_ms);
+/* 台架自测：用合成的船体运动模型替代 MPU6050 读数（见 rowsim.h） */
+void rowing_sim_enable(bool on, float spm, float drive_ratio, float mount_yaw_deg);
+bool rowing_sim_active(void);
+float rowing_sim_speed(void);

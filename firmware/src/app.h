@@ -296,6 +296,9 @@ bool row_ui_handle(const event_t *ev);
 void row_ui_chrome(char *status, int cap, uint16_t *color);
 /* 训练页的 LED 出力条；返回 true 表示已点亮 */
 bool row_ui_leds(void);
+/* 台架自测：伪造 GPS（dbgcon 用） */
+void row_dbg_gps_fake(bool on, double lat, double lon, float kmh, float turn_deg_s, int fix);
+void row_dbg_gps_fix(int fix);
 /* 主页图标：0 = SPORTS（奖杯），1..3 = 现有 NAV / MEDIA / SET */
 void row_ui_draw_home_icon(int x, int y, int idx);
 

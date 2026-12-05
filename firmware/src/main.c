@@ -19,6 +19,7 @@
 #include "cloud_sync.h"
 #include "discovery.h"
 #include "boot_logo.h"
+#include "dbgcon.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -130,6 +131,7 @@ void app_main(void) {
     ESP_LOGI("racebrick", "RaceBrick UI up (%dx%d) reset_reason=%d",
              LCD_W, LCD_H, (int)esp_reset_reason());
 
+    dbgcon_init();
     const float target_dt = 1.0f / 40.0f;
     int64_t last = esp_timer_get_time();
     int64_t last_gps_log = 0;
@@ -139,6 +141,7 @@ void app_main(void) {
     int render_ms = 0, flush_ms = 0;
     for (;;) {
         int64_t now = esp_timer_get_time();
+        dbgcon_poll();
         gps_poll();
         btmap_poll();
         battery_update();

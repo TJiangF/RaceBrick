@@ -195,6 +195,45 @@ static void render_rowing_menu(void) {
     hint_c("UP/DOWN SELECT - PUSH OPEN - BACK", HINT_Y);
 }
 
+/* ---------- 台架自测：伪造 GPS ---------- */
+static bool   s_fk_on;
+static double s_fk_lat, s_fk_lon;
+static float  s_fk_kmh, s_fk_turn, s_fk_hdg;
+static int    s_fk_fix = 2;
+static uint32_t s_fk_seq;
+static gps_state_t s_fk;
+
+void row_dbg_gps_fake(bool on, double lat, double lon, float kmh, float turn_deg_s, int fix) {
+    s_fk_on = on;
+    if (on) {
+        s_fk_lat = lat; s_fk_lon = lon;
+        s_fk_kmh = kmh; s_fk_turn = turn_deg_s;
+        s_fk_hdg = 0.0f;
+        s_fk_fix = fix;
+        s_fk_seq = 0;
+    }
+}
+void row_dbg_gps_fix(int fix) { s_fk_fix = fix; }
+
+static gps_state_t *row_gps(float dt) {
+    gps_state_t *real = gps_get();
+    if (!s_fk_on) return real;
+    float v = s_fk_kmh / 3.6f;
+    s_fk_hdg += s_fk_turn * 0.017453292f * dt;
+    float vn = v * cosf(s_fk_hdg), ve = v * sinf(s_fk_hdg);
+    s_fk_lat += (double)(vn * dt) / 111320.0;
+    s_fk_lon += (double)(ve * dt) / (111320.0 * cosf((float)(s_fk_lat * 0.017453292f)));
+    s_fk = *real;
+    s_fk.fix_type = s_fk_fix;
+    s_fk.has_pos = s_fk_fix >= 1;
+    s_fk.lat = s_fk_lat; s_fk.lon = s_fk_lon;
+    s_fk.speed_kmh = s_fk_kmh;
+    s_fk.fix_seq = ++s_fk_seq;
+    s_fk.fix_time_valid = true;
+    s_fk.sats_used = 12; s_fk.hdop = 0.8f;
+    return &s_fk;
+}
+
 /* ================= 训练：状态与记录 ================= */
 static bool row_reserve(int need) {
     if (need <= g.row_cap) return true;
@@ -314,7 +353,7 @@ static void row_update_deviation(void) {
 }
 
 static void row_update(float dt) {
-    gps_state_t *gp = gps_get();
+    gps_state_t *gp = row_gps(dt);
     rowing_live_t rl;
     rowing_get(&rl);
     /* IMU 实时量：待命时也更新，方便岸边检查 */
@@ -679,7 +718,7 @@ static void render_rowing_train(void) {
     }
     /* 状态行 */
     char b[48];
-    gps_state_t *gp = gps_get();
+    gps_state_t *gp = row_gps(0.0f);
     if (g.row_state == 0) {
         if (gp->fix_type >= 2) snprintf(b, sizeof b, "3D FIX - PUSH START");
         else snprintf(b, sizeof b, "NO 3D FIX - PUSH START");
@@ -998,7 +1037,7 @@ bool row_ui_handle(const event_t *ev) {
         if (ev->type != EV_PRESS) return true;
         if (ev->button == BTN_PUSH) {
             if (g.row_state == 0) {
-                if (gps_get()->fix_type >= 2) row_begin(true);
+                if (row_gps(0.0f)->fix_type >= 2) row_begin(true);
                 else app_push_confirm("NO 3D FIX\nRECORD WITHOUT GPS TRACK?", "NO GPS", "WAIT",
                                       cb_row_start_nogps, cb_row_start_stay);
             }

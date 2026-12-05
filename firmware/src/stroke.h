@@ -55,12 +55,13 @@ typedef struct {
     int   axis_tick;
     /* 判向 */
     float sign;            /* +1 / -1 */
-    float m2, m3;          /* surge 二阶 / 三阶矩（偏度判据） */
+    float m2, m3;          /* surge 二阶 / 三阶矩（诊断用） */
+    float duty;            /* 正半周占空比（诊断用，不参与判向） */
     float corr_a, corr_b, corr_c;  /* GPS 归一化相关的三个矩 */
     float gps_v, gps_v_prev;
     int64_t gps_n;
     bool  gps_new, gps_ok;
-    int   flip_cnt;
+    float sign_acc;         /* 判向证据积分（< -2 翻转） */
     int   sign_tick;
 
     /* 带通 */
