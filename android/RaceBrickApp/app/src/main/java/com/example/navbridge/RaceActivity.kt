@@ -55,6 +55,7 @@ class RaceActivity : LocalizedActivity() {
         const val EXTRA_FORCE_LOCAL = "force_local"
         private const val REQUEST_SESSION_ANALYSIS = 2001
         private const val REQUEST_PUBLIC_TRACKS = 2002
+        private const val REQUEST_CLOUD_LOGIN = 2003
     }
 
     private lateinit var tvStatus: TextView
@@ -73,6 +74,7 @@ class RaceActivity : LocalizedActivity() {
     private val satelliteWorker = Executors.newSingleThreadExecutor()
     private val satelliteUploadWorker = Executors.newSingleThreadExecutor()
     private val cloudWorker = Executors.newSingleThreadExecutor()
+    private val fontWorker = Executors.newSingleThreadExecutor()
     private val cloudApi = CloudApi()
     private lateinit var direct: WifiDirectConnector
     private var generation = 0
@@ -112,6 +114,23 @@ class RaceActivity : LocalizedActivity() {
         0xFFFF9F0A.toInt(), 0xFFAF52DE.toInt(),
     )
     private val hotspotHandler = Handler(Looper.getMainLooper())
+    private val fontSyncHandler = Handler(Looper.getMainLooper())
+    private var fontSyncRunning = false
+    private val fontSyncTick = object : Runnable {
+        override fun run() {
+            if (!fontSyncRunning && !offlineMode && !localMode) {
+                val b = discoveredDevice?.baseUrl ?: base()
+                if (b.contains("192.168.4.")) {
+                    fontSyncRunning = true
+                    fontWorker.execute {
+                        runCatching { FontGlyphSync.sync(b, 32) }
+                        main.post { fontSyncRunning = false }
+                    }
+                }
+            }
+            fontSyncHandler.postDelayed(this, 5000)
+        }
+    }
     private val hotspotTick = object : Runnable {
         override fun run() {
             if (!hotspotWatching) return
@@ -160,7 +179,15 @@ class RaceActivity : LocalizedActivity() {
                 .putExtra(SyncActivity.EXTRA_UID, discoveredDevice?.uid ?: LocalCache.uid(this)))
         }
         findViewById<Button>(R.id.btnRacePublic).setOnClickListener {
-            startActivityForResult(Intent(this, PublicTracksActivity::class.java), REQUEST_PUBLIC_TRACKS)
+            startActivityForResult(
+                Intent(this, PublicTracksActivity::class.java)
+                    .putExtra(PublicTracksActivity.EXTRA_BASE, discoveredDevice?.baseUrl ?: RaceApi.baseUrl(this))
+                    .putExtra(PublicTracksActivity.EXTRA_UID, discoveredDevice?.uid ?: LocalCache.uid(this).orEmpty()),
+                REQUEST_PUBLIC_TRACKS,
+            )
+        }
+        findViewById<Button>(R.id.btnRaceAccount).setOnClickListener {
+            startActivityForResult(Intent(this, CloudLoginActivity::class.java), REQUEST_CLOUD_LOGIN)
         }
         findViewById<Button>(R.id.btnRaceSat).setOnClickListener { forcePushAllSatellites() }
         findViewById<Button>(R.id.btnRaceLoad).setOnClickListener { loadAll() }
@@ -233,6 +260,10 @@ class RaceActivity : LocalizedActivity() {
         when (requestCode) {
             REQUEST_SESSION_ANALYSIS -> if (localMode || offlineMode) loadLocalData() else loadAll()
             REQUEST_PUBLIC_TRACKS -> loadLocalData()
+            REQUEST_CLOUD_LOGIN -> {
+                status("已登录 RaceBrick Cloud：${CloudStore.username(this)}")
+                toast("公开圈速将使用账户名：${CloudStore.username(this)}")
+            }
         }
     }
 
@@ -250,11 +281,14 @@ class RaceActivity : LocalizedActivity() {
         hotspotWatching = true
         hotspotHandler.removeCallbacks(hotspotTick)
         hotspotHandler.postDelayed(hotspotTick, 1200)
+        fontSyncHandler.removeCallbacks(fontSyncTick)
+        fontSyncHandler.postDelayed(fontSyncTick, 2500)
     }
 
     override fun onPause() {
         hotspotWatching = false
         hotspotHandler.removeCallbacks(hotspotTick)
+        fontSyncHandler.removeCallbacks(fontSyncTick)
         super.onPause()
     }
 
@@ -972,6 +1006,9 @@ class RaceActivity : LocalizedActivity() {
             "${formatLength(t.lengthM)}  ·  起始线 ${String.format(Locale.US, "%.1f", t.startWidthM)}m" +
                 "  ·  " + if (t.reverse) "CCW" else "CW"
         ))
+        if (!offlineMode) {
+            content.addView(row(button("公开 / 共享 Race Log") { beginTrackShare(t) }))
+        }
 
         val trackLogs = logs.filter { sameTrackName(it.trackName, t.name) }
         content.addView(TextView(this).apply {
@@ -1063,6 +1100,243 @@ class RaceActivity : LocalizedActivity() {
         Lang.localizeDialog(dialog)
     }
 
+    private fun shareUid(): String =
+        discoveredDevice?.uid
+            ?: LocalCache.uid(this)
+            ?: localDb.summary().uid
+            ?: ""
+
+    private fun beginTrackShare(t: RaceTrack) {
+        if (offlineMode) {
+            toast("离线模式不能共享赛道")
+            return
+        }
+        val token = CloudStore.token(this)
+        if (token.isNullOrBlank()) {
+            toast("请先登录云端")
+            showCloudAccount()
+            return
+        }
+        val uid = shareUid()
+        if (uid.isBlank()) {
+            toast("没有设备 UID，请先连接或绑定设备")
+            return
+        }
+        if (t.uuid.isBlank()) {
+            toast("该赛道缺少 UUID，请先同步设备数据")
+            return
+        }
+        val local = localDb.tracks().firstOrNull { it.uuid == t.uuid }
+        showBusy("准备共享", "正在同步设备 Session 与圈速…", progress = true)
+        cloudWorker.execute {
+            runCatching {
+                if (discoveredDevice != null) {
+                    CloudSyncManager.sync(this, base(), uid, token, pullCloud = false)
+                } else if (local != null) {
+                    LocalCloudBackup.backup(localDb, uid, token)
+                }
+                cloudApi.deviceSharing(uid, token)
+            }.onSuccess { sharing ->
+                main.post {
+                    hideBusy()
+                    if (isFinishing) return@post
+                    val state = sharing.tracks.firstOrNull { it.trackUuid == t.uuid }
+                    if (state == null) {
+                        fail("云端没有找到该赛道；请先完成设备同步或导入 Local")
+                        return@post
+                    }
+                    val related = relatedSessions(t, sharing)
+                    if (!state.isPublic) {
+                        confirm(
+                            "公开赛道",
+                            "公开后其他用户可以看到赛道坐标和起始线。是否公开「${t.name}」？",
+                        ) {
+                            publishTrackAndAskLogs(t, uid, token)
+                        }
+                    } else {
+                        showLogShareDialog(t, uid, token, related)
+                    }
+                }
+            }.onFailure { e ->
+                main.post {
+                    hideBusy()
+                    fail("读取分享状态失败：${e.message}")
+                }
+            }
+        }
+    }
+
+    private fun publishTrackAndAskLogs(
+        t: RaceTrack,
+        uid: String,
+        token: String,
+    ) {
+        showBusy("公开赛道", "正在设置公开…")
+        cloudWorker.execute {
+            runCatching {
+                cloudApi.shareTrackWithSessions(uid, t.uuid, true, emptyList(), false, token)
+            }.onSuccess {
+                main.post {
+                    hideBusy()
+                    toast("赛道已公开")
+                    fetchAndShowLogs(t, uid, token)
+                }
+            }.onFailure { e ->
+                main.post {
+                    hideBusy()
+                    fail("公开失败：${e.message}")
+                }
+            }
+        }
+    }
+
+    private fun relatedSessions(t: RaceTrack, sharing: DeviceSharing): List<SharingSession> =
+        sharing.sessions
+            .filter {
+                (it.trackUuid.isNotBlank() && it.trackUuid == t.uuid) ||
+                    (it.trackUuid.isBlank() && sameTrackName(it.trackName, t.name))
+            }
+            .distinctBy { it.sessionUuid }
+
+    private fun fetchAndShowLogs(t: RaceTrack, uid: String, token: String) {
+        cloudWorker.execute {
+            runCatching { cloudApi.deviceSharing(uid, token) }
+                .onSuccess { sharing -> main.post {
+                    val related = relatedSessions(t, sharing)
+                    if (related.isEmpty()) toast("该赛道没有关联的 Race Log")
+                    else showLogShareDialog(t, uid, token, related)
+                } }
+                .onFailure { e -> main.post {
+                    toast("读取 Race Log 失败：${e.message}")
+                } }
+        }
+    }
+
+    private fun sessionVehicle(session: SharingSession): Int {
+        if (session.vehicle >= 0) return session.vehicle
+        val rawSession = sessions.firstOrNull { it.uuid == session.sessionUuid }
+        if (rawSession != null) {
+            for (log in logs) {
+                if (sessionForLog(log)?.uuid == rawSession.uuid) return log.vehicle
+            }
+        }
+        return logs.firstOrNull {
+            sameTrackName(it.trackName, session.trackName) &&
+                it.laps == session.lapCount
+        }?.vehicle ?: -1
+    }
+
+    private fun showLogShareDialog(
+        t: RaceTrack,
+        uid: String,
+        token: String,
+        sessions: List<SharingSession>,
+    ) {
+        if (sessions.isEmpty()) {
+            toast("该赛道没有关联的 Race Log")
+            return
+        }
+        val ordered = sessions.sortedWith(compareBy({ it.startEpoch }, { it.localSlot }))
+        val checks = LinkedHashMap<String, CheckBox>()
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(6), dp(16), dp(6))
+        }
+        body.addView(TextView(this).apply {
+            text = "选择要同步共享到公开榜单的 Race Log；可以不选、单选或多选。"
+            setTextColor(0xFFA9C4BE.toInt())
+            textSize = 12f
+            setPadding(0, 0, 0, dp(6))
+        })
+        for (session in ordered) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val vehicle = sessionVehicle(session)
+            if (vehicle >= 0) row.addView(vehicleBadge(vehicle, 22))
+            val cb = CheckBox(this).apply {
+                text = "${formatTime(session.startEpoch)}  ·  ${vehicleLabel(vehicle)}  ·  ${session.lapCount} 圈  ·  L${session.localSlot}"
+                isChecked = session.lapsPublic
+                setTextColor(0xFFE8F3F0.toInt())
+            }
+            checks[session.sessionUuid] = cb
+            row.addView(cb)
+            body.addView(row)
+        }
+        if (ordered.isEmpty()) {
+            body.addView(TextView(this).apply {
+                text = "没有关联的 Race Log。"
+                setTextColor(0xFF8A9A9A.toInt())
+                textSize = 12f
+                setPadding(0, dp(8), 0, dp(8))
+            })
+        }
+        val raw = CheckBox(this).apply {
+            text = "同时公开选中 Race Log 的 RAW 数据"
+            isChecked = ordered.any { it.lapsPublic && it.rawPublic }
+            setTextColor(0xFFE0A040.toInt())
+        }
+        body.addView(raw)
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("共享 Race Log")
+            .setView(ScrollView(this).apply { addView(body) })
+            .setNegativeButton("取消", null)
+            .setNeutralButton("撤回公开", null)
+            .setPositiveButton("保存共享", null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val choices = ordered.mapNotNull { session ->
+                    val cb = checks[session.sessionUuid]
+                    if (cb?.isChecked == true) {
+                        ShareSessionChoice(
+                            session.sessionUuid, true, raw.isChecked,
+                            sessionVehicle(session),
+                        )
+                    } else null
+                }
+                showBusy("更新共享", "正在保存 Race Log 授权…")
+                cloudWorker.execute {
+                    runCatching {
+                        cloudApi.shareTrackWithSessions(
+                            uid, t.uuid, true, choices, true, token,
+                        )
+                    }.onSuccess {
+                        main.post {
+                            hideBusy()
+                            dialog.dismiss()
+                            toast(if (choices.isEmpty()) "已公开赛道，未共享 Race Log" else "Race Log 共享已更新")
+                        }
+                    }.onFailure { e ->
+                        main.post {
+                            hideBusy()
+                            toast("共享失败：${e.message}")
+                        }
+                    }
+                }
+            }
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+                dialog.dismiss()
+                confirm("撤回公开", "撤回后公开目录和公开圈速榜单都会移除。确定？") {
+                    showBusy("撤回公开", "正在撤回…")
+                    cloudWorker.execute {
+                        runCatching {
+                            cloudApi.shareTrackWithSessions(uid, t.uuid, false, emptyList(), true, token)
+                        }.onSuccess {
+                            main.post { hideBusy(); toast("已撤回公开") }
+                        }.onFailure { e ->
+                            main.post { hideBusy(); toast("撤回失败：${e.message}") }
+                        }
+                    }
+                }
+            }
+        }
+        dialog.show()
+        Lang.localizeDialog(dialog)
+    }
+
     private fun renderSessions() {
         llList.removeAllViews()
         val filter = filterTrack
@@ -1129,9 +1403,7 @@ class RaceActivity : LocalizedActivity() {
                         TrackMapView.Layer(e.value.points, cols[i % cols.size], "L${e.key}")
                     })
                     trackForSession(s)?.let { styleStartLine(this, it) }
-                    satelliteForSession(s)?.let {
-                        setSatellite(TrackMapView.Satellite(it.bitmap, it.bounds))
-                    }
+                    attachSessionSatellite(s, this)
                 })
             }
             if (s.deletedLapMask != 0) {
@@ -1177,9 +1449,7 @@ class RaceActivity : LocalizedActivity() {
                     TrackMapView.Layer(e.value.points, cols[i % cols.size], "L${e.key}")
                 })
                 trackForSession(s)?.let { styleStartLine(this, it) }
-                satelliteForSession(s)?.let {
-                    setSatellite(TrackMapView.Satellite(it.bitmap, it.bounds))
-                }
+                attachSessionSatellite(s, this)
             })
         }
         if (s.deletedLapMask != 0) {
@@ -1830,6 +2100,26 @@ class RaceActivity : LocalizedActivity() {
             .create()
     }
 
+    private fun attachSessionSatellite(s: RaceSession, map: TrackMapView) {
+        val t = trackForSession(s) ?: return
+        val cached = satelliteCache[t.id]
+        if (cached != null) {
+            map.setSatellite(TrackMapView.Satellite(cached.bitmap, cached.bounds))
+            return
+        }
+        val detail = trackDetailCache[t.id] ?: return
+        satelliteWorker.execute {
+            val sat = runCatching {
+                TrackSatelliteApi.load(detail, direct.internetNetwork, SatelliteSource.current(this))
+            }.getOrNull() ?: return@execute
+            val aligned = applySavedAlignment(t, detail, sat)
+            main.post {
+                satelliteCache[t.id] = aligned
+                map.setSatellite(TrackMapView.Satellite(aligned.bitmap, aligned.bounds))
+            }
+        }
+    }
+
     private fun showSessionDetail(summary: RaceSession) {
         if (offlineMode || localMode) {
             val cachedLaps = sessionLapCache[summary.slot].orEmpty()
@@ -1972,9 +2262,7 @@ class RaceActivity : LocalizedActivity() {
                     ViewGroup.LayoutParams.MATCH_PARENT, dp(220),
                 )
                 trackForSession(s)?.let { styleStartLine(this, it) }
-                satelliteForSession(s)?.let {
-                    setSatellite(TrackMapView.Satellite(it.bitmap, it.bounds))
-                }
+                attachSessionSatellite(s, this)
             }
             val selected = HashSet<Int>()
             val checkViews = LinkedHashMap<Int, CheckBox>()
@@ -3082,7 +3370,11 @@ class RaceActivity : LocalizedActivity() {
     }
 
     private fun showCloudAccount() {
-        if (CloudStore.token(this) == null) showCloudLogin() else showCloudStatus()
+        if (CloudStore.token(this) == null) {
+            startActivityForResult(Intent(this, CloudLoginActivity::class.java), REQUEST_CLOUD_LOGIN)
+        } else {
+            showCloudStatus()
+        }
     }
 
     private fun showCloudLogin() {
@@ -3447,6 +3739,8 @@ class RaceActivity : LocalizedActivity() {
         hideBusy()
         direct.disconnect()
         hotspotHandler.removeCallbacks(hotspotTick)
+        fontSyncHandler.removeCallbacks(fontSyncTick)
+        fontWorker.shutdownNow()
         worker.shutdownNow()
         satelliteWorker.shutdownNow()
         satelliteUploadWorker.shutdownNow()

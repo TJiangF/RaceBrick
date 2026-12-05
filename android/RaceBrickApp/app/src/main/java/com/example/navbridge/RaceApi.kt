@@ -330,7 +330,10 @@ object RaceApi {
         val root = JSONObject(get(base, "/api/sessions").toString(StandardCharsets.UTF_8))
         val arr = root.optJSONArray("sessions") ?: JSONArray()
         val out = ArrayList<RaceSession>(arr.length())
-        for (i in 0 until arr.length()) out += parseSession(arr.getJSONObject(i))
+        for (i in 0 until arr.length()) {
+            val summary = parseSession(arr.getJSONObject(i))
+            out += runCatching { session(base, summary.slot) }.getOrDefault(summary)
+        }
         return out
     }
 
@@ -644,6 +647,36 @@ object RaceApi {
             }.getOrDefault(false)
             if (!ok) throw IllegalStateException("设备未保存卫星图")
             return true
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    fun missingGlyphs(base: String): List<Int> {
+        val root = JSONObject(get(base, "/api/font/missing").toString(StandardCharsets.UTF_8))
+        val arr = root.optJSONArray("cps") ?: JSONArray()
+        val out = ArrayList<Int>(arr.length())
+        for (i in 0 until arr.length()) out += arr.optInt(i)
+        return out
+    }
+
+    fun uploadGlyph(base: String, cp: Int, bits: ByteArray): Boolean {
+        require(bits.size == 32)
+        val conn = URL(normalizeBase(base) + "/api/font/glyph?cp=$cp").openConnection() as HttpURLConnection
+        try {
+            conn.requestMethod = "POST"
+            conn.connectTimeout = 5000
+            conn.readTimeout = 10000
+            conn.useCaches = false
+            conn.doOutput = true
+            conn.setRequestProperty("Content-Type", "application/octet-stream")
+            conn.setRequestProperty("Accept", "application/json")
+            conn.setFixedLengthStreamingMode(bits.size)
+            conn.outputStream.use { it.write(bits) }
+            val code = conn.responseCode
+            val body = drain(conn)
+            if (code !in 200..299) return false
+            return JSONObject(body.toString(StandardCharsets.UTF_8)).optInt("ok", 0) != 0
         } finally {
             conn.disconnect()
         }

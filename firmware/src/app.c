@@ -5,6 +5,8 @@
 #include "battery.h"
 #include "gps.h"
 #include "buzzer.h"
+#include "i18n.h"
+#include "font_extra.h"
 #include "mpu6050.h"
 #include "tstore.h"
 #include "nav.h"
@@ -127,6 +129,9 @@ void app_rec_reset(void) {
     g.rec_n = 0;
     g.rec_dist = 0;
     g.rec_flash = 0;
+    g.rec_flash_time = 0;
+    g.rec_flash_lap = 0;
+    g.rec_flash_color = 1;
     g.rec_disp_hdg = 0;
     g.rec_lap_n = 0;
     g.rec_lap_sel = 0;
@@ -141,6 +146,7 @@ void app_rec_reset(void) {
 
 void app_record_race(int mode) {
     if (!g.engine_valid || g.engine.logged) return;
+    race_store_end(&g.engine);
     g.engine.logged = true;
     char date[20];
     snprintf(date, sizeof(date), "REC %02d", g.nlog + 1);
@@ -512,12 +518,30 @@ static bool ledfx_media_progress(void) {
     return true;
 }
 
+static bool ledfx_gps_alert(void) {
+    bool blue = g.gps_3d_blue_t > 0.0f;
+    bool red = g.gps_3d_red_t > 0.0f;
+    if (!blue && !red) return false;
+    bool on = fmodf(g.now * 0.001f, 0.40f) < 0.20f;
+    if (on) {
+        uint8_t cr = blue ? 0 : 255;
+        uint8_t cg = 0;
+        uint8_t cb = blue ? 255 : 0;
+        for (int i = 0; i < LED_COUNT; i++) ws2812_set(i, cr, cg, cb);
+    }
+    return true;
+}
+
 static bool ledfx_lap_flash(void) {
     if (g.rec_flash <= 0) return false;
     float elapsed = 2.0f - g.rec_flash;
     bool on = fmodf(elapsed, 0.40f) < 0.20f;
     if (on) {
-        for (int i = 0; i < LED_COUNT; i++) ws2812_set(i, 255, 255, 0);
+        uint8_t cr = 255, cg = 255, cb = 0;
+        if (g.rec_flash_color == 0) { cr = 0; }
+        else if (g.rec_flash_color == 2) { cr = 255; cg = 0; cb = 255; }
+        else { cr = 255; cg = 255; cb = 0; }
+        for (int i = 0; i < LED_COUNT; i++) ws2812_set(i, cr, cg, cb);
     }
     return true;
 }
@@ -560,15 +584,25 @@ static void ledfx_update(void) {
     case SC_MEDIA:
         ledfx_media_progress();
         break;
+    case SC_BTN_DEBUG: {
+        /* Hardware bring-up: chase one LED at a time so a broken pixel or
+         * broken data/power segment can be identified by position. */
+        int idx = (int)(g.now / 500.0f) % LED_COUNT;
+        for (int i = 0; i < LED_COUNT; i++)
+            ws2812_set(i, i == idx ? 255 : 0, i == idx ? 255 : 0, i == idx ? 255 : 0);
+        break;
+    }
     case SC_NAV:
     case SC_PHONE:
         ledfx_nav_progress();
         break;
     case SC_RACING:
     case SC_NEW_TRACK_MARK_START:
+        if (ledfx_gps_alert()) break;
         ledfx_lap_flash();
         break;
     case SC_RACING_RECORDED:
+        if (ledfx_gps_alert()) break;
         if (ledfx_lap_flash()) break;
         for (int i = 0; i < LED_COUNT; i++) {
             if (g.leds[i] == 1) ws2812_set(i, 255, 0, 0);       /* slower -> red */
@@ -697,6 +731,7 @@ static void settings_load(void) {
     int32_t v;
     if (nvs_get_i32(h, "theme", &v) == ESP_OK) g.theme_light = v ? 1 : 0;
     if (nvs_get_i32(h, "uistyle", &v) == ESP_OK) g.ui_style = v ? 1 : 0;
+    if (nvs_get_i32(h, "lang", &v) == ESP_OK) g.set_lang = v ? 1 : 0;
     if (nvs_get_i32(h, "bl", &v) == ESP_OK) g.set_brightness = v;
     if (nvs_get_i32(h, "ledcol", &v) == ESP_OK) g.set_ledcolor = v;
     if (nvs_get_i32(h, "ledbr", &v) == ESP_OK) g.set_ledbright = v;
@@ -736,6 +771,7 @@ void app_save_settings(void) {
     if (nvs_open("rb", NVS_READWRITE, &h) != ESP_OK) return;
     nvs_set_i32(h, "theme", g.theme_light);
     nvs_set_i32(h, "uistyle", g.ui_style);
+    nvs_set_i32(h, "lang", g.set_lang);
     nvs_set_i32(h, "bl", g.set_brightness);
     nvs_set_i32(h, "ledcol", g.set_ledcolor);
     nvs_set_i32(h, "ledbr", g.set_ledbright);
@@ -1003,6 +1039,7 @@ void app_init(void) {
     g.perf_speed_b = 160;
     g.theme_light = START_THEME_LIGHT ? 1 : 0;
     g.ui_style = 0;
+    g.set_lang = 1;
     /* load persisted settings */
     esp_err_t nv = nvs_flash_init();
     if (nv == ESP_ERR_NVS_NO_FREE_PAGES || nv == ESP_ERR_NVS_NEW_VERSION_FOUND) {
@@ -1010,6 +1047,7 @@ void app_init(void) {
         nvs_flash_init();
     }
     settings_load();
+    font_extra_load();
     g.perf_records = (perf_record_t *)heap_caps_malloc(
         sizeof(perf_record_t) * PERF_REC_MAX,
         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -1017,6 +1055,7 @@ void app_init(void) {
     btmap_set_color_tuning(g.media_near_black, g.media_black_pct);
     theme_set_style(g.ui_style);
     theme_set(g.theme_light);
+    i18n_set_lang(g.set_lang);
     gfx_set_font(g.ui_style);
     lcd_set_brightness(g.set_brightness);
     ws2812_init();

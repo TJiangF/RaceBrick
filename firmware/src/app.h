@@ -75,6 +75,7 @@ typedef struct {
     mpu_t imu;
     int theme_light;
     int ui_style;                 /* 0 = pixel, 1 = Formula 1 */
+    int set_lang;                 /* 0 = English, 1 = Chinese */
     scid_t raceTarget, raceBack;
     track_t sessionTrack; bool sessionTrack_valid;
     float sessionSections[MAX_SECTIONS]; int session_nsec;
@@ -134,7 +135,10 @@ typedef struct {
     /* auto-lap state while recording */
     float  rec_hdg;            /* start-line heading (rad) */
     float  rec_disp_hdg;       /* smoothed heading-up map rotation */
-    float  rec_flash;          /* green LED flash after an auto lap */
+    float  rec_flash;
+    float  rec_flash_time;
+    int    rec_flash_lap;
+    uint8_t rec_flash_color;   /* 0 green, 1 yellow, 2 purple */
     bool   rec_line_ok;
     float  rec_along_prev;
     bool   rec_armed;
@@ -176,6 +180,10 @@ typedef struct {
     perf_sample_t perf_curve[PERF_CURVE_POINTS];
     int     perf_curve_n;
     int prev_fix;              /* last GPS fix_type, for the 3D-fix sound */
+    float gps_3d_lost_s;       /* continuous time without a 3D fix */
+    float gps_3d_red_t;        /* remaining red warning flash */
+    float gps_3d_blue_t;       /* remaining blue reacquired flash */
+    bool  gps_3d_red_done;     /* red warning already shown for this outage */
     bool marked; float postTimer;
     int panel;
     int dbg_page;              /* GPS debug sub-page: 0 = live NMEA, 1 = satellites */

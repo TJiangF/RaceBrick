@@ -3,6 +3,7 @@
  * 360x200 content area (the shell adds the LED/status chrome).
  */
 #include "app.h"
+#include "i18n.h"
 #include "gfx.h"
 #include "map.h"
 #include "theme.h"
@@ -46,7 +47,7 @@ static tmap_t s_map;
 static bool   s_map_ready;
 static bool   s_race_exit_locked;
 static int    s_save_race_mode = 1;
-#define RACE_BACK_HOLD_MS 2000.0f
+#define RACE_BACK_HOLD_MS 1000.0f
 static void race_finish_prompt(void);
 static void race_abandon_prompt(void);
 static bool track_line_norm(const track_t *t, pt_t *p, pt_t *dir);
@@ -330,7 +331,7 @@ static int s_home_cache_key = -1;
 
 static void render_home(void) {
     int key = (g.homeIndex & 3) | ((g.ui_style & 1) << 2) |
-              ((g.theme_light & 1) << 3);
+              ((g.theme_light & 1) << 3) | ((g.set_lang & 1) << 4);
     if (s_home_cache && s_home_cache_key == key) {
         gfx_blit(0, 0, s_home_cache, CW, CH, CW);
         return;
@@ -349,7 +350,7 @@ static void render_home(void) {
 bool screens_home_cache_valid(void) {
     if (!s_home_cache) return false;
     int key = (g.homeIndex & 3) | ((g.ui_style & 1) << 2) |
-              ((g.theme_light & 1) << 3);
+              ((g.theme_light & 1) << 3) | ((g.set_lang & 1) << 4);
     return s_home_cache_key == key;
 }
 
@@ -1016,7 +1017,7 @@ static void render_track_edit(void) {
 
 /* ================= SETTINGS ================= */
 static const char *settings_key(int i) {
-    static const char *k[17] = {"BRIGHTNESS", "LED COLOR", "LED BRIGHT", "THEME", "WIFI SETUP", "BLUETOOTH", "SOUND", "GPS RATE", "LAUNCH G", "IMU DEBUG", "GPS DEBUG", "CHINA MAP", "UI STYLE", "BTN DEBUG", "FLASH MAP", "COVER TEST", "MEDIA COLOR"};
+    static const char *k[18] = {"BRIGHTNESS", "LED COLOR", "LED BRIGHT", "THEME", "WIFI SETUP", "BLUETOOTH", "SOUND", "GPS RATE", "LAUNCH G", "IMU DEBUG", "GPS DEBUG", "CHINA MAP", "UI STYLE", "BTN DEBUG", "FLASH MAP", "COVER TEST", "MEDIA COLOR", "LANGUAGE"};
     return k[i];
 }
 static void settings_val(int i, char *out) {
@@ -1029,6 +1030,7 @@ static void settings_val(int i, char *out) {
     case 7: snprintf(out, 16, "%dHz", g.gps_rate_hz); break;
     case 8: snprintf(out, 16, "0.%02dG", g.perf_trig_g100); break;
     case 12: strcpy(out, g.ui_style ? "FORMULA 1" : "PIXEL"); break;
+    case 17: strcpy(out, g.set_lang ? "中文" : "ENGLISH"); break;
     case 13: strcpy(out, ">"); break;
     default: strcpy(out, ">"); break;
     }
@@ -1038,7 +1040,7 @@ static void render_settings(void) {
     title_c("SETTINGS", 2);
     const int K = 6, h = 32;
     int start, end;
-    windowed(17, g.sel, K, &start, &end);
+    windowed(18, g.sel, K, &start, &end);
     int y = 20;
     for (int i = start; i < end; i++) {
         bool on = g.entered && i == g.sel;
@@ -1051,7 +1053,7 @@ static void render_settings(void) {
     }
     /* scroll indicators */
     if (start > 0) gfx_text(CW - 10, 4, "^", PAL.dim, 1);
-    if (end < 17) gfx_text(CW - 10, 20 + K * h - 14, "v", PAL.dim, 1);
+    if (end < 18) gfx_text(CW - 10, 20 + K * h - 14, "v", PAL.dim, 1);
     hint_c("UP/DN SELECT - L/R ADJUST - PUSH ACTION", HINT_Y);
 }
 
@@ -1585,8 +1587,8 @@ static float track_line_fraction(const track_t *t) {
 
 static void racing_map(bool recorded, engine_t *e, float dt) {
     if (!s_map_ready) {
-        if (recorded) map_init(&s_map, 4, 100, 180, 134);
-        else map_init(&s_map, 0, 0, 150, 226);
+        map_init(&s_map, 0, 20, CW, CH - 22);
+        map_set_padding(&s_map, 8);
         if (recorded && e->track) map_set_track(&s_map, e->track);
         s_map_ready = true;
     }
@@ -1637,110 +1639,109 @@ static float delta_display_value(engine_t *e) {
     return shown;
 }
 
+static void race_gps_alert_reset(void) {
+    g.gps_3d_lost_s = 0;
+    g.gps_3d_red_t = 0;
+    g.gps_3d_blue_t = 0;
+    g.gps_3d_red_done = false;
+}
+
+static void race_gps_alert_update(bool has_3d, float dt) {
+    if (has_3d) {
+        if (g.gps_3d_lost_s > 0.0f || g.gps_3d_red_done) {
+            g.gps_3d_blue_t = 3.0f;
+        }
+        g.gps_3d_lost_s = 0;
+        g.gps_3d_red_t = 0;
+        g.gps_3d_red_done = false;
+    } else {
+        g.gps_3d_blue_t = 0;
+        if (g.gps_3d_lost_s < 1000.0f) g.gps_3d_lost_s += dt;
+        if (!g.gps_3d_red_done && g.gps_3d_lost_s >= 10.0f) {
+            g.gps_3d_red_done = true;
+            g.gps_3d_red_t = 10.0f;
+        }
+    }
+    if (g.gps_3d_red_t > 0.0f) {
+        g.gps_3d_red_t -= dt;
+        if (g.gps_3d_red_t < 0.0f) g.gps_3d_red_t = 0;
+    }
+    if (g.gps_3d_blue_t > 0.0f) {
+        g.gps_3d_blue_t -= dt;
+        if (g.gps_3d_blue_t < 0.0f) g.gps_3d_blue_t = 0;
+    }
+}
+
+static void lap_flash_engine(const engine_t *e) {
+    g.rec_flash = 2.0f;
+    g.rec_flash_time = 0;
+    g.rec_flash_lap = 0;
+    g.rec_flash_color = 1;
+    if (e->nLaps <= 0) return;
+    const lap_t *lap = &e->laps[e->nLaps - 1];
+    if (lap->time <= 0) return;
+    g.rec_flash_time = lap->time;
+    g.rec_flash_lap = lap->index;
+    if (e->hasBestLap && e->bestIndex == lap->index) {
+        g.rec_flash_color = 2;
+    } else if (e->nLaps >= 2 && lap->time < e->laps[e->nLaps - 2].time) {
+        g.rec_flash_color = 0;
+    }
+}
+
+static void render_lap_flash(void) {
+    if (g.rec_flash <= 0.0f || g.rec_flash_time <= 0.0f) return;
+    char b[24];
+    char label[16];
+    u_fmt_time(b, sizeof b, g.rec_flash_time);
+    snprintf(label, sizeof label, "LAP %d", g.rec_flash_lap);
+    int h = 60;
+    int y = (CH - h) / 2;
+    gfx_fill(12, y, CW - 24, h, RGB565(255, 255, 255));
+    gfx_text_center(CW / 2, y + 4, label, RGB565(0, 0, 0), 1);
+    gfx_text_center(CW / 2, y + 18, b, RGB565(0, 0, 0), 5);
+}
+
 static void render_racing_panel(bool recorded, engine_t *e, float dt) {
     char b[24], b2[24];
     if (g.panel == 0) {
         racing_map(recorded, e, dt);
-        if (recorded) {
-            /* Top half: large live time + delta. Bottom-left: compact track.
-             * Bottom-right: recent laps and best lap. */
-            gfx_text(10, 4, "LIVE", PAL.dim, 1);
-            if (e->outlap_pending) snprintf(b2, sizeof b2, "OUTLAP");
-            else snprintf(b2, sizeof b2, "LAP %d", e->lap);
-            gfx_text_right(CW - 10, 4, b2, PAL.dim, 1);
-            u_fmt_time(b, sizeof b, e->elapsed);
-            gfx_text_center(CW / 2, 20, b, PAL.white, 5);
-            float delta_show = delta_display_value(e);
-            u_fmt_delta(b2, sizeof b2, delta_show, 3);
-            uint16_t dc = fabsf(delta_show) < DELTA_DEADBAND_S ? PAL.dim : (delta_show > 0 ? PAL.red : PAL.green);
-            gfx_text_center(CW / 2, 66, b2, dc, 4);
-
-            int lx = 190, ly = 100, lw = CW - lx - 8, rh = 32;
-            int row = 0;
-            if (e->hasBestLap) {
-                int y = ly;
-                gfx_fill(lx, y, lw, rh - 2, PAL.purple);
-                snprintf(b2, sizeof b2, "BEST L%d", e->bestIndex);
-                gfx_text(lx + 6, y + 3, b2, PAL.white, 1);
-                u_fmt_time(b, sizeof b, e->bestTime);
-                gfx_text_right(CW - 12, y + 14, b, PAL.white, 2);
-                row = 1;
-            }
-            int shown = e->nLaps < 3 ? e->nLaps : 3;
-            for (int k = 0; k < shown; k++) {
-                int idx = e->nLaps - 1 - k;
-                lap_t *lap = &e->laps[idx];
-                int y = ly + (row + k) * rh;
-                bool best = e->hasBestLap && lap->index == e->bestIndex;
-                gfx_fill(lx, y, lw, rh - 2, best ? PAL.purple : PAL.surface);
-                snprintf(b2, sizeof b2, "L%d", lap->index);
-                gfx_text(lx + 6, y + 3, b2, best ? PAL.white : PAL.dim, 1);
-                u_fmt_time(b, sizeof b, lap->time);
-                gfx_text_right(CW - 12, y + 14, b, best ? PAL.white : PAL.text2, 2);
-            }
-            if (!e->hasBestLap && shown == 0) gfx_text(lx + 6, ly + 6, "NO LAPS", PAL.dim, 1);
-        } else {
-            int rx = 156;
-            if (f1_ui()) gfx_fill(rx, 0, CW - rx, 3, PAL.cyan);
-            gfx_text(rx, 6, "LIVE", PAL.dim, 1);
-            u_fmt_time(b, sizeof b, e->elapsed);
-            gfx_text(rx, 20, b, PAL.white, 2);
-            float delta_show = delta_display_value(e);
-            u_fmt_delta(b2, sizeof b2, delta_show, 3);
-            uint16_t dc = fabsf(delta_show) < DELTA_DEADBAND_S ? PAL.dim : (delta_show > 0 ? PAL.red : PAL.green);
-            gfx_text(rx, 44, b2, dc, 2);
-            int shown = e->nLaps < 4 ? e->nLaps : 4;
-            for (int k = 0; k < shown; k++) {
-                int idx = e->nLaps - 1 - k;
-                lap_t *lap = &e->laps[idx];
-                int y = 72 + k * 22;
-                bool best = e->hasBestLap && lap->index == e->bestIndex;
-                if (best) gfx_fill(rx, y, CW - rx - 6, 20, PAL.purple);
-                else gfx_fill(rx, y, CW - rx - 6, 20, f1_ui() && (lap->index & 1) ? PAL.surface2 : PAL.surface);
-                if (f1_ui()) gfx_fill(rx, y, 2, 20, best ? PAL.purple : PAL.cyan);
-                snprintf(b2, sizeof b2, "L%d", lap->index);
-                gfx_text(rx + 6, y + 6, b2, best ? PAL.white : PAL.dim, 1);
-                u_fmt_time(b, sizeof b, lap->time);
-                gfx_text_right(CW - 12, y + 6, b, best ? PAL.white : PAL.text2, 1);
-            }
-            if (shown == 0) gfx_text(rx + 6, 78, "--", PAL.dim, 1);
-            if (recorded && e->track->hasBest) {
-                int y = 72 + shown * 22 + 4;
-                gfx_fill(rx, y, CW - rx - 6, 20, PAL.goldtint);
-                gfx_text(rx + 6, y + 6, "H-BEST", PAL.gold, 1);
-                u_fmt_time(b, sizeof b, e->track->best);
-                gfx_text_right(CW - 12, y + 6, b, PAL.gold, 1);
-            }
-        }
+        u_fmt_time(b, sizeof b, e->elapsed);
+        gfx_text(8, 3, b, PAL.white, 2);
+        float delta_show = delta_display_value(e);
+        u_fmt_delta(b2, sizeof b2, delta_show, 3);
+        uint16_t dc = fabsf(delta_show) < DELTA_DEADBAND_S ? PAL.dim : (delta_show > 0 ? PAL.red : PAL.green);
+        gfx_text_right(236, 3, b2, dc, 2);
     } else if (g.panel == 1) {
         float delta_show = delta_display_value(e);
         bool neutral = !isfinite((double)delta_show) || fabsf(delta_show) < DELTA_DEADBAND_S;
         uint16_t top_bg = neutral ? PAL.surface : (delta_show > 0 ? PAL.red : PAL.green);
+        int top_h = CH * 2 / 3;
         gfx_fill(0, 0, CW, CH, PAL.stage);
-        gfx_fill(0, 0, CW, CH / 2, top_bg);
+        gfx_fill(0, 0, CW, top_h, top_bg);
 
         /* Delta is the primary timing-tower value. */
-        gfx_text(12, 5, "DELTA", PAL.white, 1);
+        gfx_text_ext(12, 3, "DELTA", PAL.white, 1, 4);
         snprintf(b2, sizeof b2, e->outlap_pending ? "OUTLAP" : "LAP %d", e->lap);
-        gfx_text_right(CW - 12, 5, b2, PAL.white, 1);
+        gfx_text_ext_right(CW - 12, 3, b2, PAL.white, 1, 4);
         if (neutral) snprintf(b, sizeof b, "--.---");
         else u_fmt_delta(b, sizeof b, delta_show, 3);
-        gfx_text_center(CW / 2, 18, b, PAL.white, 5);
+        gfx_text_ext_center(CW / 2, 22, b, PAL.white, 5, 4);
 
         /* Live lap time is the second line. */
-        gfx_text(12, 60, "LIVE", PAL.white, 1);
+        gfx_text_ext(12, 70, "LIVE", PAL.white, 1, 4);
         u_fmt_time(b, sizeof b, e->elapsed);
-        gfx_text_center(CW / 2, 72, b, PAL.white, 4);
+        gfx_text_ext_center(CW / 2, 88, b, PAL.white, 4, 4);
 
         /* Best lap below the coloured header. */
-        gfx_text(12, 128, "BEST", PAL.gold, 1);
+        gfx_text_ext(12, 168, "BEST", PAL.gold, 1, 4);
         if (e->hasBestLap) {
             snprintf(b2, sizeof b2, "L%d", e->bestIndex);
-            gfx_text_right(CW - 12, 128, b2, PAL.gold, 1);
+            gfx_text_ext_right(CW - 12, 168, b2, PAL.gold, 1, 4);
             u_fmt_time(b, sizeof b, e->bestTime);
-            gfx_text_center(CW / 2, 144, b, PAL.white, 4);
+            gfx_text_ext_center(CW / 2, 190, b, PAL.white, 4, 4);
         } else {
-            gfx_text_center(CW / 2, 144, "--:--.---", PAL.dim, 4);
+            gfx_text_ext_center(CW / 2, 190, "--:--.---", PAL.dim, 4, 4);
         }
     } else if (g.panel == 2) {
         gps_state_t *gp = gps_get();
@@ -1837,6 +1838,7 @@ static void render_racing_panel(bool recorded, engine_t *e, float dt) {
         }
         hint_c("PUSH END RACE", HINT_Y);
     }
+    render_lap_flash();
 }
 
 /* ================= LAP SELECT ================= */
@@ -3098,7 +3100,9 @@ static void render_btn_debug(void) {
     btn_arrow_box(CW - 30, 226, 26, 16, 3, last_enc_dir > 0);
     snprintf(btxt, sizeof btxt, "ENC %+d", b.enc_count);
     gfx_text_center(cx, 224, btxt, PAL.dim, 0);
-    gfx_text_center(cx, 232, "BACK EXIT", PAL.dim, 0);
+    int led_test = (int)(g.now / 500.0f) % LED_COUNT;
+    snprintf(btxt, sizeof btxt, "LED CHASE %d   BACK EXIT", led_test);
+    gfx_text_center(cx, 232, btxt, PAL.dim, 0);
 }
 
 /* ================= CHINA MAP (flat map + GPS) ================= */
@@ -3486,6 +3490,7 @@ void screens_enter(scid_t id) {
     case SC_REC_PREVIEW:
         break;
     case SC_NEW_TRACK_MARK_START:
+        race_gps_alert_reset();
         g.rec_state = 0; app_rec_reset(); g.rec_has_ref = false;
         g.rec_line_ok = false; g.rec_armed = false; g.rec_along_prev = 0;
         g.rec_warm_fixes = 0; g.rec_warm_t0 = 0;
@@ -3497,6 +3502,7 @@ void screens_enter(scid_t id) {
         g.session_nsec = 0;
         break;
     case SC_RACING: case SC_RACING_RECORDED:
+        race_gps_alert_reset();
         g.panel = 0;
         s_race_exit_locked = false;
         if (g.engine_valid) {
@@ -3681,6 +3687,8 @@ void screens_update(float dt) {
     case SC_NEW_TRACK_MARK_START: {
         gps_state_t *gp = gps_get();
         if (g.rec_state != 1) break;
+        if (!g.overlay_active)
+            race_gps_alert_update(gp->has_pos && gp->fix_type >= 2, dt);
         if (gp->fix_seq && gp->fix_seq == g.rec_last_fix_seq) break;
         if (gp->fix_seq) g.rec_last_fix_seq = gp->fix_seq;
         if (!gp->has_pos || gp->fix_type < 2) {
@@ -3819,6 +3827,15 @@ void screens_update(float dt) {
             g.rec_last_lap = lap_time;
             if (g.rec_laps == 1 || lap_time < g.rec_best_lap) g.rec_best_lap = lap_time;
             g.rec_delta = g.rec_last_lap - g.rec_best_lap;
+            g.rec_flash_time = lap_time;
+            g.rec_flash_lap = g.rec_laps;
+            g.rec_flash_color = 1;
+            if (g.rec_laps == 1 || lap_time <= g.rec_best_lap) {
+                g.rec_flash_color = 2;
+            } else if (g.rec_lap_data && g.rec_lap_n >= 2 &&
+                       lap_time < g.rec_lap_data[g.rec_lap_n - 2].time) {
+                g.rec_flash_color = 0;
+            }
             g.rec_flash = 2.0f;
             g.rec_n = 0; g.rec_dist = 0;
             if (app_rec_reserve(1)) g.rec_pts[g.rec_n++] = (pt_t){mx, my};
@@ -3837,6 +3854,8 @@ void screens_update(float dt) {
     case SC_RACING:
     case SC_RACING_RECORDED:
         if (g.overlay_active) break;
+        gps_state_t *gp = gps_get();
+        race_gps_alert_update(gp->has_pos && gp->fix_type >= 2, dt);
         if (!s_race_exit_locked) {
             bool hold_push = input_is_down(BTN_PUSH) &&
                              input_held_ms(BTN_PUSH) >= RACE_BACK_HOLD_MS;
@@ -3856,7 +3875,6 @@ void screens_update(float dt) {
             s_race_exit_locked = false;
         }
         if (g.engine_valid) {
-            gps_state_t *gp = gps_get();
             bool gnss_fix = gp->has_pos && gp->fix_type >= 1 && gp->fix_time_valid;
             if (e->real && gnss_fix && e->start_seen && !e->outlap_pending) {
                 race_store_sample(gp->lat, gp->lon, gp->speed_kmh,
@@ -3890,7 +3908,7 @@ void screens_update(float dt) {
             }
             if (e->lap_event) {
                 e->lap_event = false;
-                g.rec_flash = 2.0f;
+                lap_flash_engine(e);
                 /* Outlap and every subsequent start-line crossing: alert even
                  * when Settings volume is muted. */
                 buzzer_play_id_force(SND_LAP);
@@ -4000,17 +4018,23 @@ static void cb_race_saved_home(void) {
     app_go_home_to(0);
 }
 
-static void cb_abandon_race_yes(void) {
-    race_store_abort();
-    app_go(SC_RACE_MENU, 1);
-}
-
 static void cb_abandon_race_no(void) {
     g.engine.paused = false;
 }
 
-static void cb_finish_without_log(void) {
+static void cb_abandon_final_yes(void) {
+    race_store_abort();
     app_go(SC_RACE_MENU, 1);
+}
+
+static void cb_abandon_first_yes(void) {
+    app_push_confirm("DISCARD THIS RACE?\nNOT SAVED", "DISCARD", "CANCEL",
+                     cb_abandon_final_yes, cb_abandon_race_no);
+}
+
+static void cb_finish_without_log(void) {
+    g.engine.paused = false;
+    app_toast("NOT SAVED - RACE CONTINUES");
 }
 
 static void cb_track_reverse_yes(void) {
@@ -4030,8 +4054,8 @@ static void race_finish_prompt(void) {
     if (!g.engine_valid) { app_back(); return; }
     e->paused = true;
     s_save_race_mode = (g.cur == SC_RACING) ? 0 : 1;
-    race_store_end(e);
     if (e->nLaps == 0) {
+        race_store_abort();
         app_toast("NO LAPS - RACE ENDED");
         app_go(SC_RACE_MENU, 1);
         return;
@@ -4047,7 +4071,7 @@ static void race_finish_prompt(void) {
 static void race_abandon_prompt(void) {
     g.engine.paused = true;
     app_push_confirm("ABANDON THIS RACE?", "YES", "NO",
-                     cb_abandon_race_yes, cb_abandon_race_no);
+                     cb_abandon_first_yes, cb_abandon_race_no);
 }
 static void cb_lapseg_yes(void) { app_go(SC_SECTION_MARKING, 1); }
 static void cb_lapseg_no(void) {
@@ -4495,7 +4519,7 @@ void screens_handle(const event_t *ev) {
                 g.settings_sel = g.sel;
                 return;
             }
-            if (d) { g.sel = (g.sel + d + 17) % 17; g.settings_sel = g.sel; return; }
+            if (d) { g.sel = (g.sel + d + 18) % 18; g.settings_sel = g.sel; return; }
             if (ev->type != EV_PRESS) return;
             if (ev->button == BTN_PUSH) {
                 g.settings_sel = g.sel;
@@ -4531,7 +4555,12 @@ void screens_handle(const event_t *ev) {
                 else if (g.sel == 14) app_go(SC_FLASH, 1);
                 else if (g.sel == 15) { cover_test_capture(); app_go(SC_COVER_TEST, 1); }
                 else if (g.sel == 16) app_go(SC_COLOR_TUNE, 1);
-                if (g.sel <= 5 || g.sel == 7 || g.sel == 12) app_save_settings();
+                else if (g.sel == 17) {
+                    g.set_lang = g.set_lang ? 0 : 1;
+                    i18n_set_lang(g.set_lang);
+                    app_toast(g.set_lang ? "中文界面" : "ENGLISH UI");
+                }
+                if (g.sel <= 5 || g.sel == 7 || g.sel == 12 || g.sel == 17) app_save_settings();
             } else if (ev->button == BTN_BACK) app_back();
         }
         break;
@@ -5037,9 +5066,9 @@ void screens_chrome(void) {
     g.statusColor = PAL.dim;
     for (int i = 0; i < LED_COUNT; i++) g.leds[i] = 0;
     switch (g.cur) {
-    case SC_HOME: snprintf(g.status, sizeof g.status, "MAIN MENU"); break;
-    case SC_RACE_MENU: snprintf(g.status, sizeof g.status, "RACE MENU"); break;
-    case SC_NAV_MENU: snprintf(g.status, sizeof g.status, "NAVIGATION MENU"); break;
+    case SC_HOME: snprintf(g.status, sizeof g.status, i18n_is_zh() ? "主菜单" : "MAIN MENU"); break;
+    case SC_RACE_MENU: snprintf(g.status, sizeof g.status, i18n_is_zh() ? "比赛菜单" : "RACE MENU"); break;
+    case SC_NAV_MENU: snprintf(g.status, sizeof g.status, i18n_is_zh() ? "导航菜单" : "NAVIGATION MENU"); break;
     case SC_PERF_RECORDS:
         snprintf(g.status, sizeof g.status, "PERF RECORDS - %d", g.perf_rec_n);
         break;
@@ -5075,12 +5104,12 @@ void screens_chrome(void) {
         g.statusColor = netcfg_connected() ? PAL.green : PAL.yellow;
         break;
     }
-    case SC_TRACK_EDIT: snprintf(g.status, sizeof g.status, g.entered ? "TRACK EDIT - EDITING" : "TRACK EDIT - PUSH TO EDIT"); break;
-    case SC_SETTINGS: snprintf(g.status, sizeof g.status, g.entered ? "SETTINGS - ADJUST" : "SETTINGS - PUSH TO ENTER"); break;
-    case SC_FLASH: snprintf(g.status, sizeof g.status, "FLASH MAP"); break;
-    case SC_COVER_TEST: snprintf(g.status, sizeof g.status, "STATIC COVER TEST"); break;
-    case SC_COLOR_TUNE: snprintf(g.status, sizeof g.status, "MEDIA COLOR TUNING"); break;
-    case SC_MODE_SELECT: snprintf(g.status, sizeof g.status, "MODE SELECT"); break;
+    case SC_TRACK_EDIT: snprintf(g.status, sizeof g.status, i18n_is_zh() ? (g.entered ? "赛道编辑 - 编辑中" : "赛道编辑 - 按下编辑") : (g.entered ? "TRACK EDIT - EDITING" : "TRACK EDIT - PUSH TO EDIT")); break;
+    case SC_SETTINGS: snprintf(g.status, sizeof g.status, i18n_is_zh() ? (g.entered ? "设置 - 调整" : "设置 - 按下进入") : (g.entered ? "SETTINGS - ADJUST" : "SETTINGS - PUSH TO ENTER")); break;
+    case SC_FLASH: snprintf(g.status, sizeof g.status, i18n_is_zh() ? "闪存分布" : "FLASH MAP"); break;
+    case SC_COVER_TEST: snprintf(g.status, sizeof g.status, i18n_is_zh() ? "静态封面测试" : "STATIC COVER TEST"); break;
+    case SC_COLOR_TUNE: snprintf(g.status, sizeof g.status, i18n_is_zh() ? "媒体颜色调整" : "MEDIA COLOR TUNING"); break;
+    case SC_MODE_SELECT: snprintf(g.status, sizeof g.status, i18n_is_zh() ? "模式选择" : "MODE SELECT"); break;
     case SC_REC_LAP_SELECT:
         snprintf(g.status, sizeof g.status, "SELECT %d LAPS", rec_selected_count());
         g.statusColor = PAL.cyan; break;
@@ -5102,18 +5131,19 @@ void screens_chrome(void) {
     case SC_RACING_RECORDED: {
         engine_t *e = &g.engine;
         u_fmt_time(b, sizeof b, e->elapsed);
-        snprintf(g.status, sizeof g.status, "%s %d/4   %s %d   %s", RACE_PANELS[g.panel], g.panel + 1,
-                 e->outlap_pending ? "OUTLAP" : "LAP", e->lap, b);
+        snprintf(g.status, sizeof g.status, "%s %d/4   %s %d   %s",
+                 i18n_tr(RACE_PANELS[g.panel]), g.panel + 1,
+                 i18n_tr(e->outlap_pending ? "OUTLAP" : "LAP"), e->lap, b);
         for (int i = 0; i < LED_COUNT; i++) g.leds[i] = e->leds[i];
         break;
     }
-    case SC_LAP_SELECT: { int n = 0; for (int i = 0; i < g.engine.nLaps; i++) if (g.lapChecked[i]) n++; snprintf(g.status, sizeof g.status, "SELECT LAPS - %d PICKED", n); break; }
+    case SC_LAP_SELECT: { int n = 0; for (int i = 0; i < g.engine.nLaps; i++) if (g.lapChecked[i]) n++; snprintf(g.status, sizeof g.status, i18n_is_zh() ? "选择圈 - 已选 %d" : "SELECT LAPS - %d PICKED", n); break; }
     case SC_SECTION_MARKING: snprintf(g.status, sizeof g.status, "SECTION %d - %d%%", g.sec_n + 1, (int)(g.sec_pos * 100)); break;
-    case SC_VEHICLE_SELECT: snprintf(g.status, sizeof g.status, "VEHICLE - %s", VEH_NAMES[g.sel]); break;
-    case SC_TRACK_NAMING: snprintf(g.status, sizeof g.status, "NAME TRACK"); break;
-    case SC_TRACK_LIST: snprintf(g.status, sizeof g.status, "TRACK LIST - %d", g.ntracks); break;
-    case SC_HISTORY: snprintf(g.status, sizeof g.status, g.entered ? "HISTORY - BROWSE" : "HISTORY - PUSH TO ENTER"); break;
-    case SC_HISTORY_DETAIL: snprintf(g.status, sizeof g.status, "RACE DETAIL"); break;
+    case SC_VEHICLE_SELECT: snprintf(g.status, sizeof g.status, i18n_is_zh() ? "车辆 - %s" : "VEHICLE - %s", VEH_NAMES[g.sel]); break;
+    case SC_TRACK_NAMING: snprintf(g.status, sizeof g.status, i18n_is_zh() ? "命名赛道" : "NAME TRACK"); break;
+    case SC_TRACK_LIST: snprintf(g.status, sizeof g.status, i18n_is_zh() ? "赛道列表 - %d" : "TRACK LIST - %d", g.ntracks); break;
+    case SC_HISTORY: snprintf(g.status, sizeof g.status, i18n_is_zh() ? (g.entered ? "历史 - 浏览" : "历史 - 按下进入") : (g.entered ? "HISTORY - BROWSE" : "HISTORY - PUSH TO ENTER")); break;
+    case SC_HISTORY_DETAIL: snprintf(g.status, sizeof g.status, i18n_is_zh() ? "比赛详情" : "RACE DETAIL"); break;
     case SC_IMU_CALIB: snprintf(g.status, sizeof g.status, "IMU CALIB - %s - %d%%", g.imu_phase ? "DONE" : (g.imu_stable ? "STABLE" : "MOVING"), imu_pct());
         g.statusColor = g.imu_stable ? PAL.green : PAL.yellow; break;
     case SC_LOCATION: {
@@ -5129,7 +5159,7 @@ void screens_chrome(void) {
         g.statusColor = g.set_sound_vol ? PAL.green : PAL.dim;
         break;
     case SC_BTN_DEBUG:
-        snprintf(g.status, sizeof g.status, "BUTTON DEBUG");
+        snprintf(g.status, sizeof g.status, i18n_is_zh() ? "按键调试" : "BUTTON DEBUG");
         g.statusColor = PAL.cyan; break;
     case SC_IMU_DEBUG:
         snprintf(g.status, sizeof g.status, "IMU DEBUG  MPU6050 %s", g.imu_ok ? "OK" : "NOT FOUND");

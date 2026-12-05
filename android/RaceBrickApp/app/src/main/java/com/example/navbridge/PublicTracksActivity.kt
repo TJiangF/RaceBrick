@@ -20,6 +20,11 @@ import java.util.Locale
 import java.util.concurrent.Executors
 
 class PublicTracksActivity : AppCompatActivity() {
+    companion object {
+        const val EXTRA_BASE = "base"
+        const val EXTRA_UID = "uid"
+    }
+
     private val main = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
     private val api = CloudApi()
@@ -30,9 +35,13 @@ class PublicTracksActivity : AppCompatActivity() {
     private var nextCursor: String? = null
     private var loading = false
     private var imported = false
+    private var deviceBase = ""
+    private var deviceUid = ""
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        deviceBase = intent.getStringExtra(EXTRA_BASE) ?: RaceApi.baseUrl(this)
+        deviceUid = intent.getStringExtra(EXTRA_UID) ?: LocalCache.uid(this).orEmpty()
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(0xFF080C11.toInt())
@@ -48,6 +57,14 @@ class PublicTracksActivity : AppCompatActivity() {
             textSize = 22f
             setTypeface(typeface, android.graphics.Typeface.BOLD)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        header.addView(Button(this).apply {
+            text = "我的云端库"
+            setOnClickListener {
+                startActivity(android.content.Intent(this@PublicTracksActivity, LibraryTracksActivity::class.java)
+                    .putExtra(LibraryTracksActivity.EXTRA_BASE, deviceBase)
+                    .putExtra(LibraryTracksActivity.EXTRA_UID, deviceUid))
+            }
         })
         header.addView(Button(this).apply {
             text = "返回"
@@ -188,6 +205,7 @@ class PublicTracksActivity : AppCompatActivity() {
                 reverse = track.payload.optBoolean("reverse", false)
             }
             box.addView(map)
+            loadCloudSatellite(track.payload, map)
         }
         box.addView(TextView(this).apply {
             text = "${track.name.ifBlank { "未命名赛道" }}\n" +
@@ -200,11 +218,24 @@ class PublicTracksActivity : AppCompatActivity() {
             setPadding(0, dp(6), 0, 0)
         })
         box.addView(TextView(this).apply {
-            text = "导入后会保留公开赛道 UUID；同名赛道不会覆盖，重复下载不会创建副本。"
+            text = "导入 Local 或保存到云端库都会保留公开赛道 UUID；重复下载不会创建副本。"
             setTextColor(0xFF6D817D.toInt())
             textSize = 11f
             setPadding(0, dp(6), 0, 0)
         })
+        if (deviceBase.isNotBlank()) {
+            box.addView(Button(this).apply {
+                text = "导入到 RaceBrick 设备"
+                setOnClickListener { importToDevice(track, this) }
+            })
+        } else {
+            box.addView(TextView(this).apply {
+                text = "从 Race 页面连接设备后可直接导入 Track。"
+                setTextColor(0xFF6D817D.toInt())
+                textSize = 11f
+                setPadding(0, dp(6), 0, 0)
+            })
+        }
         box.addView(TextView(this).apply {
             text = "圈速榜单"
             setTextColor(0xFF66E0D2.toInt())
@@ -226,12 +257,18 @@ class PublicTracksActivity : AppCompatActivity() {
             })
         } else {
             for (e in board.entries) {
-                box.addView(TextView(this).apply {
-                    text = "P${e.rank}  ${e.driver}  ·  L${e.lapNumber}  ${formatLapMs(e.lapTimeMs)}"
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = android.view.Gravity.CENTER_VERTICAL
+                    setPadding(0, dp(3), 0, 0)
+                }
+                if (e.vehicle >= 0) row.addView(vehicleBadge(e.vehicle))
+                row.addView(TextView(this).apply {
+                    text = "P${e.rank}  ${e.driver}  ·  ${vehicleLabel(e.vehicle)}  ·  L${e.lapNumber}  ${formatLapMs(e.lapTimeMs)}"
                     setTextColor(0xFFE8F3F0.toInt())
                     textSize = 12f
-                    setPadding(0, dp(3), 0, 0)
                 })
+                box.addView(row)
             }
         }
         box.addView(TextView(this).apply {
@@ -254,8 +291,9 @@ class PublicTracksActivity : AppCompatActivity() {
                     gravity = android.view.Gravity.CENTER_VERTICAL
                     setPadding(0, dp(4), 0, 0)
                 }
+                if (r.vehicle >= 0) row.addView(vehicleBadge(r.vehicle))
                 row.addView(TextView(this).apply {
-                    text = "${r.driver}  ·  L${r.lapCount}  ${formatLapMs(r.bestTime?.times(1000)?.toLong() ?: 0L)}"
+                    text = "${r.driver}  ·  ${vehicleLabel(r.vehicle)}  ·  L${r.lapCount}  ${formatLapMs(r.bestTime?.times(1000)?.toLong() ?: 0L)}"
                     setTextColor(0xFFE8F3F0.toInt())
                     textSize = 12f
                     layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -272,6 +310,7 @@ class PublicTracksActivity : AppCompatActivity() {
             .setTitle("公开赛道")
             .setView(ScrollView(this).apply { addView(box) })
             .setNegativeButton("取消", null)
+            .setNeutralButton("存云端库", null)
             .setPositiveButton("导入 Local", null)
             .create()
         dialog.setOnShowListener {
@@ -291,10 +330,53 @@ class PublicTracksActivity : AppCompatActivity() {
                     }
                 }
             }
+            val cloudButton = dialog.getButton(AlertDialog.BUTTON_NEUTRAL)
+            cloudButton.setOnClickListener {
+                val token = CloudStore.token(this)
+                if (token.isNullOrBlank()) {
+                    toast("请先登录云端")
+                    return@setOnClickListener
+                }
+                cloudButton.isEnabled = false
+                cloudButton.text = "保存中…"
+                worker.execute {
+                    runCatching { api.importPublicToLibrary(track.publicId, token) }
+                        .onSuccess { result -> main.post {
+                            cloudButton.isEnabled = true
+                            cloudButton.text = if (result.exists) "已在云端库" else "已存云端库"
+                            toast(if (result.exists) "该赛道已在你的云端库" else "已保存到云端赛道库")
+                        } }
+                        .onFailure { e -> main.post {
+                            cloudButton.isEnabled = true
+                            cloudButton.text = "存云端库"
+                            toast("保存失败：${e.message}")
+                        } }
+                }
+            }
         }
         dialog.show()
         Lang.localizeDialog(dialog)
     }
+
+    private fun importToDevice(track: PublicTrack, button: Button) {
+        button.isEnabled = false
+        button.text = "正在写入设备…"
+        worker.execute {
+            runCatching { DeviceTrackImporter.import(this, deviceBase, deviceUid, track.payload) }
+                .onSuccess { result -> main.post {
+                    imported = true
+                    runCatching { db.importSharedTrack(track.payload) }
+                    button.text = if (result.updated) "已更新设备槽位 ${result.slot}" else "已导入设备槽位 ${result.slot}"
+                    toast(if (result.updated) "已更新设备 Track：${result.name}（已加入 Local）" else "已导入设备：${result.name}（已加入 Local）")
+                } }
+                .onFailure { e -> main.post {
+                    button.isEnabled = true
+                    button.text = "导入到 RaceBrick 设备"
+                    toast("导入设备失败：${e.message}")
+                } }
+        }
+    }
+
 
     private fun downloadRaw(trackPublicId: String, raw: PublicRawSession) {
         val token = CloudStore.token(this)
@@ -318,6 +400,73 @@ class PublicTracksActivity : AppCompatActivity() {
                 main.post { toast("RAW 下载失败：${e.message}") }
             }
         }
+    }
+
+    private fun vehicleLogoRes(value: Int): Int = when (value and 0x0F) {
+        0 -> R.drawable.vehicle_0
+        1 -> R.drawable.vehicle_1
+        2 -> R.drawable.vehicle_2
+        3 -> R.drawable.vehicle_3
+        4 -> R.drawable.vehicle_4
+        else -> R.drawable.vehicle_5
+    }
+
+    private fun vehicleLabel(value: Int): String = when (value and 0x0F) {
+        0 -> "200cc"
+        1 -> "SUPER 4T"
+        2 -> "2T RACE"
+        3 -> "RACE"
+        4 -> "MOTO"
+        5 -> "BIKE"
+        else -> "车型未知"
+    }
+
+    private fun vehicleBadge(value: Int): android.widget.ImageView =
+        android.widget.ImageView(this).apply {
+            setImageResource(vehicleLogoRes(value))
+            scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
+            layoutParams = LinearLayout.LayoutParams(dp(24), dp(24)).apply {
+                marginEnd = dp(6)
+            }
+        }
+
+    private fun loadCloudSatellite(payload: JSONObject, map: TrackMapView) {
+        val detail = trackDetail(payload) ?: return
+        worker.execute {
+            val sat = runCatching {
+                TrackSatelliteApi.load(detail, null, SatelliteSource.current(this@PublicTracksActivity))
+            }.getOrNull() ?: return@execute
+            main.post { map.setSatellite(TrackMapView.Satellite(sat.bitmap, sat.bounds)) }
+        }
+    }
+
+    private fun trackDetail(payload: JSONObject): TrackDetail? {
+        val points = pointsOf(payload)
+        if (points.size < 2) return null
+        val nscale = payload.optDouble("nscale", 0.0)
+        val geoRef = if (payload.optBoolean("geo", false) && nscale > 1e-9) TrackGeoRef(
+            lat0 = payload.optDouble("glat0", 0.0),
+            lon0 = payload.optDouble("glon0", 0.0),
+            nscale = nscale,
+            nox = payload.optDouble("nox", 0.0),
+            noy = payload.optDouble("noy", 0.0),
+        ) else null
+        val sections = ArrayList<Double>()
+        payload.optJSONArray("sections")?.let { a ->
+            for (i in 0 until a.length()) sections += a.optDouble(i, 0.0)
+        }
+        return TrackDetail(
+            name = payload.optString("name", ""),
+            lengthM = payload.optDouble("length_m", 0.0),
+            widthM = payload.optDouble("width", 5.0),
+            startWidthM = payload.optDouble("start_width", 10.0),
+            startF = payload.optDouble("start_f", 0.0),
+            startOffsetM = payload.optDouble("start_offset", 0.0),
+            reverse = payload.optBoolean("reverse", false),
+            points = listOf(TrackMapView.Layer(points, 0xFF66E0D2.toInt())),
+            geoRef = geoRef,
+            sections = sections,
+        )
     }
 
     private fun pointsOf(payload: JSONObject): List<android.graphics.PointF> {

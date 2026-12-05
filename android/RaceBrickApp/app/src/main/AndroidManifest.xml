@@ -75,6 +75,12 @@
         <activity
             android:name=".PublicTracksActivity"
             android:exported="false" />
+        <activity
+            android:name=".LibraryTracksActivity"
+            android:exported="false" />
+        <activity
+            android:name=".CloudLoginActivity"
+            android:exported="false" />
 
         <activity
             android:name=".SharingActivity"

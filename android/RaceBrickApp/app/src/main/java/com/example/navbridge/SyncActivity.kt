@@ -25,6 +25,7 @@ class SyncActivity : AppCompatActivity() {
     companion object {
         const val EXTRA_BASE = "base"
         const val EXTRA_UID = "uid"
+        private const val REQUEST_CLOUD_LOGIN = 3101
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -134,7 +135,17 @@ class SyncActivity : AppCompatActivity() {
         content.addView(button("CHECK DEVICE / LOCAL DIFFERENCES") { checkDifferences() })
         content.addView(button("FULL IMPORT RACEBRICK -> LOCAL APP") { loadDevice() })
         content.addView(button("RESTORE LOCAL -> DEVICE（覆盖设备 Track）") { restoreLocalToDevice() })
-        content.addView(button("公开与 RAW 授权") { openSharing() })
+        content.addView(TextView(this).apply {
+            text = "公开赛道与 Race Log：Race 页面 → Track → 详情 →「公开 / 共享 Race Log」。"
+            setTextColor(0xFF8FA2B5.toInt())
+            textSize = 11f
+            setPadding(0, dp(10), 0, dp(2))
+        })
+        content.addView(button("云端赛道库 / MY TRACKS") {
+            startActivity(android.content.Intent(this, LibraryTracksActivity::class.java)
+                .putExtra(LibraryTracksActivity.EXTRA_BASE, base)
+                .putExtra(LibraryTracksActivity.EXTRA_UID, uid.orEmpty()))
+        })
         content.addView(button("BACKUP LOCAL -> CLOUD（手动）") { backupLocal() })
         content.addView(button("RESTORE CLOUD -> LOCAL（手动）") { restoreLocal() })
         content.addView(button("CLOUD BACKUP HISTORY") { cloudHistory() })
@@ -769,34 +780,18 @@ class SyncActivity : AppCompatActivity() {
     }
 
     private fun loginDialog() {
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(8), dp(20), 0)
+        startActivityForResult(
+            android.content.Intent(this, CloudLoginActivity::class.java),
+            REQUEST_CLOUD_LOGIN,
+        )
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: android.content.Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQUEST_CLOUD_LOGIN && resultCode == RESULT_OK) {
+            toast("已登录 ${CloudStore.username(this)}")
+            refresh()
         }
-        val user = EditText(this).apply { hint = "RaceBrick Cloud 用户名" }
-        val pass = EditText(this).apply {
-            hint = "密码"
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-        }
-        box.addView(user)
-        box.addView(pass)
-        val d = AlertDialog.Builder(this).setTitle("LOGIN CLOUD").setView(box)
-            .setNegativeButton("取消", null).setPositiveButton("登录", null).create()
-        d.setOnShowListener {
-            d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                worker.execute {
-                    try {
-                        val a = cloud.login(user.text.toString().trim(), pass.text.toString())
-                        CloudStore.save(this, a.token, a.username)
-                        main.post { d.dismiss(); toast("已登录 ${a.username}"); refresh() }
-                    } catch (e: Exception) {
-                        main.post { toast("登录失败：${e.message}") }
-                    }
-                }
-            }
-        }
-        d.show()
-        Lang.localizeDialog(d)
     }
 
     private fun date(ts: Long): String =

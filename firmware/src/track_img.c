@@ -143,6 +143,35 @@ bool track_img_clear(int track_slot) {
     return true;
 }
 
+bool track_img_reassign(int old_track_slot, int new_track_slot) {
+    if (old_track_slot < 0 || new_track_slot < 0 ||
+        old_track_slot == new_track_slot) return true;
+    int slot = find_slot(old_track_slot, false);
+    if (slot < 0) return true;
+    const esp_partition_t *p = part();
+    if (!p) return false;
+    int dst = find_slot(new_track_slot, false);
+    if (dst >= 0 && dst != slot) {
+        esp_err_t e = esp_partition_erase_range(p, slot_off(dst), SAT_SLOT_SIZE);
+        if (e != ESP_OK) {
+            ESP_LOGW(TAG, "reassign erase dst=%d failed: %s", dst, esp_err_to_name(e));
+            return false;
+        }
+    }
+    sat_hdr_t hd;
+    if (!read_hdr(slot, &hd)) return false;
+    hd.track_slot = (int16_t)new_track_slot;
+    esp_err_t e = esp_partition_write(p, slot_off(slot), &hd, sizeof(hd));
+    if (e != ESP_OK) {
+        ESP_LOGW(TAG, "reassign write header failed: %s", esp_err_to_name(e));
+        return false;
+    }
+    if (s_img_slot == old_track_slot || s_img_slot == new_track_slot)
+        track_img_invalidate();
+    ESP_LOGI(TAG, "reassigned satellite track %d -> %d", old_track_slot, new_track_slot);
+    return true;
+}
+
 bool track_img_clear_all(void) {
     const esp_partition_t *p = part();
     if (!p) return false;

@@ -4,6 +4,8 @@
 #include "config.h"
 #include "font5x7.h"
 #include "font_f1.h"
+#include "i18n.h"
+#include "font_extra.h"
 #include "esp_heap_caps.h"
 #include <math.h>
 #include <string.h>
@@ -17,6 +19,13 @@ static int s_dx = 0, s_dy = 0;
 static int s_cx0 = 0, s_cy0 = 0, s_cx1 = LCD_W, s_cy1 = LCD_H;
 static float s_scale = 1.0f;
 static int s_f1 = 0;
+static bool s_in_i18n = false;
+
+static bool has_utf8(const char *s) {
+    if (!s) return false;
+    for (; *s; s++) if ((unsigned char)*s >= 0x80) return true;
+    return false;
+}
 static char up(char c);
 
 void gfx_init(void) {
@@ -277,6 +286,13 @@ static void glyph_metrics(int scale, int *W, int *H, int *adv) {
 }
 
 void gfx_text(int x, int y, const char *s, uint16_t c, int scale) {
+    if (!s_in_i18n) {
+        const char *tr = i18n_tr(s);
+        if (tr != s || has_utf8(s)) {
+            gfx_text_i18n(x, y, tr != s ? tr : s, c, scale);
+            return;
+        }
+    }
     if (s_f1) { f1_draw_text(x, y, s, c, scale); return; }
     int W, H, adv;
     glyph_metrics(scale, &W, &H, &adv);
@@ -316,7 +332,119 @@ void gfx_text(int x, int y, const char *s, uint16_t c, int scale) {
     }
 }
 
+static int ext_px(int v, int from, int to) {
+    return from > 0 ? (v * to + from / 2) / from : v;
+}
+
+void gfx_text_ext(int x, int y, const char *s, uint16_t c, int scale, int extra_h) {
+    if (extra_h < 0) extra_h = 0;
+    if (!s_in_i18n) {
+        const char *tr = i18n_tr(s);
+        if (tr != s || has_utf8(s)) {
+            gfx_text_i18n(x, y, tr != s ? tr : s, c, scale);
+            return;
+        }
+    }
+    if (s_f1) {
+        const f1font_t *f = f1_font_for_scale(scale);
+        int sh = f->h;
+        int th = sh + extra_h;
+        int cx = x;
+        for (; *s; s++) {
+            unsigned char ch = (unsigned char)up(*s);
+            int idx = ch - 32;
+            if (idx < 0 || idx >= 96) { cx += ext_px(sh / 2, sh, th); continue; }
+            const f1glyph_t *g = &f->glyphs[idx];
+            int gw = g->w ? ext_px(g->w, sh, th) : 0;
+            int ga = ext_px(g->adv, sh, th);
+            if (!gw) { cx += ga; continue; }
+            int rowbytes = (g->w + 7) / 8;
+            const uint8_t *p = f->bits + g->off;
+            for (int ty = 0; ty < th; ty++) {
+                int sy = ty * sh / th;
+                if (sy >= sh) sy = sh - 1;
+                for (int tx = 0; tx < gw; tx++) {
+                    int sx = tx * g->w / gw;
+                    if (sx >= g->w) sx = g->w - 1;
+                    uint8_t b = p[sy * rowbytes + sx / 8];
+                    if (b & (0x80 >> (sx & 7))) gfx_pixel(cx + tx, y + ty, c);
+                }
+            }
+            cx += ga;
+        }
+        return;
+    }
+
+    int sh = scale <= 0 ? 7 : (scale == 1 ? 11 : 7 * scale);
+    int th = sh + extra_h;
+    int gw = (5 * th + 3) / 7;
+    int adv = (6 * th + 3) / 7;
+    if (gw < 1) gw = 1;
+    if (adv < gw + 1) adv = gw + 1;
+    int cx = x;
+    for (; *s; s++) {
+        char ch = up(*s);
+        if (ch == ' ') { cx += adv; continue; }
+        int idx = ch - 32;
+        if (idx < 0 || idx >= 96) { cx += adv; continue; }
+        const uint8_t *g = FONT5X7[idx];
+        for (int ty = 0; ty < th; ty++) {
+            int sy = ty * 7 / th;
+            if (sy > 6) sy = 6;
+            uint8_t bits = g[sy];
+            if (!bits) continue;
+            for (int tx = 0; tx < gw; tx++) {
+                int sx = tx * 5 / gw;
+                if (sx > 4) sx = 4;
+                if (bits & (1 << (4 - sx))) gfx_pixel(cx + tx, y + ty, c);
+            }
+        }
+        cx += adv;
+    }
+}
+
+int gfx_text_ext_w(const char *s, int scale, int extra_h) {
+    if (extra_h < 0) extra_h = 0;
+    if (!s_in_i18n) {
+        const char *tr = i18n_tr(s);
+        if (tr != s || has_utf8(s)) return gfx_text_i18n_w(tr != s ? tr : s, scale);
+    }
+    if (s_f1) {
+        const f1font_t *f = f1_font_for_scale(scale);
+        int sh = f->h, th = sh + extra_h;
+        int w = 0;
+        for (; *s; s++) {
+            unsigned char ch = (unsigned char)up(*s);
+            int idx = ch - 32;
+            if (idx < 0 || idx >= 96) { w += ext_px(sh / 2, sh, th); continue; }
+            w += ext_px(f->glyphs[idx].adv, sh, th);
+        }
+        return w;
+    }
+    int sh = scale <= 0 ? 7 : (scale == 1 ? 11 : 7 * scale);
+    int th = sh + extra_h;
+    int adv = (6 * th + 3) / 7;
+    int gw = (5 * th + 3) / 7;
+    if (gw < 1) gw = 1;
+    if (adv < gw + 1) adv = gw + 1;
+    int n = 0;
+    for (; *s; s++) n++;
+    return n * adv;
+}
+
+void gfx_text_ext_center(int cx, int y, const char *s, uint16_t c, int scale, int extra_h) {
+    gfx_text_ext(cx - gfx_text_ext_w(s, scale, extra_h) / 2, y, s, c, scale, extra_h);
+}
+
+void gfx_text_ext_right(int rx, int y, const char *s, uint16_t c, int scale, int extra_h) {
+    gfx_text_ext(rx - gfx_text_ext_w(s, scale, extra_h), y, s, c, scale, extra_h);
+}
+
 int gfx_text_w(const char *s, int scale) {
+    if (!s_in_i18n) {
+        const char *tr = i18n_tr(s);
+        if (tr != s || has_utf8(s)) return gfx_text_i18n_w(tr != s ? tr : s, scale);
+    }
     if (s_f1) return f1_text_width(s, scale);
     int W, H, adv;
     glyph_metrics(scale, &W, &H, &adv);
@@ -374,6 +502,18 @@ void gfx_set_cn_size(int px) {
 
 int gfx_cn_size(void) { return s_cn_size_override; }
 
+static void draw_extra_glyph(int x, int y, int box, const uint8_t bits[32], uint16_t c) {
+    for (int py = 0; py < box; py++) {
+        int sy = py * 16 / box;
+        for (int px = 0; px < box; px++) {
+            int sx = px * 16 / box;
+            int bit = sy * 16 + sx;
+            if (bits[bit >> 3] & (0x80 >> (bit & 7)))
+                gfx_pixel_raw(x + px, y + py, c);
+        }
+    }
+}
+
 static cn_font_t cn_font_for(int scale) {
     if (s_cn_size_override == 24) return (cn_font_t){ &CN_NOTO24[0][0], 24 };
     if (s_cn_size_override == 20) return (cn_font_t){ &CN_NOTO20[0][0], 20 };
@@ -386,6 +526,8 @@ static cn_font_t cn_font_for(int scale) {
 }
 
 int gfx_text_i18n_w(const char *s, int scale) {
+    bool prev = s_in_i18n;
+    s_in_i18n = true;
     int w = 0;
     while (s && *s) {
         uint32_t cp = 0;
@@ -398,15 +540,21 @@ int gfx_text_i18n_w(const char *s, int scale) {
             if (idx >= 0) {
                 cn_font_t f = cn_font_for(scale);
                 w += f.box;
+            } else if (font_extra_has(cp)) {
+                cn_font_t f = cn_font_for(scale);
+                w += f.box;
             } else {
                 w += gfx_text_w("?", scale);
             }
         }
     }
+    s_in_i18n = prev;
     return w;
 }
 
 void gfx_text_i18n(int x, int y, const char *s, uint16_t c, int scale) {
+    bool prev = s_in_i18n;
+    s_in_i18n = true;
     int cx = x;
     while (s && *s) {
         uint32_t cp = 0;
@@ -419,8 +567,16 @@ void gfx_text_i18n(int x, int y, const char *s, uint16_t c, int scale) {
         }
         int idx = cn_lookup(cp);
         if (idx < 0) {
-            gfx_text(cx, y, "?", c, scale);
-            cx += gfx_text_w("?", scale);
+            uint8_t extra[32];
+            if (font_extra_get(cp, extra)) {
+                cn_font_t ef = cn_font_for(scale);
+                draw_extra_glyph(cx, y, ef.box, extra, c);
+                cx += ef.box;
+            } else {
+                font_extra_missing_add(cp);
+                gfx_text(cx, y, "?", c, scale);
+                cx += gfx_text_w("?", scale);
+            }
             continue;
         }
         cn_font_t f = cn_font_for(scale);
@@ -434,4 +590,5 @@ void gfx_text_i18n(int x, int y, const char *s, uint16_t c, int scale) {
             }
         cx += f.box;
     }
+    s_in_i18n = prev;
 }

@@ -95,6 +95,7 @@ data class PublicLeaderboardEntry(
     val lapNumber: Int,
     val lapTimeMs: Long,
     val updatedAt: Long,
+    val vehicle: Int = -1,
 )
 
 data class PublicLeaderboardPage(
@@ -113,10 +114,21 @@ data class SharingTrack(
 data class SharingSession(
     val sessionUuid: String,
     val localSlot: Int,
+    val trackUuid: String = "",
     val trackName: String,
+    val startEpoch: Long = 0L,
+    val lapCount: Int = 0,
     val lapsPublic: Boolean,
     val rawPublic: Boolean,
     val publicId: String?,
+    val vehicle: Int = -1,
+)
+
+data class ShareSessionChoice(
+    val sessionUuid: String,
+    val lapsPublic: Boolean = true,
+    val rawPublic: Boolean = false,
+    val vehicle: Int = -1,
 )
 
 data class DeviceSharing(val tracks: List<SharingTrack>, val sessions: List<SharingSession>)
@@ -128,7 +140,22 @@ data class PublicRawSession(
     val bestTime: Double?,
     val rawPublic: Boolean,
     val updatedAt: Long,
+    val vehicle: Int = -1,
 )
+data class LibraryTrack(
+    val trackUuid: String,
+    val name: String,
+    val version: Int,
+    val publicId: String?,
+    val isPublic: Boolean,
+    val updatedAt: Long,
+    val payload: JSONObject,
+    val source: String = "library",
+    val deviceUid: String = "",
+    val localId: Int = -1,
+)
+
+data class LibraryImportResult(val exists: Boolean, val track: LibraryTrack)
 
 class CloudApi {
     companion object {
@@ -252,6 +279,7 @@ class CloudApi {
                 lapNumber = e.optInt("lap_number", 0),
                 lapTimeMs = e.optLong("lap_time_ms", 0L),
                 updatedAt = e.optLong("updated_at", 0L),
+                vehicle = e.optInt("vehicle", -1),
             )
         }
         return PublicLeaderboardPage(out, o.optString("next_cursor", "").ifBlank { null })
@@ -278,10 +306,14 @@ class CloudApi {
             sessions += SharingSession(
                 sessionUuid = s.optString("session_uuid", ""),
                 localSlot = s.optInt("local_slot", -1),
+                trackUuid = s.optString("track_uuid", ""),
                 trackName = s.optString("track_name", ""),
+                startEpoch = s.optLong("start_epoch", 0L),
+                lapCount = s.optInt("lap_count", 0),
                 lapsPublic = s.optBoolean("laps_public", false),
                 rawPublic = s.optBoolean("raw_public", false),
                 publicId = s.optString("public_id", "").ifBlank { null },
+                vehicle = s.optInt("vehicle", -1),
             )
         }
         return DeviceSharing(tracks, sessions)
@@ -291,6 +323,34 @@ class CloudApi {
         val body = JSONObject().put("public", public)
         request("PATCH", "/api/platform/devices/${path(uid)}/tracks/${URLEncoder.encode(trackUuid, "UTF-8")}/sharing",
             token, body.toString().toByteArray(StandardCharsets.UTF_8))
+    }
+
+    fun shareTrackWithSessions(
+        uid: String,
+        trackUuid: String,
+        public: Boolean,
+        sessions: List<ShareSessionChoice>,
+        replaceSessions: Boolean,
+        token: String,
+    ): JSONObject {
+        val arr = JSONArray()
+        for (choice in sessions) {
+            arr.put(JSONObject()
+                .put("session_uuid", choice.sessionUuid)
+                .put("laps_public", choice.lapsPublic)
+                .put("raw_public", choice.rawPublic)
+                .put("vehicle", choice.vehicle))
+        }
+        val body = JSONObject()
+            .put("public", public)
+            .put("replace_sessions", replaceSessions)
+            .put("sessions", arr)
+        return request(
+            "POST",
+            "/api/platform/devices/${path(uid)}/tracks/${URLEncoder.encode(trackUuid, "UTF-8")}/share",
+            token,
+            body.toString().toByteArray(StandardCharsets.UTF_8),
+        )
     }
 
     fun setSessionSharing(
@@ -307,6 +367,37 @@ class CloudApi {
             token, body.toString().toByteArray(StandardCharsets.UTF_8))
     }
 
+    fun libraryTracks(token: String): List<LibraryTrack> {
+        val o = request("GET", "/api/library/tracks?include_devices=1", token, null)
+        val arr = o.optJSONArray("tracks") ?: JSONArray()
+        val out = ArrayList<LibraryTrack>(arr.length())
+        for (i in 0 until arr.length()) {
+            val t = arr.optJSONObject(i) ?: continue
+            out += parseLibraryTrack(t)
+        }
+        return out
+    }
+
+    fun importPublicToLibrary(publicId: String, token: String): LibraryImportResult {
+        val path = "/api/library/import-public/" + URLEncoder.encode(publicId, "UTF-8")
+        val o = request("POST", path, token, "{}".toByteArray(StandardCharsets.UTF_8))
+        val t = o.optJSONObject("track") ?: throw IllegalStateException("云端库响应为空")
+        return LibraryImportResult(o.optBoolean("exists", false), parseLibraryTrack(t))
+    }
+
+    private fun parseLibraryTrack(t: JSONObject): LibraryTrack = LibraryTrack(
+        trackUuid = t.optString("track_uuid", ""),
+        name = t.optString("name", ""),
+        version = t.optInt("version", 1),
+        publicId = t.optString("public_id", "").ifBlank { null },
+        isPublic = t.optBoolean("is_public", false),
+        updatedAt = t.optLong("updated_at", 0L),
+        payload = t.optJSONObject("payload") ?: JSONObject(),
+        source = t.optString("source", "library"),
+        deviceUid = t.optString("device_uid", ""),
+        localId = t.optInt("local_id", -1),
+    )
+
     fun publicRawSessions(publicId: String): List<PublicRawSession> {
         val path = "/api/public/v1/tracks/" + URLEncoder.encode(publicId, "UTF-8") + "/sessions"
         val o = request("GET", path, null, null)
@@ -321,6 +412,7 @@ class CloudApi {
                 bestTime = if (s.isNull("best_time")) null else s.optDouble("best_time"),
                 rawPublic = s.optBoolean("raw_public", false),
                 updatedAt = s.optLong("updated_at", 0L),
+                vehicle = s.optInt("vehicle", -1),
             )
         }
         return out

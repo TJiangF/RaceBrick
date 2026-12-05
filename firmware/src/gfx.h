@@ -43,6 +43,11 @@ void gfx_text(int x, int y, const char *s, uint16_t c, int scale);
 int  gfx_text_w(const char *s, int scale);
 void gfx_text_center(int cx, int y, const char *s, uint16_t c, int scale);
 void gfx_text_right(int rx, int y, const char *s, uint16_t c, int scale);
+/* Same fonts with extra_h pixels added to the glyph height (vertical stretch). */
+void gfx_text_ext(int x, int y, const char *s, uint16_t c, int scale, int extra_h);
+int  gfx_text_ext_w(const char *s, int scale, int extra_h);
+void gfx_text_ext_center(int cx, int y, const char *s, uint16_t c, int scale, int extra_h);
+void gfx_text_ext_right(int rx, int y, const char *s, uint16_t c, int scale, int extra_h);
 /* UTF-8 text: ASCII keeps the active F1/pixel font; Chinese uses Noto Sans
  * CJK Black for F1 and Fusion Pixel 12px for the pixel UI. */
 void gfx_text_i18n(int x, int y, const char *s, uint16_t c, int scale);

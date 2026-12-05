@@ -2,6 +2,7 @@
 #include "extflash.h"
 #include "rb_uuid.h"
 #include "race_store.h"
+#include "track_img.h"
 #include <string.h>
 #include <stddef.h>
 #include "esp_log.h"
@@ -549,6 +550,7 @@ bool tstore_commit(int *slot_io, track_t *t) {
     s_count = s_nheads;
     *slot_io = slot;
     tstore_unlock();
+    if (slot != old_slot) track_img_reassign(old_slot, slot);
     return true;
 }
 

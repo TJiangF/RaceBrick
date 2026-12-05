@@ -21,6 +21,7 @@
 #include "race_store.h"
 #include "log_store.h"
 #include "track_img.h"
+#include "font_extra.h"
 #include "gfx.h"
 #include "geo.h"
 #include <math.h>
@@ -848,7 +849,10 @@ static esp_err_t h_api_track(httpd_req_t *req) {
             if (!heading_updated && reverse >= 0 && old_reverse != t->reverse) {
                 t->line_hdg += (float)M_PI;
             }
+            int previous_slot = id;
             ok = tstore_commit(&id, t);
+            if (ok && id != previous_slot)
+                track_img_reassign(previous_slot, id);
             if (ok && has_name && strcmp(old_name, t->name) != 0) {
                 log_store_rename(old_name, t->name);
                 race_store_rename(old_name, t->name);
@@ -1610,8 +1614,15 @@ static esp_err_t h_api_track_import(httpd_req_t *req) {
         t->start_hdg = hdg;
         t->hasBest = false;
         track_finalize(t);
+        bool same_track = false;
+        track_t *prior = (track_t *)heap_caps_malloc(sizeof(track_t),
+                                                     MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (prior && tstore_load(slot, prior)) {
+            same_track = !rb_uuid_is_zero(&prior->id) && rb_uuid_equal(&prior->id, &t->id);
+        }
+        free(prior);
         ok = tstore_save(slot, t);
-        if (ok) track_img_clear(slot);
+        if (ok && !same_track) track_img_clear(slot);
     }
     char resp[256] = "{\"ok\":0}";
     if (ok) {
@@ -1707,6 +1718,39 @@ static esp_err_t h_api_perf_rename(httpd_req_t *req) {
                            HTTPD_RESP_USE_STRLEN);
 }
 
+static esp_err_t h_api_font_missing(httpd_req_t *req) {
+    char b[768];
+    int n = snprintf(b, sizeof b, "{\"cps\":[");
+    int cnt = font_extra_missing_count();
+    for (int i = 0; i < cnt && n < (int)sizeof(b) - 16; i++) {
+        uint32_t cp = font_extra_missing_get(i);
+        n += snprintf(b + n, sizeof(b) - n, "%s%lu", i ? "," : "",
+                      (unsigned long)cp);
+    }
+    snprintf(b + n, sizeof(b) - n, "]}");
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_send(req, b, HTTPD_RESP_USE_STRLEN);
+}
+
+static esp_err_t h_api_font_glyph(httpd_req_t *req) {
+    uint32_t cp = (uint32_t)query_int(req, "cp", -1);
+    if (cp < 0x80 || req->content_len != 32) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad glyph");
+        return ESP_FAIL;
+    }
+    uint8_t bits[32];
+    int got = 0;
+    while (got < 32) {
+        int r = httpd_req_recv(req, (char *)bits + got, 32 - got);
+        if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
+        if (r <= 0) break;
+        got += r;
+    }
+    bool ok = got == 32 && font_extra_add(cp, bits);
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_send(req, ok ? "{\"ok\":1}" : "{\"ok\":0}", HTTPD_RESP_USE_STRLEN);
+}
+
 static esp_err_t h_api_track_image_info(httpd_req_t *req) {
     int id = query_int(req, "id", -1);
     int w = 0, h = 0;
@@ -1729,7 +1773,7 @@ static void start_httpd(void) {
     if (s_httpd) return;
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.stack_size = 16384;
-    cfg.max_uri_handlers = 34;   /* UI + debug + race storage + satellite */
+    cfg.max_uri_handlers = 36;   /* UI + debug + race storage + satellite + font */
     if (httpd_start(&s_httpd, &cfg) != ESP_OK) { s_httpd = NULL; return; }
     httpd_uri_t u1 = { .uri = "/", .method = HTTP_GET, .handler = h_index };
     httpd_uri_t u2 = { .uri = "/status", .method = HTTP_GET, .handler = h_status };
@@ -1764,6 +1808,8 @@ static void start_httpd(void) {
     httpd_uri_t u29 = { .uri = "/api/transfer", .method = HTTP_POST, .handler = h_api_transfer };
     httpd_uri_t u32 = { .uri = "/api/perf/records", .method = HTTP_GET, .handler = h_api_perf_records };
     httpd_uri_t u33 = { .uri = "/api/perf/rename", .method = HTTP_POST, .handler = h_api_perf_rename };
+    httpd_uri_t u34 = { .uri = "/api/font/missing", .method = HTTP_GET, .handler = h_api_font_missing };
+    httpd_uri_t u35 = { .uri = "/api/font/glyph", .method = HTTP_POST, .handler = h_api_font_glyph };
     httpd_register_uri_handler(s_httpd, &u1);
     httpd_register_uri_handler(s_httpd, &u2);
     httpd_register_uri_handler(s_httpd, &u3);
@@ -1795,6 +1841,8 @@ static void start_httpd(void) {
     httpd_register_uri_handler(s_httpd, &u29);
     httpd_register_uri_handler(s_httpd, &u32);
     httpd_register_uri_handler(s_httpd, &u33);
+    httpd_register_uri_handler(s_httpd, &u34);
+    httpd_register_uri_handler(s_httpd, &u35);
     httpd_register_uri_handler(s_httpd, &u30);
     httpd_register_uri_handler(s_httpd, &u31);
 }

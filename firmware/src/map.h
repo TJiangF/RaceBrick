@@ -10,10 +10,12 @@ typedef struct {
     const track_t *track;
     float scale, ox, oy;         /* current transform */
     float tScale, tOx, tOy;      /* eased target transform */
+    int pad;                     /* fit margin in pixels */
     bool has;
 } tmap_t;
 
 void map_init(tmap_t *m, int x, int y, int w, int h);
+void map_set_padding(tmap_t *m, int pad);
 void map_set_track(tmap_t *m, const track_t *t);
 void map_fit_points(tmap_t *m, const pt_t *pts, int n, float minSpan);
 void map_fit_engine(tmap_t *m, const engine_t *e, float minSpan);

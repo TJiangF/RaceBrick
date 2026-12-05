@@ -55,6 +55,8 @@ static int  s_n = 0, s_i = 0;
 static int64_t s_next = 0;
 static bool s_active = false;
 static bool s_force_volume = false;
+static bool s_force_starting = false;
+static int  s_force_restore = 60;
 
 void buzzer_set_volume(int volume_percent) {
     if (volume_percent < 0) volume_percent = 0;
@@ -65,6 +67,7 @@ void buzzer_set_volume(int volume_percent) {
 
 void buzzer_play(const note_t *seq, int n) {
     if (n <= 0 || !s_vol) return;
+    if (s_force_volume && !s_force_starting) return;
     s_seq = seq; s_n = n; s_i = 0; s_active = true;
     if (seq[0].freq == 0) buzzer_off(); else buzzer_tone(seq[0].freq, s_vol);
     s_next = esp_timer_get_time() + (int64_t)seq[0].ms * 1000;
@@ -75,7 +78,13 @@ void buzzer_update(void) {
     int64_t now = esp_timer_get_time();
     if (now < s_next) return;
     s_i++;
-    if (s_i >= s_n) { s_active = false; s_force_volume = false; buzzer_off(); return; }
+    if (s_i >= s_n) {
+        if (s_force_volume) s_vol = s_force_restore;
+        s_active = false;
+        s_force_volume = false;
+        buzzer_off();
+        return;
+    }
     int vol = s_force_volume ? 100 : s_vol;
     if (s_seq[s_i].freq == 0) buzzer_off(); else buzzer_tone(s_seq[s_i].freq, vol);
     s_next = now + (int64_t)s_seq[s_i].ms * 1000;
@@ -118,9 +127,10 @@ void buzzer_play_id(int id) {
 }
 
 void buzzer_play_id_force(int id) {
+    if (!s_force_volume) s_force_restore = s_vol;
     s_force_volume = true;
-    int old = s_vol;
+    s_force_starting = true;
     s_vol = 100;
     buzzer_play_id(id);
-    s_vol = old;
+    s_force_starting = false;
 }

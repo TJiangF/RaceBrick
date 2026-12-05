@@ -32,6 +32,13 @@ object SatelliteUploadCache {
         edit.apply()
     }
 
+    fun clearTrack(context: Context, uid: String, trackId: Int) {
+        if (uid.isBlank()) return
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .remove(key(uid, trackId))
+            .apply()
+    }
+
     fun markUploaded(context: Context, uid: String, trackId: Int, sat: TrackSatellite) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putString(key(uid, trackId), fingerprint(sat))

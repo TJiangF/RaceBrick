@@ -13,7 +13,12 @@ void map_init(tmap_t *m, int x, int y, int w, int h) {
     m->track = NULL;
     m->scale = 1; m->ox = 0; m->oy = 0;
     m->tScale = 1; m->tOx = 0; m->tOy = 0;
+    m->pad = 18;
     m->has = false;
+}
+
+void map_set_padding(tmap_t *m, int pad) {
+    if (pad >= 0) m->pad = pad;
 }
 
 static void blk(tmap_t *m, float x, float y, int size, uint16_t c) {
@@ -54,7 +59,7 @@ void map_set_track(tmap_t *m, const track_t *t) {
 }
 
 static void fit(tmap_t *m, const pt_t *points, int n, float minSpan) {
-    int W = m->vw, H = m->vh, pad = 18;
+    int W = m->vw, H = m->vh, pad = m->pad > 0 ? m->pad : 18;
     if (!points || n == 0) {
         float ms = minSpan > 0 ? minSpan : 0.25f;
         m->tScale = ((W < H ? W : H) - 2 * pad) / ms;
