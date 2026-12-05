@@ -27,8 +27,6 @@
 #include "vehicle_logos.h"
 #include "btmap.h"
 #include "china_map.h"
-#include "home_logos.h"
-#include "f1_home_logos.h"
 #include "race_store.h"
 #include "esp_timer.h"
 #include "esp_log.h"
@@ -131,6 +129,7 @@ static bool screen_needs_gps(scid_t id) {
     switch (id) {
     case SC_NAV: case SC_PERF: case SC_GPS_DEBUG: case SC_LOCATION:
     case SC_RACING: case SC_RACING_RECORDED: case SC_NEW_TRACK_MARK_START:
+    case SC_ROWING_TRAIN:
         return true;
     default:
         return false;
@@ -139,7 +138,8 @@ static bool screen_needs_gps(scid_t id) {
 
 /* All race states run at 25 Hz; other GNSS pages keep the user setting. */
 static int screen_gps_hz(scid_t id) {
-    if (id == SC_RACING || id == SC_RACING_RECORDED || id == SC_NEW_TRACK_MARK_START)
+    if (id == SC_RACING || id == SC_RACING_RECORDED || id == SC_NEW_TRACK_MARK_START ||
+        id == SC_ROWING_TRAIN)
         return 25;
     if (screen_needs_gps(id)) return g.gps_rate_hz;
     return 1;
@@ -159,17 +159,12 @@ static const char *fix_str(int fix) {
 
 /* ================= HOME ================= */
 static void draw_home_logo(int x, int y, int idx) {
-    if (idx < 0 || idx >= 4) return;
-    const home_logo_t *logo = &HOME_LOGOS[idx];
-    gfx_blit_indexed(x, y, logo->idx, logo->pal, 64, 64, 64);
+    row_ui_draw_home_icon(x, y, idx);
 }
 
 
 static void draw_f1_logo(int x, int y, int idx) {
-    if (idx < 0 || idx >= 4) return;
-    const f1_logo_t *logo = &F1_HOME_LOGOS[idx];
-    gfx_blit_indexed(x, y, logo->idx, logo->pal, F1_LOGO_SIZE, F1_LOGO_SIZE,
-                     F1_LOGO_SIZE);
+    row_ui_draw_home_icon(x, y, idx);
 }
 
 static bool blink_fast(void) {
@@ -276,7 +271,7 @@ static void render_home_f1(void) {
     f1_header("RACEBRICK");
     gfx_text(10, 32, "MAIN MENU", PAL.dim, 1);
 
-    static const char *items[4] = {"RACE", "NAV", "MEDIA", "SET"};
+    static const char *items[4] = {"SPORTS", "NAV", "MEDIA", "SET"};
     static const char *nums[4] = {"01", "02", "03", "04"};
     static const uint16_t accents[4] = {HOMEF1_RED, HOMEF1_TEAL, HOMEF1_ORANGE, HOMEF1_SILVER};
     const int gap = 8, margin = 10;
@@ -304,7 +299,7 @@ static void render_home_draw(void) {
     gfx_fill(10, 27, 102, 3, PAL.cyan);
     gfx_fill(114, 27, 18, 3, PAL.dim);
 
-    static const char *items[4] = {"RACE", "NAV", "MEDIA", "SET"};
+    static const char *items[4] = {"SPORTS", "NAV", "MEDIA", "SET"};
     const int gap = 8;
     const int margin = 10;
     const int w = (CW - margin * 2 - gap) / 2;
@@ -3438,6 +3433,9 @@ void screens_render(void) {
     case SC_TRACK_START: render_track_start(); break;
     case SC_TRACK_DETAIL: render_track_detail(); break;
     case SC_IMU_CALIB: render_imu_calib(); break;
+    case SC_SPORTS_MENU: case SC_ROWING_MENU: case SC_ROWING_TRAIN:
+    case SC_ROWING_RECORDS: case SC_ROWING_RECORD_DETAIL:
+        row_ui_render(); break;
     default: break;
     }
 }
@@ -3583,6 +3581,9 @@ void screens_enter(scid_t id) {
             if (r->hasBest) for (int i = 0; i < r->lapCount; i++) if (r->lapIndex[i] == r->bestIndex) g.sel = i;
         }
         break;
+    case SC_SPORTS_MENU: case SC_ROWING_MENU: case SC_ROWING_TRAIN:
+    case SC_ROWING_RECORDS: case SC_ROWING_RECORD_DETAIL:
+        row_ui_enter(id); break;
     default: break;
     }
     /* auto power saving: apply after page init so it is not overridden */
@@ -3607,6 +3608,11 @@ void screens_update(float dt) {
             app_toast("NO BT LINK");
         }
         g.toastT = 0.45f;
+    }
+    if (g.cur == SC_SPORTS_MENU || g.cur == SC_ROWING_MENU || g.cur == SC_ROWING_TRAIN ||
+        g.cur == SC_ROWING_RECORDS || g.cur == SC_ROWING_RECORD_DETAIL) {
+        row_ui_update(dt);
+        return;
     }
     switch (g.cur) {
     case SC_MEDIA: {
@@ -4122,6 +4128,11 @@ void screens_handle(const event_t *ev) {
     int d = nav_dir(ev);
     int lr = lr_dir(ev);
     engine_t *e = &g.engine;
+    if (g.cur == SC_SPORTS_MENU || g.cur == SC_ROWING_MENU || g.cur == SC_ROWING_TRAIN ||
+        g.cur == SC_ROWING_RECORDS || g.cur == SC_ROWING_RECORD_DETAIL) {
+        row_ui_handle(ev);
+        return;
+    }
     switch (g.cur) {
     case SC_HOME:
         if (ev->type != EV_PRESS) return;
@@ -4130,7 +4141,7 @@ void screens_handle(const event_t *ev) {
         } else if (ev->button == BTN_UP || ev->button == BTN_DOWN) {
             g.homeIndex ^= 2;
         } else if (ev->button == BTN_PUSH) {
-            if (g.homeIndex == 0) app_go(SC_RACE_MENU, 1);
+            if (g.homeIndex == 0) app_go(SC_SPORTS_MENU, 1);
             else if (g.homeIndex == 1) app_go(SC_NAV_MENU, 1);
             else if (g.homeIndex == 2) { app_go(SC_MEDIA, 1); g.entered = true; }
             else { app_go(SC_SETTINGS, 1); g.entered = true; }
@@ -5067,6 +5078,10 @@ void screens_chrome(void) {
     for (int i = 0; i < LED_COUNT; i++) g.leds[i] = 0;
     switch (g.cur) {
     case SC_HOME: snprintf(g.status, sizeof g.status, i18n_is_zh() ? "主菜单" : "MAIN MENU"); break;
+    case SC_SPORTS_MENU: case SC_ROWING_MENU: case SC_ROWING_TRAIN:
+    case SC_ROWING_RECORDS: case SC_ROWING_RECORD_DETAIL:
+        row_ui_chrome(g.status, sizeof g.status, &g.statusColor);
+        break;
     case SC_RACE_MENU: snprintf(g.status, sizeof g.status, i18n_is_zh() ? "比赛菜单" : "RACE MENU"); break;
     case SC_NAV_MENU: snprintf(g.status, sizeof g.status, i18n_is_zh() ? "导航菜单" : "NAVIGATION MENU"); break;
     case SC_PERF_RECORDS:

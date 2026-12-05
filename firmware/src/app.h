@@ -7,12 +7,15 @@
 #include "map.h"
 #include "theme.h"
 #include "input.h"
+#include "row_store.h"
 
 typedef enum {
     SC_IMU_CALIB, SC_HOME, SC_RACE_MENU, SC_NAV_MENU, SC_TRACK_EDIT, SC_SETTINGS, SC_MODE_SELECT,
     SC_NEW_TRACK_MARK_START, SC_REC_LAP_SELECT, SC_REC_PREVIEW, SC_RACING, SC_RACING_RECORDED, SC_LAP_SELECT, SC_SECTION_MARKING,
     SC_VEHICLE_SELECT, SC_TRACK_NAMING, SC_TRACK_LIST, SC_HISTORY, SC_HISTORY_DETAIL,
-    SC_GPS_DEBUG, SC_LOCATION, SC_SOUND, SC_IMU_DEBUG, SC_BTN_DEBUG, SC_FLASH, SC_TRACK_START, SC_TRACK_DETAIL, SC_PERF, SC_PERF_RECORDS, SC_PERF_RECORD_DETAIL, SC_WIFI_SETUP, SC_NAV, SC_PHONE, SC_MEDIA, SC_CONFIRM, SC_COVER_TEST, SC_COLOR_TUNE, SC_COUNT
+    SC_GPS_DEBUG, SC_LOCATION, SC_SOUND, SC_IMU_DEBUG, SC_BTN_DEBUG, SC_FLASH, SC_TRACK_START, SC_TRACK_DETAIL, SC_PERF, SC_PERF_RECORDS, SC_PERF_RECORD_DETAIL, SC_WIFI_SETUP, SC_NAV, SC_PHONE, SC_MEDIA, SC_CONFIRM, SC_COVER_TEST, SC_COLOR_TUNE,
+    SC_SPORTS_MENU, SC_ROWING_MENU, SC_ROWING_TRAIN, SC_ROWING_RECORDS, SC_ROWING_RECORD_DETAIL,
+    SC_COUNT
 } scid_t;
 
 typedef void (*action_fn)(void);
@@ -204,6 +207,50 @@ typedef struct {
     char confirm_text[192]; char confirm_yes[8]; char confirm_no[8]; int confirm_sel;
     action_fn confirm_on_yes, confirm_on_no;
 
+    /* ---- rowing training (赛艇训练) ---- */
+    int      row_state;          /* 0 待命, 1 记录中 */
+    bool     row_gps;            /* 是否记录卫星轨迹 */
+    int      row_panel;          /* 0 轨迹, 1 方向, 2 数据, 3 出力曲线 */
+    int64_t  row_t0_us;
+    float    row_time;           /* 已用时间 s */
+    float    row_dist;           /* 累计距离 m（GPS 速度积分） */
+    float    row_speed, row_max_speed;
+    float    row_spm, row_max_spm, row_avg_spm;
+    float    row_spm_sum; int row_spm_n;
+    int      row_strokes;
+    uint32_t row_stroke_seq;
+    uint32_t row_last_fix_seq;
+    int64_t  row_last_fix_us;
+    int64_t  row_next_sample_us;
+    double   row_lat0, row_lon0;
+    bool     row_has_ref;
+    pt_t    *row_pts; int row_cap, row_n;   /* PSRAM 轨迹点（≥2m） */
+    pt_t     row_last;
+    float    row_dev, row_dev_s; /* 方向偏差 rad（+ = 偏左） */
+    bool     row_dev_ok;
+    float    row_force_pct;      /* 实时相对出力 0..100 */
+    float    row_peak_pct;       /* 上一桨峰值 0..100 */
+    uint8_t  row_curve[24];      /* 上一桨出力曲线 */
+    bool     row_curve_ok;
+    uint32_t row_fix_ok, row_fix_all;
+    bool     row_exit_locked;
+    bool     row_saved_once;
+    /* 训练记录查询 */
+    int      row_rec_n;
+    int      row_rec_sel;
+    int      row_rec_idx;
+    int      row_rec_page;       /* 0 轨迹, 1 桨频, 2 速度, 3 出力 */
+    bool     row_rec_loading;
+    bool     row_rec_loaded;
+    row_hdr_t row_rec_hdr;
+    pt_t    *row_view_pts; int row_view_n, row_view_cap;
+    uint16_t *row_view_spm, *row_view_spd; int row_view_n2, row_view_cap2;
+    uint8_t  row_view_curves[6][24];
+    uint8_t  row_view_peak[6];
+    int      row_view_curve_n;
+    int      row_view_strokes;
+    uint32_t row_view_dur_ms;
+
     /* ---- timing ---- */
     float now;
     float screenT;
@@ -239,6 +286,18 @@ void app_save_settings(void);
 void app_apply_imu_reference(const imu6_t *mean);
 /* Project raw chip acceleration into vehicle axes; returns false if no basis. */
 bool app_imu_axes(float ax, float ay, float az, float *right, float *forward, float *up);
+
+/* 赛艇训练 UI（rowing_ui.c） */
+void row_ui_init(void);
+void row_ui_enter(scid_t id);
+void row_ui_update(float dt);
+void row_ui_render(void);
+bool row_ui_handle(const event_t *ev);
+void row_ui_chrome(char *status, int cap, uint16_t *color);
+/* 训练页的 LED 出力条；返回 true 表示已点亮 */
+bool row_ui_leds(void);
+/* 主页图标：0 = SPORTS（奖杯），1..3 = 现有 NAV / MEDIA / SET */
+void row_ui_draw_home_icon(int x, int y, int idx);
 
 void screens_enter(scid_t id);
 void screens_handle(const event_t *ev);

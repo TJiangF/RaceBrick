@@ -8,6 +8,8 @@
 #include "i18n.h"
 #include "font_extra.h"
 #include "mpu6050.h"
+#include "rowing.h"
+#include "row_store.h"
 #include "tstore.h"
 #include "nav.h"
 #include "btmap.h"
@@ -424,6 +426,8 @@ void app_apply_imu_reference(const imu6_t *mean) {
     g.i_right[0] = right[0]; g.i_right[1] = right[1]; g.i_right[2] = right[2];
     g.i_up[0] = worldUp[0]; g.i_up[1] = worldUp[1]; g.i_up[2] = worldUp[2];
     g.i_frame_ok = true;
+    /* 赛艇桨频检测器用同一个重力参考预置，消除起步瞬态 */
+    rowing_set_gravity_ref(mean->ax, mean->ay, mean->az);
     ESP_LOGI("imu", "orientation: gravity=(%.2f,%.2f,%.2f) vaxis=%d", up[0], up[1], up[2], g.i_vaxis);
 }
 
@@ -600,6 +604,10 @@ static void ledfx_update(void) {
     case SC_NEW_TRACK_MARK_START:
         if (ledfx_gps_alert()) break;
         ledfx_lap_flash();
+        break;
+    case SC_ROWING_TRAIN:
+        if (g.row_state == 1 && ledfx_gps_alert()) break;
+        row_ui_leds();
         break;
     case SC_RACING_RECORDED:
         if (ledfx_gps_alert()) break;
@@ -1152,6 +1160,10 @@ void app_init(void) {
     nav_set_zoom_level(g.nav_zoom);
     g.nav_zoom = nav_zoom_level();
     nav_set_fullscreen(g.nav_full != 0);
+    /* 赛艇：IMU 采集任务（100Hz）+ 训练记录存储 + UI 缓冲 */
+    rowing_init();
+    row_store_init();
+    row_ui_init();
     /* bring the module up in its 1 Hz idle mode; a GNSS page bumps it later */
     gps_set_rate(1);
     app_go(SC_IMU_CALIB, 1);

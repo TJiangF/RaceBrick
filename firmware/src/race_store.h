@@ -13,7 +13,8 @@
 
 #define RACE_SLOTS       7
 #define RACE_SLOT_SIZE   0x200000u
-#define RACE_AREA_SIZE   0xE00000u
+#define RACE_AREA_SIZE   0xE00000u   /* 读取/校验范围：保持 14 MiB，旧数据全部可读 */
+#define RACE_WRITE_SIZE  0xA00000u   /* 新会话写入上限：尾部 4 MiB 划给赛艇训练记录 */
 #define RACE_MAX_RECORDS 512
 #define RACE_BASE        0x100000u
 #define RACE_HDR_SIZE    4096u
@@ -104,6 +105,8 @@ void race_store_hash_migrate(void);
 int  race_store_count(void);
 int  race_store_capacity(void);
 uint32_t race_store_used_bytes(void);
+/* 绝对地址：已用空间的末尾。row_store 用它避开活数据。 */
+uint32_t race_store_used_end(void);
 bool race_store_info(int slot, race_hdr_t *out);
 bool race_store_read_sample(int slot, int index, race_sample_t *out);
 bool race_store_read_sample_v2(int slot, int index, race_sample_v2_t *out);

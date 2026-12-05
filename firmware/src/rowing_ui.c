@@ -1,0 +1,1081 @@
+/* rowing_ui.c — Sports / Rowing 菜单 + 赛艇训练（4 页）+ 训练记录查询
+ *
+ * 训练页（左右键切换）：
+ *   0 轨迹页  北朝上、当前点居中、自动缩放；顶部显示训练时间与桨频
+ *   1 方向页  俯视船形（船头朝上），按"当前前进方向 vs 过去 10m 轨迹方向"的
+ *             偏差 ×3 旋转，±30° 封顶
+ *   2 数据页  当前桨频（最大字号）+ 距离 / 时间 / 平均桨频 / 速度 / 最高速度
+ *   3 出力页  上一桨出力曲线（IMU 解算）+ 10 段 LED 出力条
+ *
+ * 起止：PUSH 立即开始；长按 PUSH 1s 结束 → 弹窗 SAVE / DISCARD。
+ * 3D fix：没有 3D fix 时弹窗询问是否不记录卫星轨迹，选择"不记录"也照常开始。
+ */
+#include "app.h"
+#include "rowing.h"
+#include "row_store.h"
+#include "gfx.h"
+#include "theme.h"
+#include "i18n.h"
+#include "util.h"
+#include "gps.h"
+#include "geo.h"
+#include "ws2812.h"
+#include "home_logos.h"
+#include "f1_home_logos.h"
+#include "sport_logos.h"
+#include "esp_timer.h"
+#include "esp_log.h"
+#include "esp_heap_caps.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include <stdio.h>
+#include <string.h>
+#include <math.h>
+#include <time.h>
+
+#define CW LCD_W
+#define CH CONTENT_H
+#define HINT_Y (CH - 30)
+#define ROW_HOLD_MS       1000.0f
+#define ROW_SAMPLE_US     100000LL      /* 10 Hz 落盘 */
+#define ROW_TRACK_MIN_M   2.0f          /* 轨迹点最小间距 */
+#define ROW_VIEW_PTS      1200          /* 详情页轨迹点数上限 */
+#define ROW_VIEW_SERIES   600           /* 详情页曲线点数上限 */
+#define ROW_DEV_GAIN      3.0f          /* 方向页角度放大倍数 */
+#define ROW_DEV_MAX       (30.0f * (float)M_PI / 180.0f)
+
+static const char *TAG = "rowui";
+
+/* ---------- 本地 UI 基础件（与 screens.c 的同名件保持一致） ---------- */
+static bool f1_ui(void) { return g.ui_style != 0; }
+static void title_c(const char *s, int y) { gfx_text_center(CW / 2, y, s, PAL.white, 1); }
+static void hint_c(const char *s, int y) { gfx_text_center(CW / 2, y, s, PAL.dim, 1); }
+static void panel_box(int x, int y, int w, int h, bool sel) {
+    gfx_pxbox(x, y, w, h, sel ? PAL.cyan : PAL.line, 1, sel ? PAL.seltint : PAL.panel);
+}
+static int nav_dir(const event_t *ev) {
+    if (ev->type != EV_PRESS && ev->type != EV_LONG && ev->type != EV_REPEAT) return 0;
+    if (ev->button == BTN_UP) return -1;
+    if (ev->button == BTN_DOWN) return 1;
+    return 0;
+}
+static int lr_dir(const event_t *ev) {
+    if (ev->type != EV_PRESS && ev->type != EV_LONG && ev->type != EV_REPEAT) return 0;
+    if (ev->button == BTN_LEFT) return -1;
+    if (ev->button == BTN_RIGHT) return 1;
+    return 0;
+}
+static void windowed(int len, int sel, int K, int *start, int *end) {
+    if (len <= K) { *start = 0; *end = len; return; }
+    int st = sel - K / 2;
+    if (st < 0) st = 0;
+    if (st > len - K) st = len - K;
+    *start = st; *end = st + K;
+}
+static uint16_t f1_dark(uint16_t c, int pct) {
+    int r = (c >> 11) & 0x1f, gg = (c >> 5) & 0x3f, b = c & 0x1f;
+    r = r * pct / 100; gg = gg * pct / 100; b = b * pct / 100;
+    return (uint16_t)((r << 11) | (gg << 5) | b);
+}
+static uint16_t f1_selected(uint16_t c) {
+    int r = (c >> 11) & 0x1f, gg = (c >> 5) & 0x3f, b = c & 0x1f;
+    int pr = (PAL.panel >> 11) & 0x1f, pg = (PAL.panel >> 5) & 0x3f, pb = PAL.panel & 0x1f;
+    r = (r * 55 + 31 * 15 + pr * 30) / 100;
+    gg = (gg * 55 + 63 * 15 + pg * 30) / 100;
+    b = (b * 55 + 31 * 15 + pb * 30) / 100;
+    return (uint16_t)((r << 11) | (gg << 5) | b);
+}
+static void f1_panel(int x, int y, int w, int h, bool on, uint16_t accent) {
+    if (on) {
+        gfx_fill(x + 5, y + 6, w, h, f1_dark(accent, 18));
+        gfx_fill(x + 2, y + 3, w, h, f1_dark(accent, 8));
+    }
+    gfx_fill(x, y, w, h, on ? f1_selected(accent) : PAL.panel);
+    gfx_rect(x, y, w, h, on ? accent : PAL.line);
+    if (on) gfx_rect(x + 1, y + 1, w - 2, h - 2, accent);
+    gfx_fill(x, y, 4, h, accent);
+    gfx_fill(x + 4, y, w - 4, on ? 3 : 2, on ? PAL.white : PAL.line2);
+    for (int i = 0; i < 7; i++) gfx_hline(x + w - 8 + i, y + i, 8 - i, PAL.stage);
+}
+
+static void draw_sport_icon(int x, int y, int which);
+
+/* 主页/菜单图标统一在这里绘制：数据只在本编译单元出现一次，
+ * 避免 home_logos.h / f1_home_logos.h / sport_logos.h 被多个 .c 重复包含。 */
+void row_ui_draw_home_icon(int x, int y, int idx) {
+    if (idx < 0 || idx > 3) return;
+    if (idx == 0) { draw_sport_icon(x, y, 0); return; }
+    if (f1_ui()) {
+        const f1_logo_t *l = &F1_HOME_LOGOS[idx];
+        gfx_blit_indexed(x, y, l->idx, l->pal, F1_LOGO_SIZE, F1_LOGO_SIZE, F1_LOGO_SIZE);
+    } else {
+        const home_logo_t *l = &HOME_LOGOS[idx];
+        gfx_blit_indexed(x, y, l->idx, l->pal, 64, 64, 64);
+    }
+}
+
+/* 图标：0 = SPORTS, 1 = ROWING；Racing 沿用现有赛旗 */
+static void draw_sport_icon(int x, int y, int which) {
+    if (f1_ui()) {
+        const sport_logo_t *l = &SPORT_F1_LOGOS[which];
+        gfx_blit_indexed(x, y, l->idx, l->pal, SPORT_F1_SIZE, SPORT_F1_SIZE, SPORT_F1_SIZE);
+    } else {
+        const sport_logo_t *l = &SPORT_PX_LOGOS[which];
+        gfx_blit_indexed(x, y, l->idx, l->pal, SPORT_PX_SIZE, SPORT_PX_SIZE, SPORT_PX_SIZE);
+    }
+}
+static void draw_racing_icon(int x, int y) {
+    if (f1_ui()) {
+        const f1_logo_t *l = &F1_HOME_LOGOS[0];
+        gfx_blit_indexed(x, y, l->idx, l->pal, F1_LOGO_SIZE, F1_LOGO_SIZE, F1_LOGO_SIZE);
+    } else {
+        const home_logo_t *l = &HOME_LOGOS[0];
+        gfx_blit_indexed(x, y, l->idx, l->pal, 64, 64, 64);
+    }
+}
+
+/* ================= Sports 菜单 ================= */
+static void render_sports_menu(void) {
+    gfx_fill(0, 0, CW, CH, PAL.stage);
+    if (f1_ui()) {
+        gfx_fill(0, 0, CW, 4, PAL.cyan);
+        gfx_text(8, 8, "SPORTS", PAL.white, 2);
+        gfx_text(10, 32, "SELECT SPORT", PAL.dim, 1);
+    } else {
+        title_c("SPORTS", 6);
+    }
+    static const char *items[2] = {"ROWING", "RACING"};
+    static const char *subs[2] = {"TRAINING / RECORDS", "RACE / LOG / TRACKS"};
+    static const uint16_t acc[2] = {RGB565(0x27, 0xf4, 0xd2), RGB565(0xe1, 0x06, 0x00)};
+    const int gap = 8, margin = 10;
+    const int w = (CW - margin * 2 - gap) / 2;
+    const int h = 132;
+    for (int i = 0; i < 2; i++) {
+        int x = margin + i * (w + gap);
+        int y = 44;
+        bool on = (g.sel == i);
+        if (f1_ui()) {
+            f1_panel(x, y, w, h, on, acc[i]);
+            if (i == 0) draw_sport_icon(x + 44, y + 10, 1);
+            else draw_racing_icon(x + 44, y + 14);
+            gfx_text_center(x + w / 2, y + 76, items[i], on ? PAL.white : PAL.text, 2);
+            gfx_text_center(x + w / 2, y + 100, subs[i], on ? acc[i] : PAL.dim, 0);
+        } else {
+            panel_box(x, y, w, h, on);
+            if (on) {
+                gfx_fill(x + 3, y + 3, 4, h - 6, PAL.cyan);
+                gfx_fill(x + 3, y + 3, w - 6, 3, PAL.cyan);
+            }
+            if (i == 0) draw_sport_icon(x + 40, y + 8, 1);
+            else draw_racing_icon(x + 40, y + 12);
+            gfx_text_center(x + w / 2, y + 80, items[i], on ? PAL.cyan : PAL.white, 2);
+            gfx_text_center(x + w / 2, y + 104, subs[i], PAL.dim, 0);
+        }
+    }
+    hint_c("L/R SELECT - PUSH OPEN - BACK", HINT_Y);
+}
+
+/* ================= 赛艇菜单 ================= */
+static void render_rowing_menu(void) {
+    gfx_fill(0, 0, CW, CH, PAL.stage);
+    title_c("ROWING", 6);
+    char sub[40];
+    snprintf(sub, sizeof sub, "%d %s", g.row_rec_n, i18n_tr("RECORDS"));
+    static const char *items[2] = {"ROWING TRAINING", "TRAINING RECORDS"};
+    const char *subs[2] = {"GPS + IMU RECORDING", sub};
+    const int h = 56;
+    int y = 50;
+    for (int i = 0; i < 2; i++) {
+        bool on = (g.sel == i);
+        panel_box(18, y, CW - 36, h - 6, on);
+        gfx_text(30, y + 9, items[i], on ? PAL.cyan : PAL.text, 2);
+        gfx_text(30, y + 30, subs[i], PAL.dim, 0);
+        y += h;
+    }
+    hint_c("UP/DOWN SELECT - PUSH OPEN - BACK", HINT_Y);
+}
+
+/* ================= 训练：状态与记录 ================= */
+static bool row_reserve(int need) {
+    if (need <= g.row_cap) return true;
+    int cap = g.row_cap > 0 ? g.row_cap : 4096;
+    while (cap < need) {
+        if (cap > 200000) { cap = 200000; break; }
+        cap *= 2;
+    }
+    if (need > cap) return false;
+    pt_t *p = (pt_t *)heap_caps_malloc(sizeof(pt_t) * (size_t)cap,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!p) return false;
+    if (g.row_pts && g.row_n > 0) memcpy(p, g.row_pts, sizeof(pt_t) * (size_t)g.row_n);
+    free(g.row_pts);
+    g.row_pts = p;
+    g.row_cap = cap;
+    return true;
+}
+
+static void row_reset(void) {
+    g.row_state = 0;
+    g.row_time = 0; g.row_dist = 0;
+    g.row_speed = 0; g.row_max_speed = 0;
+    g.row_spm = 0; g.row_max_spm = 0; g.row_avg_spm = 0;
+    g.row_spm_sum = 0; g.row_spm_n = 0;
+    g.row_strokes = 0;
+    g.row_n = 0; g.row_has_ref = false;
+    g.row_dev = 0; g.row_dev_s = 0; g.row_dev_ok = false;
+    g.row_force_pct = 0; g.row_peak_pct = 0;
+    g.row_curve_ok = false;
+    g.row_fix_ok = 0; g.row_fix_all = 0;
+    g.row_exit_locked = false;
+    g.row_last_fix_seq = 0;
+    g.row_last_fix_us = 0;
+    memset(g.row_curve, 0, sizeof(g.row_curve));
+}
+
+static void row_begin(bool with_gps) {
+    row_reset();
+    g.row_gps = with_gps;
+    g.row_state = 1;
+    g.row_t0_us = esp_timer_get_time();
+    g.row_next_sample_us = g.row_t0_us;
+    g.row_stroke_seq = 0;
+    rowing_reset_stats();
+    char name[32];
+    snprintf(name, sizeof name, "ROW %02d", row_store_count() + 1);
+    if (!row_store_begin(name, (uint32_t)time(NULL), with_gps))
+        app_toast("RECORD STORE FULL");
+    g.row_saved_once = false;
+    app_toast(with_gps ? "TRAINING START" : "TRAINING START - NO GPS");
+}
+
+static void cb_row_start_nogps(void) { row_begin(false); }
+static void cb_row_start_stay(void) { /* 留在待命页 */ }
+
+static void row_finish(bool save) {
+    if (g.row_state != 1) return;
+    g.row_state = 0;
+    if (save) {
+        float avg_spd = g.row_time > 1.0f ? g.row_dist / g.row_time : 0.0f;
+        uint32_t dur = (uint32_t)(g.row_time * 1000.0f);
+        if (row_store_end(g.row_dist, g.row_avg_spm, g.row_max_spm,
+                          avg_spd, g.row_max_speed, dur)) {
+            g.row_rec_n = row_store_count();
+            app_toast("TRAINING SAVED");
+            g.row_saved_once = true;
+        } else {
+            app_toast("SAVE FAILED");
+        }
+    } else {
+        row_store_abort();
+        app_toast("DISCARDED");
+    }
+    rowing_reset_stats();
+    row_reset();
+}
+
+static void cb_row_save_yes(void) { row_finish(true); app_go(SC_ROWING_MENU, 1); }
+static void cb_row_save_no(void) { row_finish(false); app_go(SC_ROWING_MENU, 1); }
+static void row_finish_prompt(void) {
+    char q[64];
+    snprintf(q, sizeof q, "SAVE TRAINING?\n%.0f M  %s",
+             (double)g.row_dist, i18n_tr("KEEP THIS RECORD"));
+    app_push_confirm(q, "SAVE", "DISCARD", cb_row_save_yes, cb_row_save_no);
+}
+
+/* 方向偏差：当前前进方向 vs 过去 10m 轨迹方向（+ = 偏左） */
+static void row_update_deviation(void) {
+    if (g.row_n < 4) { g.row_dev_ok = false; return; }
+    /* 往回累计 10m，取"10m 前 → 2m 前"的方向作为参考 */
+    int i_cur = g.row_n - 1;
+    int i_ref_end = i_cur;
+    float acc = 0.0f;
+    int i = i_cur;
+    while (i > 0 && acc < 2.0f) {
+        acc += hypotf(g.row_pts[i].x - g.row_pts[i - 1].x, g.row_pts[i].y - g.row_pts[i - 1].y);
+        i--;
+    }
+    i_ref_end = i;
+    while (i > 0 && acc < 10.0f) {
+        acc += hypotf(g.row_pts[i].x - g.row_pts[i - 1].x, g.row_pts[i].y - g.row_pts[i - 1].y);
+        i--;
+    }
+    int i_ref_start = i;
+    if (i_ref_end - i_ref_start < 1 || i_cur - i_ref_end < 1) { g.row_dev_ok = false; return; }
+    float rx = g.row_pts[i_ref_end].x - g.row_pts[i_ref_start].x;
+    float ry = g.row_pts[i_ref_end].y - g.row_pts[i_ref_start].y;
+    float cx = g.row_pts[i_cur].x - g.row_pts[i_ref_end].x;
+    float cy = g.row_pts[i_cur].y - g.row_pts[i_ref_end].y;
+    if (hypotf(rx, ry) < 1.0f || hypotf(cx, cy) < 0.5f) { g.row_dev_ok = false; return; }
+    float d = atan2f(cy, cx) - atan2f(ry, rx);
+    while (d > (float)M_PI) d -= 2.0f * (float)M_PI;
+    while (d < -(float)M_PI) d += 2.0f * (float)M_PI;
+    g.row_dev = d;
+    g.row_dev_ok = true;
+}
+
+static void row_update(float dt) {
+    gps_state_t *gp = gps_get();
+    rowing_live_t rl;
+    rowing_get(&rl);
+    /* IMU 实时量：待命时也更新，方便岸边检查 */
+    g.row_force_pct = rl.force_pct;
+    g.row_spm = rl.spm;
+    if (rl.last.valid && rl.stroke_seq != g.row_stroke_seq) {
+        g.row_stroke_seq = rl.stroke_seq;
+        g.row_peak_pct = rl.last.peak_pct;
+        memcpy(g.row_curve, rl.last.curve, sizeof(g.row_curve));
+        g.row_curve_ok = true;
+        if (g.row_state == 1) {
+            g.row_strokes++;
+            if (rl.last.spm > 0.5f) {
+                g.row_spm_sum += rl.last.spm;
+                g.row_spm_n++;
+                g.row_avg_spm = g.row_spm_sum / (float)g.row_spm_n;
+                if (rl.last.spm > g.row_max_spm) g.row_max_spm = rl.last.spm;
+            }
+            /* 记录的是该桨 catch 的时刻：检测到"完成一桨"时已经过去一个周期 */
+            uint32_t now_ms = (uint32_t)((esp_timer_get_time() - g.row_t0_us) / 1000);
+            uint32_t per_ms = (uint32_t)(rl.last.period * 1000.0f);
+            uint32_t tms = now_ms > per_ms ? now_ms - per_ms : 0;
+            row_store_stroke(tms, (uint16_t)per_ms,
+                             (uint16_t)(rl.last.drive_s * 1000.0f),
+                             rl.last.peak_pct, rl.last.check, rl.last.peak,
+                             rl.last.curve);
+        }
+    }
+    /* GPS 速度喂给判向 */
+    if (gp->has_pos && gp->fix_type >= 2) rowing_feed_gps_speed(gp->speed_kmh / 3.6f);
+
+    if (g.row_state != 1) return;
+    int64_t now = esp_timer_get_time();
+    g.row_time = (float)(now - g.row_t0_us) / 1e6f;
+
+    if (g.row_gps && gp->has_pos) {
+        bool new_fix = gp->fix_seq && gp->fix_seq != g.row_last_fix_seq;
+        if (new_fix) {
+            float dtf = g.row_last_fix_us > 0
+                ? (float)(now - g.row_last_fix_us) / 1e6f : 0.0f;
+            if (dtf > 1.0f) dtf = 1.0f;
+            g.row_last_fix_seq = gp->fix_seq;
+            g.row_last_fix_us = now;
+            g.row_fix_all++;
+            if (gp->fix_type >= 2) {
+                g.row_fix_ok++;
+                float v = gp->speed_kmh / 3.6f;
+                g.row_speed = v;
+                if (v > g.row_max_speed) g.row_max_speed = v;
+                g.row_dist += v * dtf;          /* 多普勒速度积分，比位置差分稳 */
+            } else {
+                g.row_speed = 0.0f;
+            }
+        }
+        if (!g.row_has_ref) {
+            g.row_has_ref = true;
+            g.row_lat0 = gp->lat; g.row_lon0 = gp->lon;
+            g.row_last = (pt_t){0, 0};
+            if (row_reserve(1)) g.row_pts[g.row_n++] = (pt_t){0, 0};
+        } else {
+            geo_ref_t r = { g.row_lat0, g.row_lon0 };
+            float mx, my;
+            geo_meters(&r, gp->lat, gp->lon, &mx, &my);
+            float d = hypotf(mx - g.row_last.x, my - g.row_last.y);
+            if (d >= ROW_TRACK_MIN_M && row_reserve(g.row_n + 1)) {
+                g.row_pts[g.row_n++] = (pt_t){mx, my};
+                g.row_last = (pt_t){mx, my};
+                row_update_deviation();
+            }
+        }
+    }
+    if (g.row_dev_ok) {
+        float k = 1.0f - expf(-dt * 4.0f);
+        g.row_dev_s += (g.row_dev - g.row_dev_s) * k;
+    } else {
+        g.row_dev_s *= 0.9f;
+    }
+
+    /* 10Hz 时间对齐落盘 */
+    if (now >= g.row_next_sample_us) {
+        g.row_next_sample_us += ROW_SAMPLE_US;
+        if (g.row_next_sample_us < now - 500000LL) g.row_next_sample_us = now + ROW_SAMPLE_US;
+        uint32_t tms = (uint32_t)((now - g.row_t0_us) / 1000);
+        double la = g.row_has_ref ? gp->lat : 0.0;
+        double lo = g.row_has_ref ? gp->lon : 0.0;
+        bool fix3d = gp->has_pos && gp->fix_type >= 2;
+        uint8_t spm = (uint8_t)(g.row_spm > 0.5f ? (g.row_spm > 255.0f ? 255 : (int)(g.row_spm + 0.5f)) : 0);
+        uint8_t fp = (uint8_t)(g.row_force_pct > 100.0f ? 100 : (int)(g.row_force_pct + 0.5f));
+        row_store_sample(tms, la, lo, g.row_speed, spm, fp, fix3d);
+    }
+
+    /* 上限：5 小时 / 区域写满 → 自动结束并保存 */
+    if (g.row_time >= (float)ROW_MAX_SECONDS || row_store_stream_full()) {
+        app_toast(row_store_stream_full() ? "STORE FULL - SAVING" : "5H LIMIT - SAVING");
+        row_finish(true);
+        app_go(SC_ROWING_MENU, 1);
+        return;
+    }
+    /* 长按 PUSH 结束 */
+    if (!g.row_exit_locked) {
+        if (input_is_down(BTN_PUSH) && input_held_ms(BTN_PUSH) >= ROW_HOLD_MS) {
+            g.row_exit_locked = true;
+            row_finish_prompt();
+        }
+    } else if (!input_is_down(BTN_PUSH)) {
+        g.row_exit_locked = false;
+    }
+}
+
+/* ================= 训练页渲染 ================= */
+static void row_fmt_pace(char *out, int cap, float v_ms) {
+    if (v_ms < 0.3f) { snprintf(out, (size_t)cap, "--:--"); return; }
+    float s = 500.0f / v_ms;
+    int m = (int)(s / 60.0f);
+    float r = s - (float)m * 60.0f;
+    snprintf(out, (size_t)cap, "%d:%04.1f", m, (double)r);
+}
+static void row_fmt_clock(char *out, int cap, float t) {
+    int tt = (int)t;
+    snprintf(out, (size_t)cap, "%02d:%02d", tt / 60, tt % 60);
+}
+
+/* 俯视船形（船头朝上），rot = 视觉旋转（右为正） */
+static void row_draw_boat(int cx, int cy, int len, float rot, uint16_t hull, uint16_t edge) {
+    float c = cosf(rot), s = sinf(rot);
+    /* 船体：细长纺锤，局部坐标 (x 横向, y 纵向，-y 为船头) */
+    const int n = 14;
+    int xs[32], ys[32];
+    for (int i = 0; i < n; i++) {
+        float t = (float)i / (float)(n - 1);
+        float y = -len * 0.5f + t * (float)len;
+        float w = (float)len * 0.085f * powf(4.0f * t * (1.0f - t), 0.55f);
+        float lx = -w, ly = y;
+        xs[i] = cx + (int)lroundf(lx * c - ly * s);
+        ys[i] = cy + (int)lroundf(lx * s + ly * c);
+    }
+    for (int i = n - 1; i >= 0; i--) {
+        float t = (float)i / (float)(n - 1);
+        float y = -len * 0.5f + t * (float)len;
+        float w = (float)len * 0.085f * powf(4.0f * t * (1.0f - t), 0.55f);
+        float lx = w, ly = y;
+        xs[2 * n - 1 - i] = cx + (int)lroundf(lx * c - ly * s);
+        ys[2 * n - 1 - i] = cy + (int)lroundf(lx * s + ly * c);
+    }
+    gfx_poly_fill(xs, ys, 2 * n, hull);
+    for (int i = 0; i < 2 * n; i++) {
+        int j = (i + 1) % (2 * n);
+        gfx_line(xs[i], ys[i], xs[j], ys[j], edge);
+    }
+    /* 桨：从中部向两侧斜后方 */
+    for (int sg = -1; sg <= 1; sg += 2) {
+        float x0 = sg * (float)len * 0.07f, y0 = 0.0f;
+        float x1 = sg * (float)len * 0.42f, y1 = (float)len * 0.20f;
+        int ax = cx + (int)lroundf(x0 * c - y0 * s), ay = cy + (int)lroundf(x0 * s + y0 * c);
+        int bx = cx + (int)lroundf(x1 * c - y1 * s), by = cy + (int)lroundf(x1 * s + y1 * c);
+        gfx_line(ax, ay, bx, by, PAL.cyan);
+        /* 桨叶 */
+        int px[4], py[4];
+        float bx2 = x1 + sg * (float)len * 0.08f, by2 = y1 + (float)len * 0.06f;
+        float nx = -(y1 - y0), ny = (x1 - x0);
+        float nl = sqrtf(nx * nx + ny * ny);
+        if (nl > 1e-3f) { nx /= nl; ny /= nl; }
+        float pts[4][2] = {
+            { x1 - nx * 2.0f, y1 - ny * 2.0f },
+            { x1 + nx * 2.0f, y1 + ny * 2.0f },
+            { bx2 + nx * 3.0f, by2 + ny * 3.0f },
+            { bx2 - nx * 3.0f, by2 - ny * 3.0f },
+        };
+        for (int k = 0; k < 4; k++) {
+            px[k] = cx + (int)lroundf(pts[k][0] * c - pts[k][1] * s);
+            py[k] = cy + (int)lroundf(pts[k][0] * s + pts[k][1] * c);
+        }
+        gfx_poly_fill(px, py, 4, PAL.cyan);
+    }
+    /* 桨手 */
+    gfx_disc(cx + (int)lroundf(0.0f * c - (-(float)len * 0.05f) * s),
+             cy + (int)lroundf(0.0f * s + (-(float)len * 0.05f) * c),
+             (int)(len * 0.045f) + 1, PAL.red);
+}
+
+static void row_panel_track(void) {
+    char b[32];
+    row_fmt_clock(b, sizeof b, g.row_time);
+    gfx_text(6, 3, b, PAL.white, 2);
+    snprintf(b, sizeof b, "%d", (int)(g.row_spm + 0.5f));
+    gfx_text_right(CW - 6, 3, b, PAL.cyan, 2);
+    gfx_text_right(CW - 6, 21, "SPM", PAL.dim, 0);
+    /* 轨迹：北朝上、当前点居中、自动缩放 */
+    int mx = 4, my = 32, mw = CW - 8, mh = CH - 32 - 22;
+    gfx_fill(mx, my, mw, mh, PAL.mapbg);
+    gfx_rect(mx, my, mw, mh, PAL.mapborder);
+    if (g.row_n > 1 && g.row_pts) {
+        pt_t cur = g.row_pts[g.row_n - 1];
+        float maxdx = 12.0f, maxdy = 12.0f;
+        for (int i = 0; i < g.row_n; i++) {
+            float dx = g.row_pts[i].x - cur.x, dy = g.row_pts[i].y - cur.y;
+            if (fabsf(dx) > maxdx) maxdx = fabsf(dx);
+            if (fabsf(dy) > maxdy) maxdy = fabsf(dy);
+        }
+        float s = (float)(mw - 20) / (2.0f * maxdx);
+        float sy = (float)(mh - 20) / (2.0f * maxdy);
+        if (sy < s) s = sy;
+        float cx = (float)mx + (float)mw / 2.0f, cy = (float)my + (float)mh / 2.0f;
+        int stride = g.row_n / 1200;
+        if (stride < 1) stride = 1;
+        int px = 0, py = 0;
+        for (int i = 0; i < g.row_n; i += stride) {
+            float dx = g.row_pts[i].x - cur.x, dy = g.row_pts[i].y - cur.y;
+            int x = (int)lroundf(cx + dx * s);
+            int y = (int)lroundf(cy - dy * s);     /* 北朝上 */
+            if (i > 0) gfx_line(px, py, x, y, PAL.gpstrace);
+            px = x; py = y;
+        }
+        gfx_line(px, py, (int)cx, (int)cy, PAL.gpstrace);
+        /* 起点 */
+        float sx = g.row_pts[0].x - cur.x, syy = g.row_pts[0].y - cur.y;
+        int sxp = (int)lroundf(cx + sx * s), syp = (int)lroundf(cy - syy * s);
+        gfx_fill(sxp - 2, syp - 2, 5, 5, PAL.white);
+        gfx_fill(sxp - 1, syp - 1, 3, 3, PAL.red);
+        /* 当前位置 */
+        gfx_disc((int)cx, (int)cy, 3, PAL.red);
+        gfx_circle((int)cx, (int)cy, 5, PAL.white);
+        /* 比例尺 */
+        float bar_m = maxdx > 200.0f ? 100.0f : (maxdx > 60.0f ? 50.0f : (maxdx > 25.0f ? 20.0f : 10.0f));
+        int bl = (int)lroundf(bar_m * s);
+        if (bl > mw - 40) bl = mw - 40;
+        gfx_hline(mx + 6, my + mh - 8, bl, PAL.white);
+        gfx_vline(mx + 6, my + mh - 11, 4, PAL.white);
+        gfx_vline(mx + 6 + bl, my + mh - 11, 4, PAL.white);
+        char sb[16];
+        snprintf(sb, sizeof sb, "%.0fM", (double)bar_m);
+        gfx_text(mx + 10 + bl, my + mh - 14, sb, PAL.dim, 0);
+    } else {
+        gfx_text_center(mx + mw / 2, my + mh / 2 - 4,
+                        g.row_gps ? "WAITING FOR GPS" : "NO GPS TRACK", PAL.dim, 1);
+    }
+    if (!g.row_gps) gfx_text(mx + 6, my + 6, "NO GPS", PAL.orange, 0);
+    char d[24];
+    snprintf(d, sizeof d, "%.0f M", (double)g.row_dist);
+    gfx_text(mx + 6, my + 6 + (g.row_gps ? 0 : 12), d, PAL.white, 0);
+}
+
+static void row_panel_direction(void) {
+    gfx_text(6, 3, "DIRECTION", PAL.dim, 1);
+    char b[32];
+    snprintf(b, sizeof b, "%.1f M/S", (double)g.row_speed);
+    gfx_text_right(CW - 6, 3, b, PAL.white, 1);
+    int cx = CW / 2, cy = CH / 2 - 4;
+    /* 刻度弧：±30° */
+    for (int a = -30; a <= 30; a += 10) {
+        float r = (float)a * (float)M_PI / 180.0f;
+        int r0 = 92, r1 = (a == 0) ? 100 : 96;
+        gfx_line(cx + (int)(sinf(r) * r0), cy - (int)(cosf(r) * r0),
+                 cx + (int)(sinf(r) * r1), cy - (int)(cosf(r) * r1),
+                 a == 0 ? PAL.white : PAL.dim);
+    }
+    gfx_text_center(cx, cy - 112, "0", PAL.dim, 0);
+    gfx_text(cx - 108, cy - 58, "L", PAL.dim, 0);
+    gfx_text(cx + 102, cy - 58, "R", PAL.dim, 0);
+    float dev = g.row_dev_ok ? g.row_dev_s : 0.0f;
+    /* + 偏差 = 偏左 → 船头向左转（视觉上为负旋转） */
+    float rot = -dev * ROW_DEV_GAIN;
+    if (rot > ROW_DEV_MAX) rot = ROW_DEV_MAX;
+    if (rot < -ROW_DEV_MAX) rot = -ROW_DEV_MAX;
+    uint16_t hull = fabsf(dev) < 0.035f ? PAL.white : (fabsf(dev) < 0.14f ? PAL.yellow : PAL.red);
+    row_draw_boat(cx, cy + 10, 120, rot, hull, PAL.line2);
+    float deg = dev * 180.0f / (float)M_PI;
+    snprintf(b, sizeof b, "%+.1f DEG", (double)(-deg));
+    gfx_text_center(cx, CH - 46, b, fabsf(dev) < 0.035f ? PAL.green : PAL.orange, 1);
+    snprintf(b, sizeof b, "%s  x%.0f", i18n_tr("VS LAST 10 M"), (double)ROW_DEV_GAIN);
+    gfx_text_center(cx, CH - 32, b, PAL.dim, 0);
+}
+
+static void row_panel_data(void) {
+    char b[32];
+    /* 当前桨频：最大字号 */
+    snprintf(b, sizeof b, "%d", (int)(g.row_spm + 0.5f));
+    gfx_text_center(CW / 2, 6, b, g.row_spm > 0.5f ? PAL.cyan : PAL.dim, 6);
+    gfx_text_center(CW / 2, 58, "SPM", PAL.dim, 1);
+
+    row_fmt_clock(b, sizeof b, g.row_time);
+    gfx_text(10, 80, "TIME", PAL.dim, 0);
+    gfx_text(10, 90, b, PAL.white, 2);
+    snprintf(b, sizeof b, "%.0f M", (double)g.row_dist);
+    gfx_text_right(CW - 10, 80, "DIST", PAL.dim, 0);
+    gfx_text_right(CW - 10, 90, b, PAL.white, 2);
+
+    snprintf(b, sizeof b, "%.1f", (double)g.row_avg_spm);
+    gfx_text(10, 122, "AVG SPM", PAL.dim, 0);
+    gfx_text(10, 132, b, PAL.text, 2);
+    snprintf(b, sizeof b, "%.1f", (double)g.row_max_spm);
+    gfx_text_right(CW - 10, 122, "MAX SPM", PAL.dim, 0);
+    gfx_text_right(CW - 10, 132, b, PAL.text, 2);
+
+    char p[16];
+    snprintf(b, sizeof b, "%.2f M/S", (double)g.row_speed);
+    row_fmt_pace(p, sizeof p, g.row_speed);
+    gfx_text(10, 164, "SPEED", PAL.dim, 0);
+    gfx_text(10, 174, b, PAL.white, 2);
+    gfx_text(10, 196, p, PAL.cyan, 1);
+    gfx_text(10 + gfx_text_w(p, 1) + 4, 196, "/500M", PAL.dim, 0);
+
+    snprintf(b, sizeof b, "%.2f M/S", (double)g.row_max_speed);
+    row_fmt_pace(p, sizeof p, g.row_max_speed);
+    gfx_text_right(CW - 10, 164, "MAX SPEED", PAL.dim, 0);
+    gfx_text_right(CW - 10, 174, b, PAL.white, 2);
+    gfx_text_right(CW - 10, 196, p, PAL.cyan, 1);
+}
+
+static void row_panel_force(void) {
+    char b[32];
+    gfx_text(6, 3, "FORCE", PAL.dim, 1);
+    snprintf(b, sizeof b, "%d%%", (int)(g.row_force_pct + 0.5f));
+    gfx_text_right(CW - 6, 3, b, PAL.cyan, 1);
+    /* 上一桨出力曲线 */
+    int gx0 = 8, gy0 = 24, gw = CW - 16, gh = 118;
+    gfx_fill(gx0, gy0, gw, gh, PAL.mapbg);
+    gfx_rect(gx0, gy0, gw, gh, PAL.mapborder);
+    for (int i = 1; i < 4; i++) {
+        int y = gy0 + gh * i / 4;
+        gfx_hline(gx0 + 1, y, gw - 2, PAL.mapgrid);
+    }
+    if (g.row_curve_ok) {
+        int n = (int)sizeof(g.row_curve);
+        int px = 0, py = 0;
+        for (int i = 0; i < n; i++) {
+            int x = gx0 + 4 + (gw - 8) * i / (n - 1);
+            int y = gy0 + gh - 4 - (gh - 8) * g.row_curve[i] / 100;
+            if (i > 0) gfx_line(px, py, x, y, PAL.cyan);
+            px = x; py = y;
+        }
+        gfx_text(gx0 + 4, gy0 + 4, "LAST STROKE", PAL.dim, 0);
+        snprintf(b, sizeof b, "PEAK %d%%", (int)g.row_peak_pct);
+        gfx_text_right(gx0 + gw - 4, gy0 + 4, b, PAL.white, 0);
+        gfx_text(gx0 + 4, gy0 + gh - 12, "CATCH", PAL.dim, 0);
+        gfx_text_right(gx0 + gw - 4, gy0 + gh - 12, "FINISH", PAL.dim, 0);
+    } else {
+        gfx_text_center(gx0 + gw / 2, gy0 + gh / 2 - 4, "NO STROKE YET", PAL.dim, 1);
+    }
+    /* 10 段 LED 出力条（与 WS2812 同步） */
+    int lit = (int)(g.row_force_pct * LED_COUNT / 100.0f + 0.5f);
+    int bx = 8, by = CH - 74, bw = CW - 16, bh = 16;
+    for (int i = 0; i < LED_COUNT; i++) {
+        int x = bx + (bw * i) / LED_COUNT;
+        int w = bw / LED_COUNT - 2;
+        uint16_t c = i < lit ? (i < 4 ? PAL.cyan : (i < 7 ? PAL.green : PAL.yellow)) : PAL.dotoff;
+        gfx_fill(x, by, w, bh, c);
+        gfx_rect(x, by, w, bh, PAL.line);
+    }
+    gfx_text(bx, by + bh + 3, "LED FORCE", PAL.dim, 0);
+    snprintf(b, sizeof b, "%d STROKES", g.row_strokes);
+    gfx_text_right(bx + bw, by + bh + 3, b, PAL.dim, 0);
+}
+
+static void render_rowing_train(void) {
+    gfx_fill(0, 0, CW, CH, PAL.stage);
+    switch (g.row_panel) {
+    case 0: row_panel_track(); break;
+    case 1: row_panel_direction(); break;
+    case 2: row_panel_data(); break;
+    default: row_panel_force(); break;
+    }
+    /* 状态行 */
+    char b[48];
+    gps_state_t *gp = gps_get();
+    if (g.row_state == 0) {
+        if (gp->fix_type >= 2) snprintf(b, sizeof b, "3D FIX - PUSH START");
+        else snprintf(b, sizeof b, "NO 3D FIX - PUSH START");
+        gfx_text_center(CW / 2, CH - 20, b, gp->fix_type >= 2 ? PAL.cyan : PAL.orange, 1);
+        gfx_text_center(CW / 2, CH - 10, "L/R PAGE - BACK EXIT", PAL.dim, 0);
+    } else {
+        snprintf(b, sizeof b, "REC %s  %d/4  HOLD PUSH END",
+                 g.row_gps ? (gp->fix_type >= 2 ? "3D" : "NO FIX") : "NOGPS",
+                 g.row_panel + 1);
+        gfx_text_center(CW / 2, CH - 12, b, PAL.yellow, 0);
+    }
+}
+
+/* ================= 训练记录：列表 ================= */
+static void render_rowing_records(void) {
+    gfx_fill(0, 0, CW, CH, PAL.stage);
+    title_c("TRAINING RECORDS", 6);
+    if (g.row_rec_n <= 0) {
+        gfx_text_center(CW / 2, 100, "NO RECORDS", PAL.dim, 2);
+        hint_c("BACK", HINT_Y);
+        return;
+    }
+    int start, end;
+    windowed(g.row_rec_n, g.row_rec_sel, 4, &start, &end);
+    int y = 30;
+    for (int i = start; i < end; i++) {
+        bool on = (i == g.row_rec_sel);
+        panel_box(10, y, CW - 20, 44, on);
+        row_hdr_t h;
+        if (row_store_info(i, &h)) {
+            char b[40];
+            char t[16];
+            row_fmt_clock(t, sizeof t, (float)h.duration_ms / 1000.0f);
+            snprintf(b, sizeof b, "%s", h.name[0] ? h.name : "ROW");
+            gfx_text(18, y + 6, b, on ? PAL.cyan : PAL.white, 1);
+            snprintf(b, sizeof b, "%.0f M  %s  %.1f SPM",
+                     (double)h.distance_m, t, (double)h.avg_spm);
+            gfx_text(18, y + 22, b, PAL.text, 1);
+            snprintf(b, sizeof b, "%.1f M/S", (double)h.max_speed_ms);
+            gfx_text_right(CW - 18, y + 6, b, PAL.dim, 0);
+            snprintf(b, sizeof b, "%s", h.has_gps ? "GPS" : "NO GPS");
+            gfx_text_right(CW - 18, y + 22, b, h.has_gps ? PAL.green : PAL.orange, 0);
+        }
+        y += 48;
+    }
+    hint_c("UP/DOWN SELECT - PUSH OPEN - BACK", HINT_Y);
+}
+
+/* ================= 训练记录：详情（4 子页） ================= */
+static void row_rec_load(void) {
+    g.row_rec_loaded = false;
+    g.row_view_n = 0;
+    g.row_view_n2 = 0;
+    g.row_view_curve_n = 0;
+    g.row_view_strokes = 0;
+    if (!row_store_info(g.row_rec_idx, &g.row_rec_hdr)) return;
+    row_hdr_t *h = &g.row_rec_hdr;
+    g.row_view_dur_ms = h->duration_ms;
+    row_iter_t it;
+    if (!row_store_iter_begin(g.row_rec_idx, &it)) return;
+    bool have_ref = false;
+    double lat0 = 0, lon0 = 0;
+    pt_t last = {0, 0};
+    bool have_last = false;
+    float min_step = 4.0f;
+    uint32_t next_series_ms = 0;
+    row_sample_dec_t s;
+    row_stroke_t k;
+    int type;
+    int curve_slot = 0;
+    while ((type = row_store_iter_next(&it, &s, &k)) >= 0) {
+        if (type == ROW_ENT_SAMPLE) {
+            if (!have_ref) { lat0 = s.lat; lon0 = s.lon; have_ref = true; }
+            geo_ref_t r = { lat0, lon0 };
+            float mx, my;
+            geo_meters(&r, s.lat, s.lon, &mx, &my);
+            if (!have_last || hypotf(mx - last.x, my - last.y) >= min_step) {
+                /* 缓冲满了就抽稀一半并把步长翻倍，长距离训练也能显示全程 */
+                if (g.row_view_n >= ROW_VIEW_PTS) {
+                    int keep = 0;
+                    for (int i = 0; i < g.row_view_n; i += 2)
+                        g.row_view_pts[keep++] = g.row_view_pts[i];
+                    g.row_view_n = keep;
+                    min_step *= 2.0f;
+                }
+                if (g.row_view_n < ROW_VIEW_PTS) g.row_view_pts[g.row_view_n++] = (pt_t){mx, my};
+                last = (pt_t){mx, my};
+                have_last = true;
+            }
+            if (s.t_ms >= next_series_ms && g.row_view_n2 < ROW_VIEW_SERIES) {
+                g.row_view_spm[g.row_view_n2] = s.spm;
+                g.row_view_spd[g.row_view_n2] = (uint16_t)(s.speed_ms * 100.0f);
+                g.row_view_n2++;
+                uint32_t step = h->duration_ms > 0
+                    ? (h->duration_ms / ROW_VIEW_SERIES) : 1000;
+                if (step < 500) step = 500;
+                next_series_ms = s.t_ms + step;
+            }
+        } else {
+            g.row_view_strokes++;
+            /* 保留最近 6 桨的出力曲线 */
+            memcpy(g.row_view_curves[curve_slot], k.curve, ROW_CURVE_PTS);
+            g.row_view_peak[curve_slot] = k.peak_pct;
+            curve_slot = (curve_slot + 1) % 6;
+            if (g.row_view_curve_n < 6) g.row_view_curve_n++;
+        }
+    }
+    g.row_rec_loaded = true;
+}
+
+static void row_rec_draw_series(const uint16_t *v, int n, uint16_t color,
+                                int vmax, const char *unit, bool pace) {
+    int gx0 = 8, gy0 = 60, gw = CW - 16, gh = 100;
+    gfx_fill(gx0, gy0, gw, gh, PAL.mapbg);
+    gfx_rect(gx0, gy0, gw, gh, PAL.mapborder);
+    for (int i = 1; i < 4; i++) gfx_hline(gx0 + 1, gy0 + gh * i / 4, gw - 2, PAL.mapgrid);
+    if (n < 2) {
+        gfx_text_center(gx0 + gw / 2, gy0 + gh / 2 - 4, "NO DATA", PAL.dim, 1);
+        return;
+    }
+    int px = 0, py = 0;
+    for (int i = 0; i < n; i++) {
+        int x = gx0 + 3 + (gw - 6) * i / (n - 1);
+        int val = v[i] > vmax ? vmax : v[i];
+        int y = gy0 + gh - 3 - (gh - 6) * val / (vmax > 0 ? vmax : 1);
+        if (i > 0) gfx_line(px, py, x, y, color);
+        px = x; py = y;
+    }
+    char b[24];
+    snprintf(b, sizeof b, "%d %s", vmax, unit);
+    gfx_text(gx0 + 4, gy0 + 3, b, PAL.dim, 0);
+    (void)pace;
+}
+
+static void render_rowing_record_detail(void) {
+    gfx_fill(0, 0, CW, CH, PAL.stage);
+    if (g.row_rec_loading || !g.row_rec_loaded) {
+        gfx_text_center(CW / 2, 100, "LOADING...", PAL.white, 2);
+        return;
+    }
+    row_hdr_t *h = &g.row_rec_hdr;
+    char b[48], t[16];
+    row_fmt_clock(t, sizeof t, (float)h->duration_ms / 1000.0f);
+    snprintf(b, sizeof b, "%s  %s  %.0f M", h->name[0] ? h->name : "ROW", t, (double)h->distance_m);
+    gfx_text(6, 3, b, PAL.white, 1);
+    snprintf(b, sizeof b, "AVG %.1f  MAX %.1f SPM", (double)h->avg_spm, (double)h->max_spm);
+    gfx_text(6, 16, b, PAL.text, 0);
+    snprintf(b, sizeof b, "%.1f M/S", (double)h->max_speed_ms);
+    gfx_text_right(CW - 6, 3, b, PAL.cyan, 1);
+    static const char *pages[4] = {"TRACK", "STROKE RATE", "SPEED", "FORCE"};
+    snprintf(b, sizeof b, "%s %d/4", pages[g.row_rec_page & 3], (g.row_rec_page & 3) + 1);
+    gfx_text_right(CW - 6, 16, b, PAL.dim, 0);
+
+    if (g.row_rec_page == 0) {
+        int mx = 8, my = 30, mw = CW - 16, mh = CH - 30 - 30;
+        gfx_fill(mx, my, mw, mh, PAL.mapbg);
+        gfx_rect(mx, my, mw, mh, PAL.mapborder);
+        if (g.row_view_n > 1) {
+            float minx = 1e9f, maxx = -1e9f, miny = 1e9f, maxy = -1e9f;
+            for (int i = 0; i < g.row_view_n; i++) {
+                if (g.row_view_pts[i].x < minx) minx = g.row_view_pts[i].x;
+                if (g.row_view_pts[i].x > maxx) maxx = g.row_view_pts[i].x;
+                if (g.row_view_pts[i].y < miny) miny = g.row_view_pts[i].y;
+                if (g.row_view_pts[i].y > maxy) maxy = g.row_view_pts[i].y;
+            }
+            float spanx = maxx - minx, spany = maxy - miny;
+            if (spanx < 10.0f) spanx = 10.0f;
+            if (spany < 10.0f) spany = 10.0f;
+            float s = (float)(mw - 16) / spanx;
+            float sy = (float)(mh - 16) / spany;
+            if (sy < s) s = sy;
+            float ox = (float)mx + ((float)mw - spanx * s) / 2.0f - minx * s;
+            float oy = (float)my + (float)mh - ((float)mh - spany * s) / 2.0f + miny * s;
+            int px = 0, py = 0;
+            for (int i = 0; i < g.row_view_n; i++) {
+                int x = (int)lroundf(ox + g.row_view_pts[i].x * s);
+                int y = (int)lroundf(oy - g.row_view_pts[i].y * s);
+                if (i > 0) gfx_line(px, py, x, y, PAL.gpstrace);
+                px = x; py = y;
+            }
+            gfx_fill(px - 2, py - 2, 5, 5, PAL.red);
+        } else {
+            gfx_text_center(mx + mw / 2, my + mh / 2 - 4,
+                            h->has_gps ? "NO TRACK" : "NO GPS TRACK", PAL.dim, 1);
+        }
+    } else if (g.row_rec_page == 1) {
+        int vmax = 40;
+        for (int i = 0; i < g.row_view_n2; i++) if (g.row_view_spm[i] > vmax) vmax = g.row_view_spm[i];
+        row_rec_draw_series(g.row_view_spm, g.row_view_n2, PAL.cyan, vmax, "SPM", false);
+    } else if (g.row_rec_page == 2) {
+        int vmax = 300;
+        for (int i = 0; i < g.row_view_n2; i++) if (g.row_view_spd[i] > vmax) vmax = g.row_view_spd[i];
+        row_rec_draw_series(g.row_view_spd, g.row_view_n2, PAL.gold, vmax, "CM/S", false);
+    } else {
+        int gx0 = 8, gy0 = 60, gw = CW - 16, gh = 100;
+        gfx_fill(gx0, gy0, gw, gh, PAL.mapbg);
+        gfx_rect(gx0, gy0, gw, gh, PAL.mapborder);
+        for (int i = 1; i < 4; i++) gfx_hline(gx0 + 1, gy0 + gh * i / 4, gw - 2, PAL.mapgrid);
+        if (g.row_view_curve_n > 0) {
+            uint16_t cols[6] = {
+                PAL.cyan, PAL.green, PAL.yellow, PAL.orange, PAL.purple, PAL.white
+            };
+            for (int c = 0; c < g.row_view_curve_n; c++) {
+                int px = 0, py = 0;
+                for (int i = 0; i < (int)ROW_CURVE_PTS; i++) {
+                    int x = gx0 + 4 + (gw - 8) * i / ((int)ROW_CURVE_PTS - 1);
+                    int y = gy0 + gh - 4 - (gh - 8) * g.row_view_curves[c][i] / 100;
+                    if (i > 0) gfx_line(px, py, x, y, cols[c]);
+                    px = x; py = y;
+                }
+            }
+            char bb[32];
+            snprintf(bb, sizeof bb, "%s %d  %d TOTAL",
+                     i18n_tr("LAST STROKE"), g.row_view_curve_n, g.row_view_strokes);
+            gfx_text(gx0 + 4, gy0 + 3, bb, PAL.dim, 0);
+        } else {
+            gfx_text_center(gx0 + gw / 2, gy0 + gh / 2 - 4, "NO STROKE DATA", PAL.dim, 1);
+        }
+    }
+    hint_c("L/R PAGE - BACK", HINT_Y);
+}
+
+/* ================= 对外接口 ================= */
+void row_ui_init(void) {
+    g.row_rec_n = row_store_count();
+    if (!g.row_view_pts) {
+        g.row_view_pts = (pt_t *)heap_caps_malloc(sizeof(pt_t) * ROW_VIEW_PTS,
+                                                   MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    }
+    if (!g.row_view_spm) {
+        g.row_view_spm = (uint16_t *)heap_caps_malloc(sizeof(uint16_t) * ROW_VIEW_SERIES,
+                                                      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        g.row_view_spd = (uint16_t *)heap_caps_malloc(sizeof(uint16_t) * ROW_VIEW_SERIES,
+                                                      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    }
+    row_reset();
+}
+
+void row_ui_enter(scid_t id) {
+    switch (id) {
+    case SC_SPORTS_MENU: g.sel = 0; break;
+    case SC_ROWING_MENU:
+        g.sel = 0;
+        g.row_rec_n = row_store_count();
+        break;
+    case SC_ROWING_TRAIN:
+        g.row_panel = 0;
+        if (g.row_state != 1) row_reset();
+        break;
+    case SC_ROWING_RECORDS:
+        g.row_rec_n = row_store_count();
+        g.row_rec_sel = 0;
+        break;
+    case SC_ROWING_RECORD_DETAIL:
+        g.row_rec_page = 0;
+        g.row_rec_loading = true;
+        g.row_rec_loaded = false;
+        break;
+    default: break;
+    }
+}
+
+void row_ui_update(float dt) {
+    switch (g.cur) {
+    case SC_ROWING_TRAIN:
+        row_update(dt);
+        break;
+    case SC_ROWING_RECORD_DETAIL:
+        if (g.row_rec_loading && g.screenT >= 0.10f) {
+            g.row_rec_loading = false;
+            row_rec_load();
+        }
+        break;
+    default: break;
+    }
+}
+
+void row_ui_render(void) {
+    switch (g.cur) {
+    case SC_SPORTS_MENU: render_sports_menu(); break;
+    case SC_ROWING_MENU: render_rowing_menu(); break;
+    case SC_ROWING_TRAIN: render_rowing_train(); break;
+    case SC_ROWING_RECORDS: render_rowing_records(); break;
+    case SC_ROWING_RECORD_DETAIL: render_rowing_record_detail(); break;
+    default: break;
+    }
+}
+
+bool row_ui_handle(const event_t *ev) {
+    int d = nav_dir(ev), lr = lr_dir(ev);
+    switch (g.cur) {
+    case SC_SPORTS_MENU:
+        if (ev->type != EV_PRESS && !d && !lr) return true;
+        if (d) { g.sel = (g.sel + d + 2) % 2; return true; }
+        if (lr) { g.sel = (g.sel + lr + 2) % 2; return true; }
+        if (ev->button == BTN_PUSH) {
+            if (g.sel == 0) app_go(SC_ROWING_MENU, 1);
+            else app_go(SC_RACE_MENU, 1);
+        } else if (ev->button == BTN_BACK) app_back();
+        return true;
+
+    case SC_ROWING_MENU:
+        if (d) { g.sel = (g.sel + d + 2) % 2; return true; }
+        if (ev->type != EV_PRESS) return true;
+        if (ev->button == BTN_PUSH) {
+            if (g.sel == 0) app_go(SC_ROWING_TRAIN, 1);
+            else app_go(SC_ROWING_RECORDS, 1);
+        } else if (ev->button == BTN_BACK) app_back();
+        return true;
+
+    case SC_ROWING_TRAIN:
+        if (ev->type == EV_PRESS && (ev->button == BTN_LEFT || ev->button == BTN_RIGHT)) {
+            g.row_panel = (g.row_panel + (ev->button == BTN_LEFT ? -1 : 1) + 4) % 4;
+            return true;
+        }
+        if (ev->type != EV_PRESS) return true;
+        if (ev->button == BTN_PUSH) {
+            if (g.row_state == 0) {
+                if (gps_get()->fix_type >= 2) row_begin(true);
+                else app_push_confirm("NO 3D FIX\nRECORD WITHOUT GPS TRACK?", "NO GPS", "WAIT",
+                                      cb_row_start_nogps, cb_row_start_stay);
+            }
+            /* 记录中：PUSH 短按不结束（长按由 row_update 处理） */
+        } else if (ev->button == BTN_BACK) {
+            if (g.row_state == 1) row_finish_prompt();
+            else app_back();
+        }
+        return true;
+
+    case SC_ROWING_RECORDS:
+        if (d && g.row_rec_n) { g.row_rec_sel = (g.row_rec_sel + d + g.row_rec_n) % g.row_rec_n; return true; }
+        if (lr && g.row_rec_n) { g.row_rec_sel = (g.row_rec_sel + lr + g.row_rec_n) % g.row_rec_n; return true; }
+        if (ev->type != EV_PRESS) return true;
+        if (ev->button == BTN_PUSH && g.row_rec_n) {
+            g.row_rec_idx = g.row_rec_sel;
+            app_go(SC_ROWING_RECORD_DETAIL, 1);
+        } else if (ev->button == BTN_BACK) app_back();
+        return true;
+
+    case SC_ROWING_RECORD_DETAIL:
+        if (lr) { g.row_rec_page = (g.row_rec_page + lr + 4) % 4; return true; }
+        if (ev->type != EV_PRESS) return true;
+        if (ev->button == BTN_BACK) app_back();
+        else if (ev->button == BTN_UP || ev->button == BTN_DOWN) {
+            /* UP/DOWN 切换到上/下一条记录 */
+            if (g.row_rec_n > 1) {
+                g.row_rec_idx = (g.row_rec_idx + (ev->button == BTN_DOWN ? 1 : -1) + g.row_rec_n) % g.row_rec_n;
+                g.row_rec_loading = true;
+                g.row_rec_loaded = false;
+            }
+        }
+        return true;
+
+    default:
+        return false;
+    }
+}
+
+void row_ui_chrome(char *status, int cap, uint16_t *color) {
+    switch (g.cur) {
+    case SC_SPORTS_MENU:
+        snprintf(status, (size_t)cap, i18n_is_zh() ? "运动菜单" : "SPORTS MENU");
+        break;
+    case SC_ROWING_MENU:
+        snprintf(status, (size_t)cap, i18n_is_zh() ? "赛艇菜单" : "ROWING MENU");
+        break;
+    case SC_ROWING_TRAIN: {
+        char t[16];
+        row_fmt_clock(t, sizeof t, g.row_time);
+        snprintf(status, (size_t)cap, "%s %d/4  %s  %d SPM  %.0f M",
+                 g.row_state == 1 ? "REC" : "READY", g.row_panel + 1, t,
+                 (int)(g.row_spm + 0.5f), (double)g.row_dist);
+        *color = g.row_state == 1 ? PAL.yellow : PAL.cyan;
+        break;
+    }
+    case SC_ROWING_RECORDS:
+        snprintf(status, (size_t)cap, i18n_is_zh() ? "训练记录 - %d" : "TRAINING RECORDS - %d",
+                 g.row_rec_n);
+        break;
+    case SC_ROWING_RECORD_DETAIL:
+        snprintf(status, (size_t)cap, i18n_is_zh() ? "训练详情" : "TRAINING DETAIL");
+        break;
+    default: break;
+    }
+}
+
+/* LED 出力条：力越大点亮越多；颜色由低到高 青→绿→黄 */
+bool row_ui_leds(void) {
+    if (g.cur != SC_ROWING_TRAIN) return false;
+    int lit = (int)(g.row_force_pct * LED_COUNT / 100.0f + 0.5f);
+    if (lit > LED_COUNT) lit = LED_COUNT;
+    for (int i = 0; i < LED_COUNT; i++) {
+        if (i >= lit) { ws2812_set(i, 0, 0, 0); continue; }
+        if (i < 4) ws2812_set(i, 0, 220, 255);
+        else if (i < 7) ws2812_set(i, 0, 255, 60);
+        else ws2812_set(i, 255, 220, 0);
+    }
+    return true;
+}

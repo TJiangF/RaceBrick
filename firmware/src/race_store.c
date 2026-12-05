@@ -17,7 +17,8 @@ static const char *TAG = "racestore";
 #define RAW_MAGIC       0x4B505352u  /* 'RSPK' packed-store superblock */
 #define RAW_VERSION     1
 #define RAW_HDR_SIZE    4096u
-#define RAW_AREA_END    (RACE_BASE + RACE_AREA_SIZE)
+#define RAW_AREA_END    (RACE_BASE + RACE_AREA_SIZE)     /* 读/校验 */
+#define RAW_WRITE_END   (RACE_BASE + RACE_WRITE_SIZE)    /* 写上限 */
 #define RAW_REC_BASE    (RACE_BASE + RAW_HDR_SIZE)
 #define RAW_MAX_RECORDS 512
 
@@ -504,6 +505,11 @@ uint32_t race_store_used_bytes(void) {
     return s_used_end - RACE_BASE;
 }
 
+uint32_t race_store_used_end(void) {
+    raw_init();
+    return s_used_end;
+}
+
 int race_store_capacity(void) {
     return RAW_MAX_RECORDS;
 }
@@ -524,8 +530,8 @@ bool race_store_begin(int track_slot, const char *track_name, int mode,
     }
     uint32_t off = s_used_end;
     if (off < RAW_REC_BASE) off = RAW_REC_BASE;
-    if (off + RAW_HDR_SIZE > RAW_AREA_END) {
-        ESP_LOGW(TAG, "raw area full");
+    if (off + RAW_HDR_SIZE > RAW_WRITE_END) {
+        ESP_LOGW(TAG, "raw area full (write limit 0x%06X)", (unsigned)RAW_WRITE_END);
         return false;
     }
     s_hdr_cache_slot = -1;
@@ -576,7 +582,7 @@ void race_store_sample(double lat, double lon, float speed_kmh, int lap, bool fi
         s_start_us = fix_time_us;
         s_start_valid = true;
     }
-    if (s_data + (uint64_t)(s_hdr.sample_count + 1) * RACE_SAMPLE_V2_SIZE > RAW_AREA_END) {
+    if (s_data + (uint64_t)(s_hdr.sample_count + 1) * RACE_SAMPLE_V2_SIZE > RAW_WRITE_END) {
         ESP_LOGW(TAG, "raw area full at %u samples", s_hdr.sample_count);
         return;
     }
