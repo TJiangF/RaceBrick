@@ -1,4 +1,8 @@
-/* rowsim.c — 赛艇船体运动模拟器（台架自测用，见 rowsim.h） */
+/* rowsim.c — 赛艇船体运动模拟器（台架自测用，见 rowsim.h）。
+ * 正常固件不编译（需要 -DROW_DEBUG）。 */
+#ifndef ROW_DEBUG
+typedef int rowsim_unused_t;
+#else
 #include "rowsim.h"
 #include <math.h>
 #include <string.h>
@@ -109,3 +113,5 @@ void rowsim_step(rowsim_t *s, float dt, float out_a[3], float *out_speed) {
         out_a[2] = s->cy * s->sp * wx + s->sy * s->sp * wy + s->cp * wz + gz;
     }
 }
+
+#endif /* ROW_DEBUG */

@@ -1,7 +1,9 @@
 /* rowing.c — 赛艇 IMU 采集任务（MPU6050 @100Hz） */
 #include "rowing.h"
 #include "stroke.h"
+#ifdef ROW_DEBUG
 #include "rowsim.h"
+#endif
 #include "mpu6050.h"
 #include "esp_timer.h"
 #include "esp_log.h"
@@ -17,7 +19,9 @@ static const char *TAG = "rowing";
 #define ROWING_TASK_PRIO  4
 
 static stroke_t s_st;
+#ifdef ROW_DEBUG
 static rowsim_t s_sim;
+#endif
 static SemaphoreHandle_t s_lock;
 static rowing_live_t s_live;
 static bool s_started;
@@ -52,6 +56,7 @@ static void rowing_task(void *arg) {
     for (;;) {
         float ax = 0, ay = 0, az = 0, gx = 0, gy = 0, gz = 0, tp = 0;
         bool ok = false, sim = false;
+#ifdef ROW_DEBUG
         if (xSemaphoreTake(s_lock, portMAX_DELAY)) {
             if (s_sim.on) {                       /* 台架自测：合成信号已是 m/s² */
                 float a[3];
@@ -61,6 +66,7 @@ static void rowing_task(void *arg) {
             }
             xSemaphoreGive(s_lock);
         }
+#endif
         if (!ok) ok = mpu6050_read(&ax, &ay, &az, &gx, &gy, &gz, &tp);
         if (ok) {
             bool done = sim ? stroke_feed(&s_st, ax, ay, az)
@@ -143,6 +149,7 @@ void rowing_feed_gps_speed(float v_ms) {
     }
 }
 
+#ifdef ROW_DEBUG
 /* ---------- 台架自测：合成信号 ---------- */
 void rowing_sim_enable(bool on, float spm, float drive_ratio, float mount_yaw_deg) {
     if (!s_started || !s_lock) return;
@@ -171,3 +178,4 @@ void rowing_sim_enable(bool on, float spm, float drive_ratio, float mount_yaw_de
 bool rowing_sim_active(void) { return s_sim.on; }
 
 float rowing_sim_speed(void) { return s_sim.on ? s_sim.speed : 0.0f; }
+#endif /* ROW_DEBUG */

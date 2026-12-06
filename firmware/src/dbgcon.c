@@ -1,4 +1,8 @@
-/* dbgcon.c — 串口命令台（UART0），用于台架自测与现场排查 */
+/* dbgcon.c — 串口命令台（UART0），仅台架自测用。
+ * 正常固件不编译（需要 -DROW_DEBUG，见 platformio.ini 的 debug 环境）。 */
+#ifndef ROW_DEBUG
+typedef int dbgcon_unused_t;
+#else
 #include "dbgcon.h"
 #include "app.h"
 #include "rowing.h"
@@ -256,3 +260,5 @@ void dbgcon_poll(void) {
         }
     }
 }
+
+#endif /* ROW_DEBUG */
