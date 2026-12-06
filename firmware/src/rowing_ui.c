@@ -41,8 +41,6 @@
 #define ROW_TRACK_MIN_M   2.0f          /* 轨迹点最小间距 */
 #define ROW_VIEW_PTS      1200          /* 详情页轨迹点数上限 */
 #define ROW_VIEW_SERIES   600           /* 详情页曲线点数上限 */
-#define ROW_DEV_GAIN      3.0f          /* 方向页角度放大倍数 */
-#define ROW_DEV_MAX       (30.0f * (float)M_PI / 180.0f)
 
 static const char *TAG = "rowui";
 
@@ -490,62 +488,169 @@ static void row_fmt_clock(char *out, int cap, float t) {
     snprintf(out, (size_t)cap, "%02d:%02d", tt / 60, tt % 60);
 }
 
-/* 俯视船形（船头朝上），rot = 视觉旋转（右为正） */
-static void row_draw_boat(int cx, int cy, int len, float rot, uint16_t hull, uint16_t edge) {
-    float c = cosf(rot), s = sinf(rot);
-    /* 船体：细长纺锤，局部坐标 (x 横向, y 纵向，-y 为船头) */
-    const int n = 14;
-    int xs[32], ys[32];
-    for (int i = 0; i < n; i++) {
-        float t = (float)i / (float)(n - 1);
-        float y = -len * 0.5f + t * (float)len;
-        float w = (float)len * 0.085f * powf(4.0f * t * (1.0f - t), 0.55f);
-        float lx = -w, ly = y;
-        xs[i] = cx + (int)lroundf(lx * c - ly * s);
-        ys[i] = cy + (int)lroundf(lx * s + ly * c);
+/* ---------- 方向页：POV 透视船体 ----------
+ * 相机在桨手眼睛位置（略靠后 0.55m，让桨架和桨进得了画面），沿"过去 10m
+ * 参考方向"看；船体按偏差旋转，所以船尾尖会在画面上左右摆。
+ * 偏差 ×3 放大；POV 下 30° 会把桨甩出画面，所以封顶 20°。 */
+#define POV_CX     160
+#define POV_HZ     74
+#define POV_FOC    105.0f
+#define POV_CAMX  (-0.55f)
+#define POV_DECK  (-0.72f)
+#define POV_WATER (-0.95f)
+#define POV_GAIN   3.0f
+#define POV_MAXROT (20.0f * (float)M_PI / 180.0f)
+#define POV_HN     14
+
+typedef struct { float x, y, z; } p3_t;
+
+static void pov_proj(const p3_t *p, float yaw, int *sx, int *sy) {
+    float c = cosf(yaw), s = sinf(yaw);
+    float bx = p->x - POV_CAMX;
+    float wx = bx * c - p->y * s, wy = bx * s + p->y * c;
+    if (wx < 0.12f) wx = 0.12f;              /* 裁掉相机后方 */
+    *sx = POV_CX + (int)lroundf(POV_FOC * wy / wx);
+    *sy = POV_HZ - (int)lroundf(POV_FOC * p->z / wx);
+}
+static void pov_line(const p3_t *a, const p3_t *b, float yaw, uint16_t c) {
+    int x0, y0, x1, y1;
+    pov_proj(a, yaw, &x0, &y0); pov_proj(b, yaw, &x1, &y1);
+    gfx_line(x0, y0, x1, y1, c);
+}
+static void pov_thick(const p3_t *a, const p3_t *b, float yaw, uint16_t c, int w) {
+    int x0, y0, x1, y1;
+    pov_proj(a, yaw, &x0, &y0); pov_proj(b, yaw, &x1, &y1);
+    for (int k = -w / 2; k <= w / 2; k++) {
+        gfx_line(x0 + k, y0, x1 + k, y1, c);
+        gfx_line(x0, y0 + k, x1, y1 + k, c);
     }
-    for (int i = n - 1; i >= 0; i--) {
-        float t = (float)i / (float)(n - 1);
-        float y = -len * 0.5f + t * (float)len;
-        float w = (float)len * 0.085f * powf(4.0f * t * (1.0f - t), 0.55f);
-        float lx = w, ly = y;
-        xs[2 * n - 1 - i] = cx + (int)lroundf(lx * c - ly * s);
-        ys[2 * n - 1 - i] = cy + (int)lroundf(lx * s + ly * c);
+}
+static void pov_poly(const p3_t *pts, int n, float yaw, uint16_t c) {
+    int xs[40], ys[40];
+    if (n > 40) n = 40;
+    for (int i = 0; i < n; i++) pov_proj(&pts[i], yaw, &xs[i], &ys[i]);
+    gfx_poly_fill(xs, ys, n, c);
+}
+static float pov_hull_w(float x) {
+    if (x <= 0.10f) return 0.42f;
+    float t = (x - 0.10f) / 2.80f;
+    if (t > 1.0f) t = 1.0f;
+    return 0.42f * (1.0f - powf(t, 1.5f));
+}
+static void pov_hull_pts(p3_t *gl, p3_t *gr, p3_t *wl, p3_t *wr) {
+    for (int i = 0; i < POV_HN; i++) {
+        float x = 0.10f + 2.80f * (float)i / (float)(POV_HN - 1);
+        float w = pov_hull_w(x);
+        gl[i] = (p3_t){x, -w, POV_DECK};
+        gr[i] = (p3_t){x,  w, POV_DECK};
+        wl[i] = (p3_t){x, -w * 0.90f, POV_WATER};
+        wr[i] = (p3_t){x,  w * 0.90f, POV_WATER};
     }
-    gfx_poly_fill(xs, ys, 2 * n, hull);
-    for (int i = 0; i < 2 * n; i++) {
-        int j = (i + 1) % (2 * n);
-        gfx_line(xs[i], ys[i], xs[j], ys[j], edge);
+}
+/* 水面/船体配色跟随主题 */
+static void pov_colors(uint16_t *water, uint16_t *water2, uint16_t *grid,
+                       uint16_t *cockpit, uint16_t *deck, uint16_t *hullside,
+                       uint16_t *gunwale) {
+    if (theme_is_light()) {
+        *water    = RGB565(0xd8, 0xe6, 0xf2);
+        *water2   = RGB565(0xc4, 0xda, 0xec);
+        *grid     = RGB565(0xb6, 0xcc, 0xe0);
+        *cockpit  = RGB565(0x3a, 0x42, 0x50);
+        *deck     = RGB565(0xf2, 0xf4, 0xf7);
+        *hullside = RGB565(0xc2, 0xca, 0xd6);
+        *gunwale  = RGB565(0x2b, 0x32, 0x3c);
+    } else {
+        *water    = RGB565(0x0f, 0x1e, 0x2a);
+        *water2   = RGB565(0x18, 0x2e, 0x40);
+        *grid     = RGB565(0x1b, 0x2a, 0x38);
+        *cockpit  = RGB565(0x16, 0x18, 0x1e);
+        *deck     = RGB565(0x5a, 0x66, 0x78);
+        *hullside = RGB565(0x36, 0x3e, 0x4c);
+        *gunwale  = RGB565(0xa8, 0xb2, 0xc2);
     }
-    /* 桨：从中部向两侧斜后方 */
+}
+static void row_pov_water(float yaw, uint16_t water, uint16_t water2, uint16_t grid) {
+    gfx_fill(0, POV_HZ + 1, CW, 200 - POV_HZ, water);
+    gfx_fill(0, POV_HZ + 1, CW, 10, water2);           /* 远处亮一点 */
+    static const float ds[] = {1.2f, 1.8f, 2.8f, 4.4f, 7.0f};
+    for (unsigned i = 0; i < sizeof(ds) / sizeof(ds[0]); i++) {
+        int y = POV_HZ - (int)lroundf(POV_FOC * POV_WATER / ds[i]);
+        if (y < 199) gfx_hline(0, y, CW, grid);
+    }
+    int vx = POV_CX + (int)lroundf(POV_FOC * tanf(yaw));
+    for (int k = -6; k <= 6; k++) gfx_line(POV_CX + k * 48, 199, vx + k * 4, POV_HZ + 2, grid);
+    gfx_hline(0, POV_HZ, CW, PAL.line);
+}
+static void row_pov_oars(float yaw, uint16_t gunwale, uint16_t oar) {
     for (int sg = -1; sg <= 1; sg += 2) {
-        float x0 = sg * (float)len * 0.07f, y0 = 0.0f;
-        float x1 = sg * (float)len * 0.42f, y1 = (float)len * 0.20f;
-        int ax = cx + (int)lroundf(x0 * c - y0 * s), ay = cy + (int)lroundf(x0 * s + y0 * c);
-        int bx = cx + (int)lroundf(x1 * c - y1 * s), by = cy + (int)lroundf(x1 * s + y1 * c);
-        gfx_line(ax, ay, bx, by, PAL.cyan);
-        /* 桨叶 */
-        int px[4], py[4];
-        float bx2 = x1 + sg * (float)len * 0.08f, by2 = y1 + (float)len * 0.06f;
-        float nx = -(y1 - y0), ny = (x1 - x0);
-        float nl = sqrtf(nx * nx + ny * ny);
-        if (nl > 1e-3f) { nx /= nl; ny /= nl; }
-        float pts[4][2] = {
-            { x1 - nx * 2.0f, y1 - ny * 2.0f },
-            { x1 + nx * 2.0f, y1 + ny * 2.0f },
-            { bx2 + nx * 3.0f, by2 + ny * 3.0f },
-            { bx2 - nx * 3.0f, by2 - ny * 3.0f },
-        };
-        for (int k = 0; k < 4; k++) {
-            px[k] = cx + (int)lroundf(pts[k][0] * c - pts[k][1] * s);
-            py[k] = cy + (int)lroundf(pts[k][0] * s + pts[k][1] * c);
-        }
-        gfx_poly_fill(px, py, 4, PAL.cyan);
+        p3_t lock = {0.55f, sg * 0.95f, -0.42f};
+        p3_t tip  = {0.75f, sg * 1.75f, -0.88f};
+        p3_t g1 = {0.75f, sg * pov_hull_w(0.75f), POV_DECK};
+        p3_t g2 = {0.35f, sg * pov_hull_w(0.35f), POV_DECK};
+        pov_line(&g1, &lock, yaw, gunwale);            /* 桨架：三角形两根支撑 */
+        pov_line(&g2, &lock, yaw, gunwale);
+        pov_thick(&lock, &tip, yaw, oar, 2);           /* 桨杆 */
+        p3_t q[4] = { {0.68f, sg * 1.55f, -0.80f}, {0.84f, sg * 1.66f, -0.86f},
+                      {0.80f, sg * 1.92f, -0.92f}, {0.64f, sg * 1.80f, -0.86f} };
+        pov_poly(q, 4, yaw, oar);                      /* 桨叶 */
+        int lx, ly;
+        pov_proj(&lock, yaw, &lx, &ly);
+        gfx_disc(lx, ly, 2, PAL.white);                /* 桨架销 */
     }
-    /* 桨手 */
-    gfx_disc(cx + (int)lroundf(0.0f * c - (-(float)len * 0.05f) * s),
-             cy + (int)lroundf(0.0f * s + (-(float)len * 0.05f) * c),
-             (int)(len * 0.045f) + 1, PAL.red);
+}
+static void row_pov_hull(float yaw, uint16_t cockpit, uint16_t deck,
+                         uint16_t hullside, uint16_t gunwale) {
+    p3_t gl[POV_HN], gr[POV_HN], wl[POV_HN], wr[POV_HN], t[2 * POV_HN];
+    pov_hull_pts(gl, gr, wl, wr);
+    for (int i = 0; i < POV_HN; i++) { t[i] = gl[i]; t[2 * POV_HN - 1 - i] = wl[i]; }
+    pov_poly(t, 2 * POV_HN, yaw, hullside);
+    for (int i = 0; i < POV_HN; i++) { t[i] = gr[i]; t[2 * POV_HN - 1 - i] = wr[i]; }
+    pov_poly(t, 2 * POV_HN, yaw, hullside);
+    /* 尾甲板（远端）浅色，座舱（近端 0.6m）深色 */
+    int nc = 0;
+    while (nc < POV_HN && (0.10f + 2.80f * nc / (POV_HN - 1)) < 0.6f) nc++;
+    p3_t dk[2 * POV_HN];
+    int md = 0;
+    for (int i = nc - 1; i < POV_HN; i++) dk[md++] = gl[i];
+    for (int i = POV_HN - 1; i >= nc - 1; i--) dk[md++] = gr[i];
+    pov_poly(dk, md, yaw, deck);
+    p3_t ck[2 * POV_HN];
+    int mc = 0;
+    for (int i = 0; i < nc; i++) ck[mc++] = gl[i];
+    for (int i = nc - 1; i >= 0; i--) ck[mc++] = gr[i];
+    pov_poly(ck, mc, yaw, cockpit);
+    for (int i = 0; i < POV_HN - 1; i++) {
+        pov_thick(&gl[i], &gl[i + 1], yaw, gunwale, 2);
+        pov_thick(&gr[i], &gr[i + 1], yaw, gunwale, 2);
+    }
+    pov_line(&gl[POV_HN - 1], &gr[POV_HN - 1], yaw, gunwale);
+    pov_line(&gl[nc - 1], &gr[nc - 1], yaw, PAL.line);  /* 座舱与甲板分界 */
+}
+
+static void row_panel_direction(void) {
+    char b[32];
+    gfx_text(6, 4, "DIRECTION", PAL.dim, 1);
+    snprintf(b, sizeof b, "%.1f M/S", (double)g.row_speed);
+    gfx_text_right(240, 4, b, PAL.white, 1);   /* 右上角留给电池/WiFi 图标 */
+
+    float dev = g.row_dev_ok ? g.row_dev_s : 0.0f;
+    float yaw = -dev * POV_GAIN;
+    if (yaw > POV_MAXROT) yaw = POV_MAXROT;
+    if (yaw < -POV_MAXROT) yaw = -POV_MAXROT;
+
+    uint16_t water, water2, grid, cockpit, deck, hullside, gunwale;
+    pov_colors(&water, &water2, &grid, &cockpit, &deck, &hullside, &gunwale);
+    row_pov_water(yaw, water, water2, grid);
+    for (int y = POV_HZ + 4; y < 198; y += 6) gfx_vline(POV_CX, y, 3, PAL.dim);  /* 参考方向 */
+    row_pov_hull(yaw, cockpit, deck, hullside, gunwale);
+    row_pov_oars(yaw, gunwale, PAL.cyan);
+
+    gfx_text(8, 100, "L", PAL.text, 2);
+    gfx_text_right(312, 100, "R", PAL.text, 2);
+    float deg = dev * 180.0f / (float)M_PI;
+    snprintf(b, sizeof b, "%+.1f DEG", (double)(-deg));
+    gfx_text_center(POV_CX, 204, b, fabsf(dev) < 0.035f ? PAL.green : PAL.orange, 2);
+    gfx_text_center(POV_CX, 222, "VS LAST 10 M  X3", PAL.dim, 1);
 }
 
 static void row_panel_track(void) {
@@ -611,47 +716,6 @@ static void row_panel_track(void) {
     char d[24];
     snprintf(d, sizeof d, "%.0f M", (double)g.row_dist);
     gfx_text(mx + 6, my + 6 + (g.row_gps ? 0 : 12), d, PAL.white, 0);
-}
-
-static void row_panel_direction(void) {
-    gfx_text(6, 3, "DIRECTION", PAL.dim, 1);
-    char b[32];
-    snprintf(b, sizeof b, "%.1f M/S", (double)g.row_speed);
-    gfx_text_right(CW - 6, 3, b, PAL.white, 1);
-    int cx = CW / 2, cy = CH / 2 - 4;
-    /* 连续刻度弧 + 加粗刻度线：±30° */
-    for (int a = -30; a <= 30; a++) {
-        float r = (float)a * (float)M_PI / 180.0f;
-        int rr = 92;
-        gfx_fill(cx + (int)(sinf(r) * rr) - 1, cy - (int)(cosf(r) * rr) - 1, 3, 3, PAL.line2);
-    }
-    for (int a = -30; a <= 30; a += 10) {
-        float r = (float)a * (float)M_PI / 180.0f;
-        int r0 = 88, r1 = (a == 0) ? 108 : 100;
-        uint16_t col = (a == 0) ? PAL.white : PAL.text;
-        /* 3px 粗线：沿 x / y 两个方向各偏 1px */
-        for (int k = -1; k <= 1; k++) {
-            gfx_line(cx + (int)(sinf(r) * r0) + k, cy - (int)(cosf(r) * r0),
-                     cx + (int)(sinf(r) * r1) + k, cy - (int)(cosf(r) * r1), col);
-            gfx_line(cx + (int)(sinf(r) * r0), cy - (int)(cosf(r) * r0) + k,
-                     cx + (int)(sinf(r) * r1), cy - (int)(cosf(r) * r1) + k, col);
-        }
-    }
-    gfx_text_center(cx, cy - 122, "0", PAL.white, 1);
-    gfx_text(cx - 116, cy - 60, "L", PAL.text, 1);
-    gfx_text(cx + 108, cy - 60, "R", PAL.text, 1);
-    float dev = g.row_dev_ok ? g.row_dev_s : 0.0f;
-    /* + 偏差 = 偏左 → 船头向左转（视觉上为负旋转） */
-    float rot = -dev * ROW_DEV_GAIN;
-    if (rot > ROW_DEV_MAX) rot = ROW_DEV_MAX;
-    if (rot < -ROW_DEV_MAX) rot = -ROW_DEV_MAX;
-    uint16_t hull = fabsf(dev) < 0.035f ? PAL.white : (fabsf(dev) < 0.14f ? PAL.yellow : PAL.red);
-    row_draw_boat(cx, cy + 10, 120, rot, hull, PAL.line2);
-    float deg = dev * 180.0f / (float)M_PI;
-    snprintf(b, sizeof b, "%+.1f DEG", (double)(-deg));
-    gfx_text_center(cx, CH - 46, b, fabsf(dev) < 0.035f ? PAL.green : PAL.orange, 1);
-    snprintf(b, sizeof b, "%s  x%.0f", i18n_tr("VS LAST 10 M"), (double)ROW_DEV_GAIN);
-    gfx_text_center(cx, CH - 32, b, PAL.dim, 0);
 }
 
 static void row_panel_data(void) {
@@ -1134,16 +1198,37 @@ void row_ui_chrome(char *status, int cap, uint16_t *color) {
     }
 }
 
-/* LED 出力条：力越大点亮越多；颜色由低到高 青→绿→黄 */
+/* 训练页 LED（10 颗，index 0 = 最左）：
+ *   轨迹/方向/数据页 → 左右偏差指示：|偏差| ≤ 1° 全白；偏左点亮左侧 5 颗红灯、
+ *                      偏右点亮右侧 5 颗绿灯，每超过 1° 多点亮 1 颗（最多 5 颗）
+ *   出力页          → 实时出力条：力越大点亮越多（青→绿→黄） */
 bool row_ui_leds(void) {
     if (g.cur != SC_ROWING_TRAIN) return false;
-    int lit = (int)(g.row_force_pct * LED_COUNT / 100.0f + 0.5f);
-    if (lit > LED_COUNT) lit = LED_COUNT;
+    if (g.row_state != 1) return false;              /* 待命不亮 */
+    if (g.row_panel == 3) {                          /* 出力页：出力条 */
+        int lit = (int)(g.row_force_pct * LED_COUNT / 100.0f + 0.5f);
+        if (lit > LED_COUNT) lit = LED_COUNT;
+        for (int i = 0; i < LED_COUNT; i++) {
+            if (i >= lit) ws2812_set(i, 0, 0, 0);
+            else if (i < 4) ws2812_set(i, 0, 220, 255);
+            else if (i < 7) ws2812_set(i, 0, 255, 60);
+            else ws2812_set(i, 255, 220, 0);
+        }
+        return true;
+    }
+    float deg = fabsf(g.row_dev_ok ? g.row_dev_s : 0.0f) * 180.0f / (float)M_PI;
+    if (deg <= 1.0f) {                               /* 1° 以内：全部白色 */
+        for (int i = 0; i < LED_COUNT; i++) ws2812_set(i, 255, 255, 255);
+        return true;
+    }
+    int n = (int)deg;                                /* 1.x° → 1 盏，2.x° → 2 盏 … */
+    if (n > LED_COUNT / 2) n = LED_COUNT / 2;
+    bool left = g.row_dev_s > 0.0f;                  /* + = 偏左 */
     for (int i = 0; i < LED_COUNT; i++) {
-        if (i >= lit) { ws2812_set(i, 0, 0, 0); continue; }
-        if (i < 4) ws2812_set(i, 0, 220, 255);
-        else if (i < 7) ws2812_set(i, 0, 255, 60);
-        else ws2812_set(i, 255, 220, 0);
+        bool on = left ? (i < n) : (i >= LED_COUNT - n);
+        if (!on) ws2812_set(i, 0, 0, 0);
+        else if (left) ws2812_set(i, 255, 0, 0);     /* 左 5 颗 = 红 */
+        else ws2812_set(i, 0, 255, 0);               /* 右 5 颗 = 绿 */
     }
     return true;
 }

@@ -5,6 +5,8 @@ typedef int dbgcon_unused_t;
 #else
 #include "dbgcon.h"
 #include "app.h"
+#include "gfx.h"
+#include "theme.h"
 #include "rowing.h"
 #include "row_store.h"
 #include "rowsim.h"
@@ -45,7 +47,7 @@ static const struct { const char *name; scid_t id; } SCREENS[] = {
 static void cmd_help(void) {
     printf("cmds: help | key <up|down|left|right|push|back> | hold <btn> <ms>\n"
            "      goto <home|sports|rowing|train|records|detail|race|mode|newtrack|settings|gps|imu|flash|perf|history>\n"
-           "      row | store | recdump <idx> | heap | sys\n"
+           "      row | store | recdump <idx> | heap | sys | shot | theme <0|1>\n"
            "      simrow <spm> [ratio] [yaw_deg] | simrow off\n"
            "      gpsfake <lat> <lon> <kmh> [turn_deg_s] | gpsfake off\n"
            "      fix <0|1|2>\n");
@@ -133,6 +135,17 @@ static void cmd_recdump(int idx) {
            (double)vmax, ns ? (double)(vsum / ns) : 0.0, spm_max, f_max);
 }
 
+/* 把当前 framebuffer 以 hex 抓回来（320x240 RGB565 ≈ 307 KB，115200 下约 27s） */
+static void cmd_shot(void) {
+    const uint16_t *fb = gfx_fb();
+    printf("SHOT BEGIN 320 240\n");
+    for (int i = 0; i < 320 * 240; i++) {
+        printf("%04X", fb[i]);
+        if ((i & 15) == 15) printf("\n");
+    }
+    printf("SHOT END\n");
+}
+
 static void cmd_heap(void) {
     printf("HEAP free=%u min=%u psram_free=%u psram_min=%u\n",
            (unsigned)esp_get_free_heap_size(), (unsigned)esp_get_minimum_free_heap_size(),
@@ -194,6 +207,14 @@ static void handle(char *line) {
     if (!strcmp(cmd, "row")) { cmd_row(); return; }
     if (!strcmp(cmd, "store")) { cmd_store(); return; }
     if (!strcmp(cmd, "heap")) { cmd_heap(); return; }
+    if (!strcmp(cmd, "shot")) { cmd_shot(); return; }
+    if (!strcmp(cmd, "theme")) {
+        char *a = strtok(NULL, " \t");
+        g.theme_light = (a && atoi(a)) ? 1 : 0;
+        theme_set(g.theme_light);
+        printf("theme %d\n", g.theme_light);
+        return;
+    }
     if (!strcmp(cmd, "recdump")) {
         char *a = strtok(NULL, " \t");
         cmd_recdump(a ? atoi(a) : 0);
