@@ -30,7 +30,24 @@ static esp_lcd_panel_io_handle_t s_io;
 static esp_lcd_panel_handle_t    s_panel;
 static SemaphoreHandle_t         s_flush_done;
 static uint16_t                 *s_bounce[2];   /* internal DMA strip buffers */
+static int                       s_last_bytes;  /* payload bytes of the last flush */
 #define BOUNCE_LINES 16
+
+/* Band-hash delta flush: the panel only receives the 16-row bands whose
+ * pixels actually changed since the previous frame. A static screen costs one
+ * PSRAM read pass (~15 ms) instead of a 307 KB SPI transfer. */
+#define NBANDS (LCD_H / BOUNCE_LINES)
+static uint64_t s_band_hash[NBANDS];
+static uint8_t  s_band_valid[NBANDS];
+
+static uint64_t band_hash(const uint16_t *p, size_t n) {
+    /* n is always a multiple of 4 pixels for a full-width band */
+    const uint64_t *w = (const uint64_t *)p;
+    size_t nw = n / 4;
+    uint64_t h = 1469598103934665603ULL;
+    for (size_t i = 0; i < nw; i++) { h ^= w[i]; h *= 1099511628211ULL; }
+    return h;
+}
 
 #define BL_LEDC_MODE  LEDC_LOW_SPEED_MODE
 #define BL_LEDC_TIMER LEDC_TIMER_0
@@ -149,14 +166,20 @@ void lcd_init(void) {
 #endif
 }
 
+static void bands_invalidate(void) {
+    for (int i = 0; i < NBANDS; i++) s_band_valid[i] = 0;
+}
+
 void lcd_reconfigure(int swap_xy, int mirror_x, int mirror_y, int invert) {
     esp_lcd_panel_swap_xy(s_panel, swap_xy);
     esp_lcd_panel_mirror(s_panel, mirror_x, mirror_y);
     esp_lcd_panel_invert_color(s_panel, invert);
+    bands_invalidate();   /* panel mapping changed: resend everything */
 }
 
 void lcd_set_gap(int x, int y) {
     esp_lcd_panel_set_gap(s_panel, x, y);
+    bands_invalidate();
 }
 
 static void copy_strip(uint16_t *dst, const uint16_t *src, size_t n) {
@@ -175,6 +198,7 @@ static void copy_strip(uint16_t *dst, const uint16_t *src, size_t n) {
 static void flush_strips(const uint16_t *fb, int x, int y, int w, int h, int stride) {
     int buf = 0;
     int queued = 0;
+    s_last_bytes += (int)((size_t)w * h * sizeof(uint16_t));
     for (int yy = 0; yy < h; yy += BOUNCE_LINES) {
         int n = (h - yy) < BOUNCE_LINES ? (h - yy) : BOUNCE_LINES;
         if (queued >= 2) {
@@ -197,6 +221,24 @@ static bool strips_ready(void) {
     return s_bounce[0] && s_bounce[1];
 }
 
+/* Send one 16-row band (full panel width). */
+static void flush_band(const uint16_t *fb, int band) {
+    int y = band * BOUNCE_LINES;
+    int buf = 0, queued = 0;
+    s_last_bytes += (int)((size_t)LCD_W * BOUNCE_LINES * sizeof(uint16_t));
+    for (int r = 0; r < BOUNCE_LINES; r += BOUNCE_LINES / 2) {
+        int n = BOUNCE_LINES / 2;
+        if (queued >= 2) { xSemaphoreTake(s_flush_done, portMAX_DELAY); queued--; }
+        for (int k = 0; k < n; k++)
+            copy_strip(s_bounce[buf] + (size_t)k * LCD_W,
+                       fb + (size_t)(y + r + k) * LCD_W, LCD_W);
+        esp_lcd_panel_draw_bitmap(s_panel, 0, y + r, LCD_W, y + r + n, s_bounce[buf]);
+        buf ^= 1;
+        queued++;
+    }
+    while (queued-- > 0) xSemaphoreTake(s_flush_done, portMAX_DELAY);
+}
+
 void lcd_flush_rect(const uint16_t *fb, int x, int y, int w, int h) {
     if (!fb || w <= 0 || h <= 0) return;
     if (x < 0) { w += x; x = 0; }
@@ -205,11 +247,44 @@ void lcd_flush_rect(const uint16_t *fb, int x, int y, int w, int h) {
     if (y + h > LCD_H) h = LCD_H - y;
     if (w <= 0 || h <= 0) return;
     if (!strips_ready()) { lcd_flush(fb); return; }
+    for (int b = y / BOUNCE_LINES; b <= (y + h - 1) / BOUNCE_LINES && b < NBANDS; b++)
+        s_band_valid[b] = 0;   /* panel no longer matches the band hash */
     flush_strips(fb, x, y, w, h, LCD_W);
+}
+
+int lcd_last_flush_bytes(void) {
+    int b = s_last_bytes;
+    s_last_bytes = 0;
+    return b;
 }
 
 void lcd_flush(const uint16_t *fb) {
     if (!fb) return;
+    if (strips_ready()) {
+        int changed[NBANDS], nc = 0, b = 0;
+        for (; b < NBANDS; b++) {
+            uint64_t h = band_hash(fb + (size_t)b * BOUNCE_LINES * LCD_W,
+                                   (size_t)BOUNCE_LINES * LCD_W);
+            if (!s_band_valid[b] || h != s_band_hash[b]) {
+                changed[nc++] = b;
+                s_band_hash[b] = h;
+                s_band_valid[b] = 1;
+            }
+            /* Mostly-dynamic frame: stop hashing and push the whole panel. */
+            if (nc >= 4 && b < 6) break;
+        }
+        if (nc == 0) return;                      /* identical frame */
+        if (b >= NBANDS && nc <= NBANDS / 2) {    /* few bands changed */
+            for (int i = 0; i < nc; i++) flush_band(fb, changed[i]);
+            return;
+        }
+        /* full frame: refresh the hashes of the bands we did not scan */
+        for (int i = b; i < NBANDS; i++) {
+            s_band_hash[i] = band_hash(fb + (size_t)i * BOUNCE_LINES * LCD_W,
+                                       (size_t)BOUNCE_LINES * LCD_W);
+            s_band_valid[i] = 1;
+        }
+    }
     if (!strips_ready()) {   /* fallback (may not work with a PSRAM framebuffer) */
 #if defined(LCD_PANEL_ST7796)
         /* No bounce strips means no byte swap and no DMA-safe buffer: this

@@ -29,8 +29,8 @@ void ble_store_config_init(void);
 
 static const char *TAG = "btmap";
 
-#define BT_W 320
-#define BT_H 240
+#define BT_W BT_FRAME_W
+#define BT_H BT_FRAME_H
 #define BT_FRAME_MAX (80 * 1024)
 #define BT_MAX_PARTS 4000
 #define BT_TYPE_FRAME 5

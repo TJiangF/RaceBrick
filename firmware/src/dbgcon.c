@@ -17,6 +17,11 @@ typedef int dbgcon_unused_t;
 #include "esp_heap_caps.h"
 #include "esp_system.h"
 #include "driver/uart.h"
+#include "esp_log.h"
+#include "perf.h"
+#include "lcd.h"
+#include "config.h"
+#include "sim.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include <stdio.h>
@@ -24,6 +29,7 @@ typedef int dbgcon_unused_t;
 #include <string.h>
 
 #define DBG_LINE 160
+#define DBG_BAUD 921600
 
 static char s_line[DBG_LINE];
 static int  s_len;
@@ -48,6 +54,7 @@ static void cmd_help(void) {
     printf("cmds: help | key <up|down|left|right|push|back> | hold <btn> <ms>\n"
            "      goto <home|sports|rowing|train|records|detail|race|mode|newtrack|settings|gps|imu|flash|perf|history>\n"
            "      row | store | recdump <idx> | heap | sys | shot | theme <0|1>\n"
+           "      tour [dwell_ms] | bench <screen> [ms] | benchall [ms] | perf | fake\n"
            "      simrow <spm> [ratio] [yaw_deg] | simrow off\n"
            "      gpsfake <lat> <lon> <kmh> [turn_deg_s] | gpsfake off\n"
            "      fix <0|1|2>\n");
@@ -135,15 +142,174 @@ static void cmd_recdump(int idx) {
            (double)vmax, ns ? (double)(vsum / ns) : 0.0, spm_max, f_max);
 }
 
-/* 把当前 framebuffer 以 hex 抓回来（320x240 RGB565 ≈ 307 KB，115200 下约 27s） */
-static void cmd_shot(void) {
+/* Binary framebuffer dump: "SHOT <label> BEGIN <w> <h>\n" + raw RGB565 +
+ * "\nSHOT END\n". Logs are muted for the duration so nothing interleaves. */
+static uint32_t fb_hash(const uint16_t *fb) {
+    uint32_t h = 2166136261u;
+    const uint8_t *p = (const uint8_t *)fb;
+    for (int i = 0; i < LCD_W * LCD_H * 2; i++) h = (h ^ p[i]) * 16777619u;
+    return h;
+}
+
+static void shot_labeled(const char *label) {
     const uint16_t *fb = gfx_fb();
-    printf("SHOT BEGIN 320 240\n");
-    for (int i = 0; i < 320 * 240; i++) {
-        printf("%04X", fb[i]);
-        if ((i & 15) == 15) printf("\n");
+    if (!fb) { printf("SHOT %s EMPTY\n", label); return; }
+    esp_log_level_t prev = esp_log_level_get("*");
+    esp_log_level_set("*", ESP_LOG_NONE);
+    uint32_t h0 = fb_hash(fb);
+    printf("SHOT %s BEGIN %d %d\n", label, LCD_W, LCD_H);
+    fflush(stdout);
+    uart_write_bytes(UART_NUM_0, (const char *)fb, (size_t)LCD_W * LCD_H * 2);
+    uart_write_bytes(UART_NUM_0, "\nSHOT END\n", 10);
+    uint32_t h1 = fb_hash(fb);
+    esp_log_level_set("*", prev);
+    printf("FBHASH %s before=%08lx after=%08lx %s\n", label,
+           (unsigned long)h0, (unsigned long)h1, h0 == h1 ? "stable" : "CHANGED");
+}
+
+static void cmd_shot(const char *label) {
+    shot_labeled((label && label[0]) ? label : "cur");
+}
+
+static const struct { const char *name; scid_t id; } TOUR[] = {
+    { "home", SC_HOME }, { "race", SC_RACE_MENU }, { "navmenu", SC_NAV_MENU },
+    { "trackedit", SC_TRACK_EDIT }, { "settings", SC_SETTINGS },
+    { "mode", SC_MODE_SELECT }, { "markstart", SC_NEW_TRACK_MARK_START },
+    { "lapsel", SC_REC_LAP_SELECT }, { "recprev", SC_REC_PREVIEW },
+    { "racing", SC_RACING }, { "racingrec", SC_RACING_RECORDED },
+    { "lapselect", SC_LAP_SELECT }, { "section", SC_SECTION_MARKING },
+    { "vehicle", SC_VEHICLE_SELECT }, { "naming", SC_TRACK_NAMING },
+    { "tracklist", SC_TRACK_LIST }, { "history", SC_HISTORY },
+    { "histdetail", SC_HISTORY_DETAIL }, { "gps", SC_GPS_DEBUG },
+    { "location", SC_LOCATION }, { "sound", SC_SOUND }, { "imu", SC_IMU_DEBUG },
+    { "btn", SC_BTN_DEBUG }, { "flash", SC_FLASH }, { "trackstart", SC_TRACK_START },
+    { "trackdetail", SC_TRACK_DETAIL }, { "perf", SC_PERF },
+    { "wifi", SC_WIFI_SETUP }, { "nav", SC_NAV }, { "phone", SC_PHONE },
+    { "media", SC_MEDIA }, { "cover", SC_COVER_TEST }, { "colortune", SC_COLOR_TUNE },
+    { "sports", SC_SPORTS_MENU }, { "rowing", SC_ROWING_MENU },
+    { "rowtrain", SC_ROWING_TRAIN }, { "rowrec", SC_ROWING_RECORDS },
+    { "rowdetail", SC_ROWING_RECORD_DETAIL }, { "imucalib", SC_IMU_CALIB },
+};
+
+/* Tour / bench run as a per-frame job so the UI keeps rendering between
+ * steps: dbgcon_poll() is called once per frame from the main loop. */
+typedef enum { JOB_NONE, JOB_TOUR, JOB_BENCH } job_t;
+static job_t   s_job;
+static int     s_job_idx;
+static int     s_job_idx_end;
+static int     s_job_dwell_ms;
+static int     s_job_measure_ms;
+static int     s_job_stage;      /* 0 settle, 1 measure, 2 second tour dump */
+static bool    s_job_twice;
+static int     s_job_frames;
+static int64_t s_job_t0;
+
+static void job_begin(int idx, int end, int dwell_ms, int measure_ms, job_t kind) {
+    s_job = kind;
+    s_job_idx = idx;
+    s_job_idx_end = end;
+    s_job_dwell_ms = dwell_ms < 20 ? 20 : dwell_ms;
+    s_job_measure_ms = measure_ms < 200 ? 200 : measure_ms;
+    s_job_stage = 0;
+    s_job_frames = 0;
+    s_job_t0 = esp_timer_get_time();
+    app_go(TOUR[idx].id, 1);
+}
+
+static void job_step(void) {
+    int64_t now = esp_timer_get_time();
+    int64_t elapsed_ms = (now - s_job_t0) / 1000;
+    s_job_frames++;
+    if (s_job_stage == 0) {
+        if (elapsed_ms < s_job_dwell_ms || s_job_frames < 3) return;
+        if (s_job == JOB_TOUR) {
+            char mb[200];
+            screens_dbg_map(mb, sizeof mb);
+            printf("MAPDBG %s %s\n", TOUR[s_job_idx].name, mb);
+            shot_labeled(TOUR[s_job_idx].name);
+            if (s_job_twice) {
+                s_job_stage = 2;
+                s_job_frames = 0;
+                s_job_t0 = now;
+                return;
+            }
+        } else {
+            perf_reset();
+            s_job_stage = 1;
+            s_job_frames = 0;
+            s_job_t0 = now;
+            return;
+        }
+    } else if (s_job_stage == 2) {
+        if (elapsed_ms < 1500 || s_job_frames < 3) return;
+        char lbl[32];
+        snprintf(lbl, sizeof lbl, "%s_b", TOUR[s_job_idx].name);
+        char mb[200];
+        screens_dbg_map(mb, sizeof mb);
+        printf("MAPDBG %s %s\n", lbl, mb);
+        shot_labeled(lbl);
+    } else {
+        if (elapsed_ms < s_job_measure_ms) return;
+        perf_frame_t f;
+        perf_snapshot_avg(&f);
+        printf("BENCH %s screen=%d frames=%d fps=%d render=%dms (clear=%d screens=%d chrome=%d) "
+               "flush=%dms bytes=%d\n",
+               TOUR[s_job_idx].name, f.screen, f.frames, f.fps, f.render_ms, f.clear_ms,
+               f.screens_ms, f.chrome_ms, f.flush_ms, f.flush_bytes);
     }
-    printf("SHOT END\n");
+    s_job_idx++;
+    if (s_job_idx >= s_job_idx_end) {
+        printf("%s END\n", s_job == JOB_TOUR ? "TOUR" : "BENCH");
+        s_job = JOB_NONE;
+        return;
+    }
+    s_job_stage = 0;
+    s_job_frames = 0;
+    s_job_t0 = now;
+    app_go(TOUR[s_job_idx].id, 1);
+}
+
+static void cmd_tour(int dwell_ms, bool twice) {
+    s_job_twice = twice;
+    job_begin(0, (int)(sizeof(TOUR) / sizeof(TOUR[0])), dwell_ms, 0, JOB_TOUR);
+}
+
+static void cmd_bench(const char *name, int ms) {
+    for (unsigned i = 0; i < sizeof(TOUR) / sizeof(TOUR[0]); i++) {
+        if (!strcmp(name, TOUR[i].name)) {
+            job_begin((int)i, (int)i + 1, 250, ms, JOB_BENCH);
+            return;
+        }
+    }
+    printf("unknown screen '%s'\n", name);
+}
+
+static void cmd_bench_all(int ms) {
+    job_begin(0, (int)(sizeof(TOUR) / sizeof(TOUR[0])), 250, ms, JOB_BENCH);
+}
+
+/* 台架用：造一条内置赛道 + 跑一段模拟圈速，让依赖赛道/圈速的页面有数据可画。 */
+static void cmd_fake(void) {
+    if (!g.tracks) { printf("fake: no track storage\n"); return; }
+    track_build_def(&g.tracks[0], 0);
+    g.ntracks = 1;
+    g.sessionTrack = g.tracks[0];
+    g.sessionTrack_valid = true;
+    engine_init(&g.engine, &g.tracks[0], true, &g.imu);
+    g.engine.useSensors = false;
+    g.engine.running = true;
+    g.engine_valid = true;
+    for (int i = 0; i < 6000; i++) engine_update(&g.engine, 0.01f);
+    printf("fake track='%s' N=%d len=%.0fm laps=%d best=%.3f\n",
+           g.tracks[0].name, g.tracks[0].N, (double)g.tracks[0].lengthM,
+           g.engine.nLaps, (double)g.engine.bestTime);
+}
+
+static void cmd_perf(void) {
+    perf_frame_t f;
+    perf_snapshot(&f);
+    printf("PERF screen=%d fps=%d render=%dms flush=%dms bytes=%d\n",
+           f.screen, f.fps, f.render_ms, f.flush_ms, f.flush_bytes);
 }
 
 static void cmd_heap(void) {
@@ -167,9 +333,7 @@ static void cmd_sys(void) {
            g.imu_ok, g.i_frame_ok, (double)g.i_ox, (double)g.i_oy, (double)g.i_oz);
 }
 
-static void handle(char *line) {
-    char *cmd = strtok(line, " \t");
-    if (!cmd) return;
+static void dispatch(char *cmd) {
     if (!strcmp(cmd, "help")) { cmd_help(); return; }
     if (!strcmp(cmd, "key") || !strcmp(cmd, "hold")) {
         char *b = strtok(NULL, " \t");
@@ -194,6 +358,13 @@ static void handle(char *line) {
     if (!strcmp(cmd, "goto")) {
         char *n = strtok(NULL, " \t");
         if (!n) { printf("usage: goto <screen>\n"); return; }
+        for (unsigned i = 0; i < sizeof(TOUR) / sizeof(TOUR[0]); i++) {
+            if (!strcmp(n, TOUR[i].name)) {
+                app_go(TOUR[i].id, 1);
+                printf("goto %s (%d)\n", n, (int)TOUR[i].id);
+                return;
+            }
+        }
         for (unsigned i = 0; i < sizeof(SCREENS) / sizeof(SCREENS[0]); i++) {
             if (!strcmp(n, SCREENS[i].name)) {
                 app_go(SCREENS[i].id, 1);
@@ -207,7 +378,56 @@ static void handle(char *line) {
     if (!strcmp(cmd, "row")) { cmd_row(); return; }
     if (!strcmp(cmd, "store")) { cmd_store(); return; }
     if (!strcmp(cmd, "heap")) { cmd_heap(); return; }
-    if (!strcmp(cmd, "shot")) { cmd_shot(); return; }
+    if (!strcmp(cmd, "shot")) {
+        char *a = strtok(NULL, " \t");
+        cmd_shot(a);
+        return;
+    }
+    if (!strcmp(cmd, "tour")) {
+        char *a = strtok(NULL, " \t");
+        char *b = strtok(NULL, " \t");
+        cmd_tour(a ? atoi(a) : 150, b && atoi(b));
+        return;
+    }
+    if (!strcmp(cmd, "bench")) {
+        char *a = strtok(NULL, " \t");
+        char *b = strtok(NULL, " \t");
+        if (!a) { printf("usage: bench <screen> [ms]\n"); return; }
+        cmd_bench(a, b ? atoi(b) : 1500);
+        return;
+    }
+    if (!strcmp(cmd, "benchall")) {
+        char *a = strtok(NULL, " \t");
+        cmd_bench_all(a ? atoi(a) : 1500);
+        return;
+    }
+    if (!strcmp(cmd, "perf")) { cmd_perf(); return; }
+    if (!strcmp(cmd, "fillbench")) {
+        const uint16_t *fb = gfx_fb();
+        int64_t t0 = esp_timer_get_time();
+        for (int i = 0; i < 10; i++) gfx_fill(0, 0, LCD_W, LCD_H, (uint16_t)(i * 7));
+        int64_t t1 = esp_timer_get_time();
+        printf("FILLBENCH full-screen fill %lld us/call\n", (long long)((t1 - t0) / 10));
+        t0 = esp_timer_get_time();
+        volatile uint32_t acc = 0;
+        for (int i = 0; i < 10; i++) {
+            const uint64_t *w = (const uint64_t *)(fb + (size_t)i * LCD_W);
+            uint64_t h = 1469598103934665603ULL;
+            for (int k = 0; k < LCD_W / 4; k++) { h ^= w[k]; h *= 1099511628211ULL; }
+            acc += (uint32_t)h;
+        }
+        t1 = esp_timer_get_time();
+        printf("FILLBENCH row hash %lld us/row  (acc %lu)\n",
+               (long long)((t1 - t0) / 10), (unsigned long)acc);
+        return;
+    }
+    if (!strcmp(cmd, "mapdbg")) {
+        char b[200];
+        screens_dbg_map(b, sizeof b);
+        printf("MAPDBG %s\n", b);
+        return;
+    }
+    if (!strcmp(cmd, "fake")) { cmd_fake(); return; }
     if (!strcmp(cmd, "theme")) {
         char *a = strtok(NULL, " \t");
         g.theme_light = (a && atoi(a)) ? 1 : 0;
@@ -257,13 +477,27 @@ static void handle(char *line) {
     printf("unknown cmd '%s' (try help)\n", cmd);
 }
 
+static void dispatch(char *cmd);
+
+static void handle(char *line) {
+    char *cmd = strtok(line, " \t");
+    if (!cmd) return;
+    char cmdbuf[24];
+    snprintf(cmdbuf, sizeof cmdbuf, "%s", cmd);
+    dispatch(cmd);
+    printf("\n[dbgcon] done %s\n", cmdbuf);
+}
+
 void dbgcon_init(void) {
     /* 读 UART0 需要驱动；如果控制台已经装了驱动就忽略错误 */
     uart_driver_install(UART_NUM_0, 1024, 0, 0, NULL, 0);
-    printf("\n[dbgcon] ready — type 'help'\n");
+    /* 抓帧/基准用：把控制台提到 921600（默认 sdkconfig 是 115200） */
+    uart_set_baudrate(UART_NUM_0, DBG_BAUD);
+    printf("\n[dbgcon] ready baud=%d — type 'help'\n", DBG_BAUD);
 }
 
 void dbgcon_poll(void) {
+    if (s_job != JOB_NONE) job_step();
     if (s_hold_btn >= 0 && esp_timer_get_time() >= s_hold_until) {
         input_release((btn_id_t)s_hold_btn);
         s_hold_btn = -1;

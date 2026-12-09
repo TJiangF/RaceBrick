@@ -311,6 +311,7 @@ void screens_update(float dt);
 void screens_render(void);
 bool screens_home_cache_valid(void);
 void screens_chrome(void);
+void screens_dbg_map(char *out, int cap);
 
 void app_init(void);
 void app_migrate_records_once(void);

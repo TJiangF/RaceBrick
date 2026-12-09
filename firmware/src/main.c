@@ -19,6 +19,7 @@
 #include "cloud_sync.h"
 #include "discovery.h"
 #include "boot_logo.h"
+#include "perf.h"
 #ifdef ROW_DEBUG
 #include "dbgcon.h"
 #endif
@@ -60,15 +61,16 @@ static void selftest(void) {
 static void boot_splash(void) {
     gfx_clear(0);
     int lx = (LCD_W - BOOT_LOGO_W) / 2;
-    int ly = 14;
+    int ly = LCD_H / 2 - 30 - BOOT_LOGO_H - 14;
     for (int y = 0; y < BOOT_LOGO_H; y++) {
         for (int x = 0; x < BOOT_LOGO_W; x++) {
             gfx_pixel(lx + x, ly + y, BOOT_LOGO_PX[y * BOOT_LOGO_W + x]);
         }
     }
-    gfx_text_center(LCD_W / 2, 138, "RACEBRICK", RGB565(0xf2, 0xf2, 0xf5), 2);
-    gfx_text_center(LCD_W / 2, 166, "BOOTING", RGB565(0x76, 0x7b, 0x84), 1);
-    gfx_text_center(LCD_W / 2, 190, "PLEASE WAIT", RGB565(0x66, 0xe0, 0xd2), 1);
+    int ty = LCD_H / 2 - 30;
+    gfx_text_center(LCD_W / 2, ty, "RACEBRICK", RGB565(0xf2, 0xf2, 0xf5), 2);
+    gfx_text_center(LCD_W / 2, ty + 28, "BOOTING", RGB565(0x76, 0x7b, 0x84), 1);
+    gfx_text_center(LCD_W / 2, ty + 52, "PLEASE WAIT", RGB565(0x66, 0xe0, 0xd2), 1);
     lcd_flush(gfx_fb());
     lcd_set_brightness(START_BRIGHTNESS);
 }
@@ -145,8 +147,11 @@ void app_main(void) {
     int fps_frames = 0;
     int fps_value = 0;
     int render_ms = 0, flush_ms = 0;
+    int64_t render_us = 0, flush_us = 0;
     for (;;) {
         int64_t now = esp_timer_get_time();
+        render_us = 0;
+        flush_us = 0;
 #ifdef ROW_DEBUG
         dbgcon_poll();
 #endif
@@ -195,7 +200,8 @@ void app_main(void) {
         if (!g_ui_freeze) {
             int64_t render_start = esp_timer_get_time();
             app_render();
-            render_ms = (int)((esp_timer_get_time() - render_start) / 1000);
+            render_us = esp_timer_get_time() - render_start;
+            render_ms = (int)(render_us / 1000);
             char fps_buf[16];
             snprintf(fps_buf, sizeof fps_buf, "%d", fps_value);
             int old_font = gfx_font_is_f1();
@@ -216,7 +222,8 @@ void app_main(void) {
                 if (!cover_hold_flushed) {
                     int64_t f0 = esp_timer_get_time();
                     lcd_flush(gfx_fb());
-                    flush_ms = (int)((esp_timer_get_time() - f0) / 1000);
+                    flush_us = esp_timer_get_time() - f0;
+                    flush_ms = (int)(flush_us / 1000);
                     cover_hold_flushed = true;
                 }
             } else {
@@ -228,7 +235,8 @@ void app_main(void) {
                     media_full || art_seq != last_art_seq) {
                     int64_t f0 = esp_timer_get_time();
                     lcd_flush(gfx_fb());
-                    flush_ms = (int)((esp_timer_get_time() - f0) / 1000);
+                    flush_us = esp_timer_get_time() - f0;
+                    flush_ms = (int)(flush_us / 1000);
                     media_full = false;
                     last_art_seq = art_seq;
                 } else {
@@ -241,11 +249,18 @@ void app_main(void) {
                     lcd_flush_rect(gfx_fb(), 0, 106, LCD_W, LCD_H - 106);
                     lcd_flush_rect(gfx_fb(), 0, 10, 14, 96);
                     lcd_flush_rect(gfx_fb(), 110, 10, LCD_W - 110, 96);
-                    flush_ms = (int)((esp_timer_get_time() - f0) / 1000);
+                    flush_us = esp_timer_get_time() - f0;
+                    flush_ms = (int)(flush_us / 1000);
                 }
             }
             last_cur = g.cur;
             last_media_live = media_live;
+        }
+        {
+            int bytes = lcd_last_flush_bytes();
+            perf_accumulate(now, render_us, flush_us, bytes);
+            perf_publish((int)g.cur, fps_value, render_ms, flush_ms, bytes);
+            perf_publish_render(app_perf_clear_ms, app_perf_screens_ms, app_perf_chrome_ms);
         }
         fps_frames++;
         int64_t fps_now = esp_timer_get_time();

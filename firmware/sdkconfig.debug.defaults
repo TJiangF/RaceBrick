@@ -20,7 +20,7 @@ CONFIG_COMPILER_OPTIMIZATION_PERF=y
 # internal DRAM is free for the WiFi/lwIP stack (AP provisioning).
 CONFIG_SPIRAM=y
 CONFIG_SPIRAM_MODE_OCT=y
-CONFIG_SPIRAM_SPEED_40M=y   # 80 MHz might be unstable; try 40 first
+CONFIG_SPIRAM_SPEED_80M=y   # bench-verified on the 480x320 panel
 CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
 
 # With PSRAM enabled the UART driver otherwise allocates its ring buffers from

@@ -15,9 +15,12 @@
 
 #define LCD_HOST    SPI2_HOST
 #if defined(LCD_PANEL_ST7796)
-/* 好钜润's own ESP32 example drives this module at 20 MHz; raise it once the
- * panel is stable on the bench. */
-#define LCD_PCLK_HZ (20 * 1000 * 1000)
+/* 好钜润's ESP32 example runs this module at 20 MHz; 40 MHz doubles the flush
+ * bandwidth and still keeps the adapter's flying leads happy. Drop back to
+ * 20 MHz (or try 80 MHz) if the panel shows tearing or garbage. */
+#ifndef LCD_PCLK_HZ
+#define LCD_PCLK_HZ (40 * 1000 * 1000)
+#endif
 #else
 #define LCD_PCLK_HZ (80 * 1000 * 1000)
 #endif
@@ -81,6 +84,12 @@
 #define LCD_GAP_X    0
 #define LCD_GAP_Y    0
 #endif
+
+/* ---------------- NavBridge phone frame (BLE) ----------------
+ * The phone app still streams 320x240; render_phone() scales it to the panel.
+ * Raise these to LCD_W/LCD_H once NavBridge streams the new size. */
+#define BT_FRAME_W 320
+#define BT_FRAME_H 240
 
 /* ---------------- input: RKJXM1015004 5-way + back, V4.0 ----------------
  * Up-io15  Down-io18  Left-io17  Right-io8  Push-io16  Back-io5

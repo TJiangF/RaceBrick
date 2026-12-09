@@ -315,7 +315,7 @@ void app_update(float dt) {
 static void render_status_overlay(void) {
     if (!g.status[0] || g.cur == SC_NAV || g.cur == SC_PHONE || g.cur == SC_MEDIA) return;
     int w = gfx_text_w(g.status, 0) + 10;
-    if (w > 240) w = 240;
+    if (w > LCD_W - 8) w = LCD_W - 8;
     int x = 4, y = LCD_H - 14;
     gfx_pxbox(x, y, w, 13, PAL.line, 1, PAL.statusbg);
     gfx_text(x + 5, y + 3, g.status, g.statusColor, 0);
@@ -670,11 +670,11 @@ static void render_toast(void) {
 static void render_overlay(void) {
     gfx_reset_view();
     gfx_dim(0, CONTENT_Y, LCD_W, CONTENT_H, PAL.devicebg);
-    int w = 250, h = 108;
+    int w = 300, h = 128;
     int x = (LCD_W - w) / 2, y = CONTENT_Y + (CONTENT_H - h) / 2;
     gfx_pxbox(x, y, w, h, PAL.cyan, 1, PAL.panel);
-    draw_multiline_center(LCD_W / 2, y + 16, g.confirm_text, PAL.white, 1, 12);
-    int bw = 90, bh = 26, by = y + h - bh - 12;
+    draw_multiline_center(LCD_W / 2, y + 20, g.confirm_text, PAL.white, 1, 14);
+    int bw = 110, bh = 30, by = y + h - bh - 14;
     int bx1 = LCD_W / 2 - bw - 8, bx2 = LCD_W / 2 + 8;
     uint16_t b1 = (g.confirm_sel == 0) ? PAL.cyan : PAL.line;
     uint16_t b2 = (g.confirm_sel == 1) ? PAL.cyan : PAL.line;
@@ -715,7 +715,7 @@ void app_render(void) {
     gfx_reset_view();
     screens_chrome();
     if (netcfg_transfer_active()) {
-        const int bw = 190, bh = 42;
+        const int bw = 220, bh = 46;
         int bx = (LCD_W - bw) / 2, by = (LCD_H - bh) / 2;
         gfx_pxbox(bx, by, bw, bh, PAL.yellow, 1, PAL.statusbg);
         gfx_text_center(bx + bw / 2, by + 10, "PHONE TRANSFER", PAL.yellow, 1);

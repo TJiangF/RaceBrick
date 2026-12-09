@@ -153,27 +153,28 @@ static void render_sports_menu(void) {
     static const uint16_t acc[2] = {RGB565(0x27, 0xf4, 0xd2), RGB565(0xe1, 0x06, 0x00)};
     const int gap = 8, margin = 10;
     const int w = (CW - margin * 2 - gap) / 2;
-    const int h = 132;
+    const int h = HINT_Y - 6 - 44;
+    const int off = (h - 132) / 2;
     for (int i = 0; i < 2; i++) {
         int x = margin + i * (w + gap);
         int y = 44;
         bool on = (g.sel == i);
         if (f1_ui()) {
             f1_panel(x, y, w, h, on, acc[i]);
-            if (i == 0) draw_sport_icon(x + 44, y + 10, 1);
-            else draw_racing_icon(x + 44, y + 14);
-            gfx_text_center(x + w / 2, y + 76, items[i], on ? PAL.white : PAL.text, 2);
-            gfx_text_center(x + w / 2, y + 100, subs[i], row_sub_color(on), 0);
+            if (i == 0) draw_sport_icon(x + w / 2 - 28, y + 10 + off, 1);
+            else draw_racing_icon(x + w / 2 - 28, y + 14 + off);
+            gfx_text_center(x + w / 2, y + 76 + off, items[i], on ? PAL.white : PAL.text, 2);
+            gfx_text_center(x + w / 2, y + 100 + off, subs[i], row_sub_color(on), 0);
         } else {
             panel_box(x, y, w, h, on);
             if (on) {
                 gfx_fill(x + 3, y + 3, 4, h - 6, PAL.cyan);
                 gfx_fill(x + 3, y + 3, w - 6, 3, PAL.cyan);
             }
-            if (i == 0) draw_sport_icon(x + 40, y + 8, 1);
-            else draw_racing_icon(x + 40, y + 12);
-            gfx_text_center(x + w / 2, y + 80, items[i], on ? PAL.cyan : PAL.white, 2);
-            gfx_text_center(x + w / 2, y + 104, subs[i], row_sub_color(on), 0);
+            if (i == 0) draw_sport_icon(x + w / 2 - 32, y + 8 + off, 1);
+            else draw_racing_icon(x + w / 2 - 32, y + 12 + off);
+            gfx_text_center(x + w / 2, y + 80 + off, items[i], on ? PAL.cyan : PAL.white, 2);
+            gfx_text_center(x + w / 2, y + 104 + off, subs[i], row_sub_color(on), 0);
         }
     }
     hint_c("L/R SELECT - PUSH OPEN - BACK", HINT_Y);
@@ -187,13 +188,15 @@ static void render_rowing_menu(void) {
     snprintf(sub, sizeof sub, "%d %s", g.row_rec_n, i18n_tr("RECORDS"));
     static const char *items[2] = {"ROWING TRAINING", "TRAINING RECORDS"};
     const char *subs[2] = {"GPS + IMU RECORDING", sub};
-    const int h = 56;
+    const int h = (HINT_Y - 6 - 50) / 2;
     int y = 50;
     for (int i = 0; i < 2; i++) {
         bool on = (g.sel == i);
-        panel_box(18, y, CW - 36, h - 6, on);
-        gfx_text(30, y + 9, items[i], on ? PAL.cyan : PAL.text, 2);
-        gfx_text(30, y + 30, subs[i], PAL.dim, 0);
+        int ph = h - 6;
+        int ty = y + (ph - 34) / 2;
+        panel_box(18, y, CW - 36, ph, on);
+        gfx_text(30, ty, items[i], on ? PAL.cyan : PAL.text, 2);
+        gfx_text(30, ty + 21, subs[i], PAL.dim, 0);
         y += h;
     }
     hint_c("UP/DOWN SELECT - PUSH OPEN - BACK", HINT_Y);
@@ -492,8 +495,9 @@ static void row_fmt_clock(char *out, int cap, float t) {
  * 相机在桨手眼睛位置（略靠后 0.55m，让桨架和桨进得了画面），沿"过去 10m
  * 参考方向"看；船体按偏差旋转，所以船尾尖会在画面上左右摆。
  * 偏差 ×3 放大；POV 下 30° 会把桨甩出画面，所以封顶 20°。 */
-#define POV_CX     160
-#define POV_HZ     74
+#define POV_CX     (CW / 2)
+#define POV_HZ     (CH * 31 / 100)
+#define POV_BOT    (CH - 40)      /* bottom of the first-person viewport */
 #define POV_FOC    105.0f
 #define POV_CAMX  (-0.55f)
 #define POV_DECK  (-0.72f)
@@ -570,15 +574,16 @@ static void pov_colors(uint16_t *water, uint16_t *water2, uint16_t *grid,
     }
 }
 static void row_pov_water(float yaw, uint16_t water, uint16_t water2, uint16_t grid) {
-    gfx_fill(0, POV_HZ + 1, CW, 200 - POV_HZ, water);
+    gfx_fill(0, POV_HZ + 1, CW, POV_BOT - POV_HZ, water);
     gfx_fill(0, POV_HZ + 1, CW, 10, water2);           /* 远处亮一点 */
     static const float ds[] = {1.2f, 1.8f, 2.8f, 4.4f, 7.0f};
     for (unsigned i = 0; i < sizeof(ds) / sizeof(ds[0]); i++) {
         int y = POV_HZ - (int)lroundf(POV_FOC * POV_WATER / ds[i]);
-        if (y < 199) gfx_hline(0, y, CW, grid);
+        if (y < POV_BOT - 1) gfx_hline(0, y, CW, grid);
     }
     int vx = POV_CX + (int)lroundf(POV_FOC * tanf(yaw));
-    for (int k = -6; k <= 6; k++) gfx_line(POV_CX + k * 48, 199, vx + k * 4, POV_HZ + 2, grid);
+    for (int k = -6; k <= 6; k++)
+        gfx_line(POV_CX + k * 48, POV_BOT - 1, vx + k * 4, POV_HZ + 2, grid);
     gfx_hline(0, POV_HZ, CW, PAL.line);
 }
 static void row_pov_oars(float yaw, uint16_t gunwale, uint16_t oar) {
@@ -631,7 +636,7 @@ static void row_panel_direction(void) {
     char b[32];
     gfx_text(6, 4, "DIRECTION", PAL.dim, 1);
     snprintf(b, sizeof b, "%.1f M/S", (double)g.row_speed);
-    gfx_text_right(240, 4, b, PAL.white, 1);   /* 右上角留给电池/WiFi 图标 */
+    gfx_text_right(CW - 80, 4, b, PAL.white, 1);   /* 右上角留给电池/WiFi 图标 */
 
     float dev = g.row_dev_ok ? g.row_dev_s : 0.0f;
     float yaw = -dev * POV_GAIN;
@@ -641,16 +646,17 @@ static void row_panel_direction(void) {
     uint16_t water, water2, grid, cockpit, deck, hullside, gunwale;
     pov_colors(&water, &water2, &grid, &cockpit, &deck, &hullside, &gunwale);
     row_pov_water(yaw, water, water2, grid);
-    for (int y = POV_HZ + 4; y < 198; y += 6) gfx_vline(POV_CX, y, 3, PAL.dim);  /* 参考方向 */
+    for (int y = POV_HZ + 4; y < POV_BOT - 2; y += 6)
+        gfx_vline(POV_CX, y, 3, PAL.dim);  /* 参考方向 */
     row_pov_hull(yaw, cockpit, deck, hullside, gunwale);
     row_pov_oars(yaw, gunwale, PAL.cyan);
 
-    gfx_text(8, 100, "L", PAL.text, 2);
-    gfx_text_right(312, 100, "R", PAL.text, 2);
+    gfx_text(8, POV_HZ + 26, "L", PAL.text, 2);
+    gfx_text_right(CW - 8, POV_HZ + 26, "R", PAL.text, 2);
     float deg = dev * 180.0f / (float)M_PI;
     snprintf(b, sizeof b, "%+.1f DEG", (double)(-deg));
-    gfx_text_center(POV_CX, 204, b, fabsf(dev) < 0.035f ? PAL.green : PAL.orange, 2);
-    gfx_text_center(POV_CX, 222, "VS LAST 10 M  X3", PAL.dim, 1);
+    gfx_text_center(POV_CX, POV_BOT + 4, b, fabsf(dev) < 0.035f ? PAL.green : PAL.orange, 2);
+    gfx_text_center(POV_CX, POV_BOT + 22, "VS LAST 10 M  X3", PAL.dim, 1);
 }
 
 static void row_panel_track(void) {
@@ -661,8 +667,9 @@ static void row_panel_track(void) {
      * 之前画在那里会被盖住，看起来像"没有桨频数据"。 */
     snprintf(b, sizeof b, "%d", (int)(g.row_spm + 0.5f));
     int sw = gfx_text_w(b, 3);
-    gfx_text(140, 2, b, g.row_spm > 0.5f ? PAL.cyan : PAL.dim, 3);
-    gfx_text(140 + sw + 5, 12, "SPM", PAL.dim, 1);
+    int spx = CW / 2 - 30;
+    gfx_text(spx, 2, b, g.row_spm > 0.5f ? PAL.cyan : PAL.dim, 3);
+    gfx_text(spx + sw + 5, 12, "SPM", PAL.dim, 1);
     /* 轨迹：北朝上、当前点居中、自动缩放 */
     int mx = 4, my = 32, mw = CW - 8, mh = CH - 32 - 22;
     gfx_fill(mx, my, mw, mh, PAL.mapbg);
@@ -726,7 +733,7 @@ static void row_panel_data(void) {
     gfx_text_center(CW / 2, 54, "SPM", PAL.dim, 1);
 
     /* 2 列 × 3 行，标签 scale 1 / 数值 scale 3 */
-    const int y0 = 72, rh = 42;
+    const int y0 = 72, rh = (CH - 72 - 40) / 4;
     row_fmt_clock(b, sizeof b, g.row_time);
     gfx_text(8, y0, "TIME", PAL.dim, 1);
     gfx_text(8, y0 + 13, b, PAL.white, 3);
@@ -762,7 +769,7 @@ static void row_panel_force(void) {
     snprintf(b, sizeof b, "%d%%", (int)(g.row_force_pct + 0.5f));
     gfx_text_right(CW - 6, 3, b, PAL.cyan, 1);
     /* 上一桨出力曲线 */
-    int gx0 = 8, gy0 = 24, gw = CW - 16, gh = 118;
+    int gx0 = 8, gy0 = 24, gw = CW - 16, gh = CH - 24 - 96;
     gfx_fill(gx0, gy0, gw, gh, PAL.mapbg);
     gfx_rect(gx0, gy0, gw, gh, PAL.mapborder);
     for (int i = 1; i < 4; i++) {
@@ -788,7 +795,7 @@ static void row_panel_force(void) {
     }
     /* 10 段 LED 出力条（与 WS2812 同步） */
     int lit = (int)(g.row_force_pct * LED_COUNT / 100.0f + 0.5f);
-    int bx = 8, by = CH - 74, bw = CW - 16, bh = 16;
+    int bx = 8, by = CH - 74, bw = CW - 16, bh = 20;
     for (int i = 0; i < LED_COUNT; i++) {
         int x = bx + (bw * i) / LED_COUNT;
         int w = bw / LED_COUNT - 2;
@@ -836,26 +843,29 @@ static void render_rowing_records(void) {
     }
     int start, end;
     windowed(g.row_rec_n, g.row_rec_sel, 4, &start, &end);
+    const int rh = (HINT_Y - 6 - 30) / 4;
     int y = 30;
     for (int i = start; i < end; i++) {
         bool on = (i == g.row_rec_sel);
-        panel_box(10, y, CW - 20, 44, on);
+        int ph = rh - 4;
+        panel_box(10, y, CW - 20, ph, on);
         row_hdr_t h;
         if (row_store_info(i, &h)) {
             char b[40];
             char t[16];
             row_fmt_clock(t, sizeof t, (float)h.duration_ms / 1000.0f);
             snprintf(b, sizeof b, "%s", h.name[0] ? h.name : "ROW");
-            gfx_text(18, y + 6, b, on ? PAL.cyan : PAL.white, 1);
+            int ty = y + (ph - 26) / 2;
+            gfx_text(18, ty, b, on ? PAL.cyan : PAL.white, 1);
             snprintf(b, sizeof b, "%.0f M  %s  %.1f SPM",
                      (double)h.distance_m, t, (double)h.avg_spm);
-            gfx_text(18, y + 22, b, PAL.text, 1);
+            gfx_text(18, ty + 16, b, PAL.text, 1);
             snprintf(b, sizeof b, "%.1f M/S", (double)h.max_speed_ms);
-            gfx_text_right(CW - 18, y + 6, b, PAL.dim, 0);
+            gfx_text_right(CW - 18, ty, b, PAL.dim, 0);
             snprintf(b, sizeof b, "%s", h.has_gps ? "GPS" : "NO GPS");
-            gfx_text_right(CW - 18, y + 22, b, h.has_gps ? PAL.green : PAL.orange, 0);
+            gfx_text_right(CW - 18, ty + 16, b, h.has_gps ? PAL.green : PAL.orange, 0);
         }
-        y += 48;
+        y += rh;
     }
     hint_c("UP/DOWN SELECT - PUSH OPEN - BACK", HINT_Y);
 }
@@ -924,7 +934,7 @@ static void row_rec_load(void) {
 
 static void row_rec_draw_series(const uint16_t *v, int n, uint16_t color,
                                 int vmax, const char *unit, bool pace) {
-    int gx0 = 8, gy0 = 60, gw = CW - 16, gh = 100;
+    int gx0 = 8, gy0 = 60, gw = CW - 16, gh = CH - 60 - 34;
     gfx_fill(gx0, gy0, gw, gh, PAL.mapbg);
     gfx_rect(gx0, gy0, gw, gh, PAL.mapborder);
     for (int i = 1; i < 4; i++) gfx_hline(gx0 + 1, gy0 + gh * i / 4, gw - 2, PAL.mapgrid);
@@ -1006,7 +1016,7 @@ static void render_rowing_record_detail(void) {
         for (int i = 0; i < g.row_view_n2; i++) if (g.row_view_spd[i] > vmax) vmax = g.row_view_spd[i];
         row_rec_draw_series(g.row_view_spd, g.row_view_n2, PAL.gold, vmax, "CM/S", false);
     } else {
-        int gx0 = 8, gy0 = 60, gw = CW - 16, gh = 100;
+        int gx0 = 8, gy0 = 60, gw = CW - 16, gh = CH - 60 - 34;
         gfx_fill(gx0, gy0, gw, gh, PAL.mapbg);
         gfx_rect(gx0, gy0, gw, gh, PAL.mapborder);
         for (int i = 1; i < 4; i++) gfx_hline(gx0 + 1, gy0 + gh * i / 4, gw - 2, PAL.mapgrid);

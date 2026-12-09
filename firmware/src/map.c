@@ -178,6 +178,15 @@ void map_track_ribbon(tmap_t *m, float width_m, uint16_t color) {
     float half = wnorm * m->scale * 0.5f;
     if (half < 1.0f) half = 1.0f;
     int N = t->N;
+    if (half >= 3.0f) {
+        /* Wide ribbon: stamping every resampled point overlaps into a solid
+         * band and skips the per-segment quad fill (the expensive part). */
+        for (int i = 0; i < N; i++) {
+            pt_t p = map_px(m, t->points[i]);
+            gfx_disc((int)(m->vx + p.x), (int)(m->vy + p.y), (int)half, color);
+        }
+        return;
+    }
     for (int i = 0; i < N; i++) {
         pt_t a = map_px(m, t->points[i]);
         pt_t b = map_px(m, t->points[(i + 1) % N]);
@@ -190,10 +199,6 @@ void map_track_ribbon(tmap_t *m, float width_m, uint16_t color) {
         int ys[4] = {(int)(m->vy + a.y + ny * half), (int)(m->vy + a.y - ny * half),
                      (int)(m->vy + b.y - ny * half), (int)(m->vy + b.y + ny * half)};
         gfx_poly_fill(xs, ys, 4, color);
-    }
-    for (int i = 0; i < N; i += 2) {
-        pt_t p = map_px(m, t->points[i]);
-        gfx_disc((int)(m->vx + p.x), (int)(m->vy + p.y), (int)half, color);
     }
 }
 

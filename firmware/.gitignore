@@ -7,3 +7,5 @@ sdkconfig.esp32-s3-devkitm-1-st7796
 .vscode/c_cpp_properties.json
 .vscode/launch.json
 .vscode/ipch
+sdkconfig.esp32-s3-devkitm-1-st7796-dbg
+sdkconfig.esp32-s3-devkitm-1-st7796-selftest

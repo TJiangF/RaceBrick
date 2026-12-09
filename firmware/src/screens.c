@@ -40,6 +40,13 @@
 #define CW LCD_W
 #define CH CONTENT_H
 #define HINT_Y (CH - 30)   /* generic bottom hint, above the status pill */
+#define UI_MX 10           /* page side margin */
+#define UI_GAP 8           /* gap between cards / rows */
+#define UI_TITLE_Y 6
+/* Legacy 320x240 design coordinates -> current panel, for the info/debug
+ * pages whose vertical rhythm is just a stack of rows. */
+#define SX(x) ((int)(((x) * (float)CW) / 320.0f + 0.5f))
+#define SY(y) ((int)(((y) * (float)CH) / 240.0f + 0.5f))
 
 static tmap_t s_map;
 static bool   s_map_ready;
@@ -274,20 +281,22 @@ static void render_home_f1(void) {
     static const char *items[4] = {"SPORTS", "NAV", "MEDIA", "SET"};
     static const char *nums[4] = {"01", "02", "03", "04"};
     static const uint16_t accents[4] = {HOMEF1_RED, HOMEF1_TEAL, HOMEF1_ORANGE, HOMEF1_SILVER};
-    const int gap = 8, margin = 10;
+    const int gap = UI_GAP, margin = UI_MX;
     const int w = (CW - margin * 2 - gap) / 2;
-    const int h = 78;
-    const int ys[2] = {44, 130};
+    const int top = 44, bottom = CH - 20;
+    const int h = (bottom - top - gap) / 2;
+    const int ys[2] = {top, top + h + gap};
+    const int off = (h - 78) / 2;
     for (int i = 0; i < 4; i++) {
         int col = i & 1, row = i >> 1;
         int x = margin + col * (w + gap);
         int y = ys[row];
         bool on = i == g.homeIndex;
         f1_panel(x, y, w, h, on, accents[i]);
-        draw_f1_logo(x + 8, y + 12, i);
-        gfx_text(x + 72, y + 10, nums[i], accents[i], 2);
-        gfx_text(x + 72, y + 33, items[i], on ? PAL.white : PAL.text, 2);
-        gfx_text(x + 72, y + 55, on ? "SELECTED" : "STANDBY", on ? accents[i] : PAL.dim, 0);
+        draw_f1_logo(x + 8, y + 12 + off, i);
+        gfx_text(x + 72, y + 10 + off, nums[i], accents[i], 2);
+        gfx_text(x + 72, y + 33 + off, items[i], on ? PAL.white : PAL.text, 2);
+        gfx_text(x + 72, y + 55 + off, on ? "SELECTED" : "STANDBY", on ? accents[i] : PAL.dim, 0);
     }
     gfx_text_center(CW / 2, CH - 14, "UP/DN/L/R SELECT   PUSH OPEN", PAL.dim, 0);
 }
@@ -300,11 +309,13 @@ static void render_home_draw(void) {
     gfx_fill(114, 27, 18, 3, PAL.dim);
 
     static const char *items[4] = {"SPORTS", "NAV", "MEDIA", "SET"};
-    const int gap = 8;
-    const int margin = 10;
+    const int gap = UI_GAP;
+    const int margin = UI_MX;
     const int w = (CW - margin * 2 - gap) / 2;
-    const int h = 80;
-    const int ys[2] = {38, 126};
+    const int top = 38, bottom = CH - 26;
+    const int h = (bottom - top - gap) / 2;
+    const int ys[2] = {top, top + h + gap};
+    const int off = (h - 80) / 2;
     for (int i = 0; i < 4; i++) {
         int col = i & 1, row = i >> 1;
         int x = margin + col * (w + gap);
@@ -315,10 +326,10 @@ static void render_home_draw(void) {
             gfx_fill(x + 3, y + 3, 4, h - 6, PAL.cyan);
             gfx_fill(x + 3, y + 3, w - 6, 3, PAL.cyan);
         }
-        draw_home_logo(x + 6, y + 8, i);
-        gfx_text(x + 76, y + 33, items[i], on ? PAL.cyan : PAL.white, 2);
+        draw_home_logo(x + 6, y + 8 + off, i);
+        gfx_text(x + 76, y + 33 + off, items[i], on ? PAL.cyan : PAL.white, 2);
     }
-    gfx_text_center(CW / 2, 214, "UP/DN/L/R SELECT   PUSH OPEN", PAL.dim, 0);
+    gfx_text_center(CW / 2, CH - 26, "UP/DN/L/R SELECT   PUSH OPEN", PAL.dim, 0);
 }
 
 static uint16_t *s_home_cache;
@@ -354,13 +365,16 @@ static void render_race_menu(void) {
     title_c("RACE", 6);
     static const char *items[4] = {"START RACE", "RACE LOG", "TRACKS", "PERFORMANCE"};
     static const char *subs[4] = {"NEW / RECORDED", "PAST RACES", "TRACK MANAGEMENT", "0-100 / 100-0"};
-    const int h = 40;
-    int y = 38;
+    const int top = 38, bottom = HINT_Y - 4;
+    const int h = (bottom - top) / 4;
+    int y = top;
     for (int i = 0; i < 4; i++) {
         bool on = i == g.sel;
-        panel_box(18, y, CW - 36, h - 4, on, false);
-        gfx_text(30, y + 7, items[i], on ? PAL.cyan : PAL.text, 2);
-        gfx_text(30, y + 24, subs[i], PAL.dim, 0);
+        int ph = h - 4;
+        int ty = y + (ph - 30) / 2;
+        panel_box(18, y, CW - 36, ph, on, false);
+        gfx_text(30, ty, items[i], on ? PAL.cyan : PAL.text, 2);
+        gfx_text(30, ty + 18, subs[i], PAL.dim, 0);
         y += h;
     }
     hint_c("UP/DOWN SELECT - PUSH OPEN - BACK", HINT_Y);
@@ -371,13 +385,16 @@ static void render_nav_menu(void) {
     title_c("NAVIGATION", 6);
     static const char *items[2] = {"NAVIGATION", "SATELLITE POSITION"};
     static const char *subs[2] = {"PHONE MAP / ROUTE", "LIVE LOCATION IMAGERY"};
-    const int h = 48;
-    int y = 56;
+    const int top = 56, bottom = HINT_Y - 4;
+    const int h = (bottom - top) / 2;
+    int y = top;
     for (int i = 0; i < 2; i++) {
         bool on = i == g.sel;
-        panel_box(18, y, CW - 36, h - 4, on, false);
-        gfx_text(30, y + 9, items[i], on ? PAL.cyan : PAL.text, 2);
-        gfx_text(30, y + 28, subs[i], PAL.dim, 0);
+        int ph = h - 4;
+        int ty = y + (ph - 34) / 2;
+        panel_box(18, y, CW - 36, ph, on, false);
+        gfx_text(30, ty, items[i], on ? PAL.cyan : PAL.text, 2);
+        gfx_text(30, ty + 19, subs[i], PAL.dim, 0);
         y += h;
     }
     hint_c("UP/DOWN SELECT - PUSH OPEN - BACK", HINT_Y);
@@ -564,19 +581,20 @@ static void render_perf_record_detail(void) {
 }
 
 static void render_perf_mode_boxes(void) {
-    const int mw = 94, mx[3] = {10, 110, 210};
+    const int mw = (CW - UI_MX * 2 - UI_GAP * 2) / 3;
     static const char *modes[3] = {"0-100", "100-0", "CUSTOM"};
     bool flash = !g.entered && ((int)(g.now / 260) % 2 == 0);
     for (int i = 0; i < 3; i++) {
+        int mx = UI_MX + i * (mw + UI_GAP);
         int selected = g.entered ? g.perf_mode : g.perf_mode_sel;
         bool on = selected == i;
-        panel_box(mx[i], 24, mw, 27, on, false);
+        panel_box(mx, 24, mw, 27, on, false);
         if (on) {
-            gfx_fill(mx[i] + 2, 26, mw - 4, 23,
+            gfx_fill(mx + 2, 26, mw - 4, 23,
                      (g.entered || flash) ? PAL.seltint : PAL.surface2);
-            gfx_rect(mx[i] + 1, 25, mw - 2, 25, on ? PAL.cyan : PAL.line);
+            gfx_rect(mx + 1, 25, mw - 2, 25, on ? PAL.cyan : PAL.line);
         }
-        gfx_text_center(mx[i] + mw / 2, 34, modes[i], on ? PAL.cyan : PAL.dim, 1);
+        gfx_text_center(mx + mw / 2, 34, modes[i], on ? PAL.cyan : PAL.dim, 1);
     }
 }
 
@@ -587,10 +605,12 @@ static void render_perf_edit(void) {
     char vs[16], os[16];
     snprintf(vs, sizeof vs, "%d", value);
     snprintf(os, sizeof os, "%d", old);
+    int bw = 232, bh = 132;
+    int bx = (CW - bw) / 2, by = (CH - bh) / 2;
     gfx_dim(0, 0, CW, CH, PAL.statusbg);
-    gfx_pxbox(44, 52, 232, 132, PAL.cyan, 1, PAL.panel);
-    gfx_text_center(CW / 2, 64, field == 0 ? "START SPEED" : "END SPEED", PAL.dim, 1);
-    int cy = 112;
+    gfx_pxbox(bx, by, bw, bh, PAL.cyan, 1, PAL.panel);
+    gfx_text_center(CW / 2, by + 12, field == 0 ? "START SPEED" : "END SPEED", PAL.dim, 1);
+    int cy = by + 60;
     float a = g.perf_edit_anim;
     int oldY, newY;
     if (g.perf_edit_dir > 0) {
@@ -602,8 +622,8 @@ static void render_perf_edit(void) {
     }
     if (a > 0.02f) gfx_text_center(CW / 2, oldY - 12, os, PAL.glyphoff, 4);
     gfx_text_center(CW / 2, newY - 12, vs, PAL.white, 5);
-    gfx_text_center(CW / 2, 158, "UP/DN ADJUST", PAL.dim, 0);
-    gfx_text_center(CW / 2, 170, "PUSH OK - BACK CANCEL", PAL.dim, 0);
+    gfx_text_center(CW / 2, by + bh - 24, "UP/DN ADJUST", PAL.dim, 0);
+    gfx_text_center(CW / 2, by + bh - 12, "PUSH OK - BACK CANCEL", PAL.dim, 0);
 }
 
 static void render_perf(void) {
@@ -614,8 +634,8 @@ static void render_perf(void) {
     render_perf_mode_boxes();
 
     if (!g.entered) {
-        gfx_text_center(CW / 2, 100, "SELECT MODE", PAL.text, 2);
-        gfx_text_center(CW / 2, 132,
+        gfx_text_center(CW / 2, CH / 2 - 30, "SELECT MODE", PAL.text, 2);
+        gfx_text_center(CW / 2, CH / 2 + 2,
                         g.perf_mode_sel == 0 ? "0-100" : g.perf_mode_sel == 1 ? "100-0" : "CUSTOM",
                         PAL.cyan, 2);
         gfx_text_center(CW / 2, HINT_Y, "L/R SELECT MODE - PUSH ENTER - BACK", PAL.dim, 0);
@@ -627,39 +647,44 @@ static void render_perf(void) {
         bool fa = g.perf_custom_focus == 0;
         bool fb = g.perf_custom_focus == 1;
         bool fc = g.perf_custom_focus == 2;
-        panel_box(10, 64, 145, 54, fa, false);
-        panel_box(165, 64, 145, 54, fb, false);
-        if (fa) gfx_rect(9, 63, 147, 56, PAL.cyan);
-        if (fb) gfx_rect(164, 63, 147, 56, PAL.cyan);
-        gfx_text(20, 72, "START", fa ? PAL.white : PAL.dim, 1);
-        gfx_text(175, 72, "END", fb ? PAL.white : PAL.dim, 1);
+        const int pw = (CW - UI_MX * 2 - UI_GAP) / 2;
+        const int py = 70, pht = 70;
+        const int x1 = UI_MX, x2 = UI_MX + pw + UI_GAP;
+        panel_box(x1, py, pw, pht, fa, false);
+        panel_box(x2, py, pw, pht, fb, false);
+        if (fa) gfx_rect(x1 - 1, py - 1, pw + 2, pht + 2, PAL.cyan);
+        if (fb) gfx_rect(x2 - 1, py - 1, pw + 2, pht + 2, PAL.cyan);
+        gfx_text(x1 + 10, py + 8, "START", fa ? PAL.white : PAL.dim, 1);
+        gfx_text(x2 + 10, py + 8, "END", fb ? PAL.white : PAL.dim, 1);
         snprintf(b, sizeof b, "%d", g.perf_speed_a);
-        gfx_text_right(146, 86, b, fa ? PAL.cyan : PAL.text, 3);
+        gfx_text_right(x1 + pw - 8, py + 26, b, fa ? PAL.cyan : PAL.text, 3);
         snprintf(b, sizeof b, "%d", g.perf_speed_b);
-        gfx_text_right(301, 86, b, fb ? PAL.cyan : PAL.text, 3);
-        gfx_text_center(CW / 2, 126,
+        gfx_text_right(x2 + pw - 8, py + 26, b, fb ? PAL.cyan : PAL.text, 3);
+        gfx_text_center(CW / 2, py + pht + 12,
                         g.perf_speed_a < g.perf_speed_b ? "ACCELERATE" : "DECELERATE",
                         PAL.green, 0);
-        panel_box(60, 146, 200, 34, fc, false);
-        if (fc) gfx_rect(59, 145, 202, 36, PAL.cyan);
-        gfx_text_center(CW / 2, 158, "CONFIRM", fc ? PAL.cyan : PAL.text, 2);
+        const int cw2 = 240, cy2 = py + pht + 32, chh = 40;
+        panel_box((CW - cw2) / 2, cy2, cw2, chh, fc, false);
+        if (fc) gfx_rect((CW - cw2) / 2 - 1, cy2 - 1, cw2 + 2, chh + 2, PAL.cyan);
+        gfx_text_center(CW / 2, cy2 + (chh - 14) / 2, "CONFIRM", fc ? PAL.cyan : PAL.text, 2);
         gfx_text_center(CW / 2, HINT_Y, "L/R SELECT  PUSH EDIT  UP/DN FOCUS  UP@START MODE", PAL.dim, 0);
         if (g.perf_edit) render_perf_edit();
         return;
     }
 
-    int sy = 80;
-    gfx_text(18, 68, "SPEED", PAL.dim, 0);
+    const int col2 = CW / 2 + 10;
+    const int vy = 92;
+    gfx_text(18, vy - 24, "SPEED", PAL.dim, 0);
     snprintf(b, sizeof b, "%d", (int)lroundf(gp->speed_kmh));
-    gfx_text(14, 92, b, PAL.white, 5);
-    gfx_text(72, 138, "KM/H", PAL.dim, 1);
-    gfx_text(186, 68, "TIME", PAL.dim, 0);
+    gfx_text(14, vy, b, PAL.white, 5);
+    gfx_text(72, vy + 46, "KM/H", PAL.dim, 1);
+    gfx_text(col2 + 4, vy - 24, "TIME", PAL.dim, 0);
     float t = (g.perf_state == 2) ? (float)(esp_timer_get_time() - g.perf_t0_us) / 1e6f : g.perf_time;
     snprintf(b, sizeof b, "%.3f", t);
-    gfx_text(182, 92, b, g.perf_state == 3 ? PAL.gold : PAL.white, 4);
-    gfx_text(186, 118, "DIST", PAL.dim, 0);
+    gfx_text(col2, vy, b, g.perf_state == 3 ? PAL.gold : PAL.white, 4);
+    gfx_text(col2 + 4, vy + 26, "DIST", PAL.dim, 0);
     snprintf(b, sizeof b, "%.0f M", (double)g.perf_dist);
-    gfx_text(182, 128, b, PAL.text, 1);
+    gfx_text(col2, vy + 36, b, PAL.text, 1);
 
     bool has_fix = (gp->fix_type >= 1 && gp->has_pos);
     const char *st;
@@ -672,8 +697,8 @@ static void render_perf(void) {
     default: st = "PUSH TO ARM"; sc = PAL.dim; break;
     }
     snprintf(b, sizeof b, "G %.2f / %.2f", s_perf_g, g.perf_trig_g100 / 100.0f);
-    gfx_text(186, 140, b, PAL.dim, 0);
-    gfx_text_center(CW / 2, 170, st, sc, 1);
+    gfx_text(col2 + 4, vy + 48, b, PAL.dim, 0);
+    gfx_text_center(CW / 2, HINT_Y - 24, st, sc, 1);
     if (!has_fix) gfx_text(6, HINT_Y, "PUSH: GPS DEBUG (ACQUIRE) - BACK", PAL.orange, 0);
     else if (g.perf_state == 0 || g.perf_state == 3)
         gfx_text(6, HINT_Y, "PUSH ARM - DOWN RECORDS - UP MODE - BACK", PAL.dim, 0);
@@ -754,14 +779,15 @@ static void render_nav(void) {
     bool full = g.nav_full != 0;
     int map_w = full ? CW : NAV_IMG_SIZE;
     int map_h = full ? CH : NAV_IMG_SIZE;
+    int map_x = full ? 0 : (CW - NAV_IMG_SIZE) / 2;   /* square map centred */
     char b[32];
 
     /* map image (server-rendered, heading-up, centred on us) */
     if (!g.entered) {
-        gfx_fill(0, 0, map_w, map_h, PAL.mapbg);
-        gfx_rect(0, 0, map_w, map_h, PAL.mapborder);
-        gfx_text_center(map_w / 2, map_h / 2 - 30, "LOCATION", PAL.cyan, 2);
-        gfx_text_center(map_w / 2, map_h / 2, "PUSH TO START", PAL.yellow, 1);
+        gfx_fill(map_x, 0, map_w, map_h, PAL.mapbg);
+        gfx_rect(map_x, 0, map_w, map_h, PAL.mapborder);
+        gfx_text_center(map_x + map_w / 2, map_h / 2 - 30, "LOCATION", PAL.cyan, 2);
+        gfx_text_center(map_x + map_w / 2, map_h / 2, "PUSH TO START", PAL.yellow, 1);
     } else {
         int mw = 0, mh = 0;
         const uint16_t *img = nav_frame_lock(&mw, &mh);
@@ -772,22 +798,23 @@ static void render_nav(void) {
                 else gfx_blit((CW - mw) / 2, (CH - mh) / 2, img, mw, mh, mw);
             }
         } else {
-            gfx_fill(0, 0, NAV_IMG_SIZE, NAV_IMG_SIZE, PAL.mapbg);
+            gfx_fill(map_x, 0, NAV_IMG_SIZE, NAV_IMG_SIZE, PAL.mapbg);
+            gfx_rect(map_x, 0, NAV_IMG_SIZE, NAV_IMG_SIZE, PAL.mapborder);
             if (img && mw > 0) {
-                int ox = (NAV_IMG_SIZE - mw) / 2;
+                int ox = map_x + (NAV_IMG_SIZE - mw) / 2;
                 int oy = (NAV_IMG_SIZE - mh) / 2;
                 gfx_blit(ox, oy, img, mw, mh, mw);
             }
         }
         nav_frame_unlock();
         if (!img) {
-            gfx_text_center(map_w / 2, map_h / 2,
+            gfx_text_center(map_x + map_w / 2, map_h / 2,
                             nav_status() == 4 ? "NO WIFI" : (nav_status() == 5 ? "NO GPS FIX" : "MAP LOADING..."),
                             PAL.dim, 1);
         }
 
         /* self arrow (heading-up -> always points up) */
-        int cx = full ? CW / 2 : NAV_IMG_SIZE / 2;
+        int cx = full ? CW / 2 : map_x + NAV_IMG_SIZE / 2;
         int cy = full ? CH / 2 : NAV_IMG_SIZE / 2;
         int ax[3] = { cx, cx - 9, cx + 9 };
         int ay[3] = { cy - 12, cy + 9, cy + 9 };
@@ -880,19 +907,20 @@ static void render_wifi_scan_list(void) {
     if (s_wifi_scan_sel >= n) s_wifi_scan_sel = n - 1;
     int start, end;
     windowed(n, s_wifi_scan_sel, 6, &start, &end);
-    int y = 22;
+    const int y0 = 22, rh = (HINT_Y - 4 - y0) / 6;
+    int y = y0;
     for (int i = start; i < end; i++) {
         char ssid[33], meta[48];
         int rssi = 0, auth = 0;
         if (!netcfg_wifi_scan_get(i, ssid, sizeof ssid, &rssi, &auth)) continue;
         bool saved = wifi_is_saved(ssid);
         bool on = i == s_wifi_scan_sel;
-        panel_box(8, y, CW - 16, 28, on, false);
-        gfx_text(16, y + 4, ssid, saved ? PAL.green : PAL.white, 1);
+        panel_box(8, y, CW - 16, rh - 4, on, false);
+        gfx_text(16, y + 7, ssid, saved ? PAL.green : PAL.white, 1);
         snprintf(meta, sizeof meta, "%d dBm  %s%s", rssi,
                  auth ? "LOCK" : "OPEN", saved ? "  SAVED" : "");
-        gfx_text(16, y + 16, meta, saved ? PAL.green : PAL.dim, 0);
-        y += 30;
+        gfx_text(16, y + 23, meta, saved ? PAL.green : PAL.dim, 0);
+        y += rh;
     }
     gfx_text(6, HINT_Y, "UP/DN SELECT - PUSH CONNECT - BACK", PAL.dim, 0);
 }
@@ -913,19 +941,20 @@ static void render_wifi_setup(void) {
     gfx_text(6, 122, "DEVICE ID", PAL.dim, 0);
     gfx_text(6, 134, cloud_sync_uid(), PAL.cyan, 1);
 
-    gfx_pxbox(6, 150, CW - 12, 40, PAL.line, 1, PAL.panel);
-    gfx_text(12, 157, "STATUS", PAL.dim, 0);
-    gfx_text(12, 172, st, netcfg_connected() ? PAL.green : PAL.yellow, 1);
+    int sy = CH - 86;
+    gfx_pxbox(6, sy, CW - 12, 44, PAL.line, 1, PAL.panel);
+    gfx_text(12, sy + 7, "STATUS", PAL.dim, 0);
+    gfx_text(12, sy + 22, st, netcfg_connected() ? PAL.green : PAL.yellow, 1);
 
     gfx_text(6, HINT_Y, "PUSH SCAN - BACK EXIT", PAL.dim, 0);
 }
 
 /* ================= TRACK GRID ================= */
-#define TRACK_CARD_W 150
-#define TRACK_CARD_H 170
 #define TRACK_GRID_GAP 10
-#define TRACK_GRID_X 5
+#define TRACK_GRID_X 10
 #define TRACK_GRID_Y 20
+#define TRACK_CARD_W ((CW - TRACK_GRID_X * 2 - TRACK_GRID_GAP) / 2)
+#define TRACK_CARD_H (CH - 46 - TRACK_GRID_Y)
 
 static void track_grid_move(int *idx, int n, int d, int lr) {
     if (!idx || n <= 0) return;
@@ -1033,22 +1062,24 @@ static void settings_val(int i, char *out) {
 static void render_settings(void) {
     gfx_fill(0, 0, CW, CH, PAL.stage);
     title_c("SETTINGS", 2);
-    const int K = 6, h = 32;
+    const int K = 6, y0 = 20;
+    const int h = (HINT_Y - 4 - y0) / K;
     int start, end;
     windowed(18, g.sel, K, &start, &end);
-    int y = 20;
+    int y = y0;
     for (int i = start; i < end; i++) {
         bool on = g.entered && i == g.sel;
-        panel_box(10, y, CW - 20, h - 4, on, false);
-        gfx_text(20, y + 7, settings_key(i), PAL.text, 2);
+        int ph = h - 4;
+        panel_box(10, y, CW - 20, ph, on, false);
+        gfx_text(20, y + (ph - 14) / 2, settings_key(i), PAL.text, 2);
         char v[16]; settings_val(i, v);
         bool editing = g.entered && g.set_edit && i == g.sel;
-        gfx_text_right(CW - 18, y + 7, v, editing ? PAL.yellow : PAL.cyan, 2);
+        gfx_text_right(CW - 18, y + (ph - 14) / 2, v, editing ? PAL.yellow : PAL.cyan, 2);
         y += h;
     }
     /* scroll indicators */
     if (start > 0) gfx_text(CW - 10, 4, "^", PAL.dim, 1);
-    if (end < 18) gfx_text(CW - 10, 20 + K * h - 14, "v", PAL.dim, 1);
+    if (end < 18) gfx_text(CW - 10, y0 + K * h - 14, "v", PAL.dim, 1);
     hint_c("UP/DN SELECT - L/R ADJUST - PUSH ACTION", HINT_Y);
 }
 
@@ -1094,7 +1125,7 @@ static void flash_bar(int y, int h, uint32_t total, const flash_seg_t *s, int n,
 static void flash_leg(int x, int y, uint16_t col, const char *label, const char *right) {
     gfx_fill(x, y + 2, 7, 7, col);
     gfx_text(x + 12, y, label, PAL.text, 0);
-    if (right && *right) gfx_text_right(310, y, right, PAL.dim, 0);
+    if (right && *right) gfx_text_right(CW - 10, y, right, PAL.dim, 0);
 }
 
 static void render_flash(void) {
@@ -1122,22 +1153,23 @@ static void render_flash(void) {
         {ifree, 0, PAL.surface2},
     };
 
+    const int col2 = CW / 2;
     snprintf(b, sizeof b, "ESP32-S3  %uMB", (unsigned)(itotal >> 20));
-    gfx_text(10, 20, b, PAL.cyan, 1);
+    gfx_text(10, SY(20), b, PAL.cyan, 1);
     flash_size(a, sizeof a, iused);
     snprintf(b, sizeof b, "ALLOC %s", a);
-    gfx_text_right(310, 20, b, PAL.dim, 0);
-    flash_bar(34, 16, itotal, iseg, 4, false);
-    flash_leg(10, 54, PAL.dim, "BOOT/NVS 64K", NULL);
+    gfx_text_right(CW - 10, SY(20), b, PAL.dim, 0);
+    flash_bar(SY(34), 16, itotal, iseg, 4, false);
+    flash_leg(10, SY(54), PAL.dim, "BOOT/NVS 64K", NULL);
     flash_size(a, sizeof a, app_b);
     snprintf(b, sizeof b, "APP %s", a);
-    flash_leg(160, 54, PAL.cyan, b, NULL);
+    flash_leg(col2, SY(54), PAL.cyan, b, NULL);
     flash_size(a, sizeof a, dat_b);
     snprintf(b, sizeof b, "DATA %s", a);
-    flash_leg(10, 68, PAL.green, b, NULL);
+    flash_leg(10, SY(68), PAL.green, b, NULL);
     flash_size(a, sizeof a, ifree);
     snprintf(b, sizeof b, "FREE %s", a);
-    flash_leg(160, 68, PAL.line, b, NULL);
+    flash_leg(col2, SY(68), PAL.line, b, NULL);
 
     uint32_t track_total = (uint32_t)TSTORE_EXT_SLOTS * 4096u;
     uint32_t sess_total = RACE_AREA_SIZE;
@@ -1153,30 +1185,30 @@ static void render_flash(void) {
         {log_total, log_used, PAL.purple},
     };
 
-    gfx_text(10, 84, "EXTERNAL W25Q128  16MB", PAL.cyan, 1);
+    gfx_text(10, SY(84), "EXTERNAL W25Q128  16MB", PAL.cyan, 1);
     flash_size(a, sizeof a, eused);
     snprintf(b, sizeof b, "USED %s", a);
-    gfx_text_right(310, 84, b, PAL.dim, 0);
-    flash_bar(96, 18, etotal, eseg, 3, true);
+    gfx_text_right(CW - 10, SY(84), b, PAL.dim, 0);
+    flash_bar(SY(96), 18, etotal, eseg, 3, true);
 
     flash_size(a, sizeof a, track_total);
     snprintf(b, sizeof b, "TRACK %s", a);
     snprintf(c, sizeof c, "%d/%d", tstore_count(), tstore_capacity());
-    flash_leg(10, 116, PAL.green, b, c);
+    flash_leg(10, SY(116), PAL.green, b, c);
     flash_size(a, sizeof a, sess_total);
     snprintf(b, sizeof b, "SESSION %s", a);
     snprintf(c, sizeof c, "%d/%d", race_store_count(), race_store_capacity());
-    flash_leg(10, 132, PAL.cyan, b, c);
+    flash_leg(10, SY(132), PAL.cyan, b, c);
     flash_size(a, sizeof a, log_total);
     snprintf(b, sizeof b, "RACE LOG %s", a);
     snprintf(c, sizeof c, "%d/%d", log_store_count(), log_store_capacity());
-    flash_leg(10, 148, PAL.purple, b, c);
+    flash_leg(10, SY(148), PAL.purple, b, c);
 
     flash_size(a, sizeof a, eused);
     flash_size(c, sizeof c, etotal);
     snprintf(b, sizeof b, "USED %s / %s", a, c);
-    gfx_text(10, 164, b, PAL.white, 1);
-    gfx_text(10, 180, "EXT: OUTLINE=CAPACITY  FILL=USED", PAL.dim, 0);
+    gfx_text(10, SY(164), b, PAL.white, 1);
+    gfx_text(10, SY(180), "EXT: OUTLINE=CAPACITY  FILL=USED", PAL.dim, 0);
     hint_c("BACK EXIT", HINT_Y);
 }
 
@@ -1185,12 +1217,14 @@ static void render_sound(void) {
     gfx_fill(0, 0, CW, CH, PAL.stage);
     title_c("SOUND", 2);
     static const char *keys[5] = {"VOLUME", "CONFIRM", "CALIB", "3D FIX", "MAX DUDUDU"};
-    const int h = 34;
-    int y = 26;
+    const int y0 = 26;
+    const int h = (HINT_Y - 4 - y0) / 5;
+    int y = y0;
     for (int i = 0; i < 5; i++) {
         bool on = i == g.sel;
-        panel_box(10, y, CW - 20, h - 4, on, false);
-        gfx_text(20, y + 7, keys[i], PAL.text, 2);
+        int ph = h - 4;
+        panel_box(10, y, CW - 20, ph, on, false);
+        gfx_text(20, y + (ph - 14) / 2, keys[i], PAL.text, 2);
         char v[16];
         if (i == 0) snprintf(v, sizeof v, "%d%%", g.set_sound_vol);
         else if (i == 4) strcpy(v, "PLAY");
@@ -1198,7 +1232,7 @@ static void render_sound(void) {
             bool b = i == 1 ? g.set_snd_confirm : (i == 2 ? g.set_snd_calib : g.set_snd_fix);
             strcpy(v, b ? "ON" : "OFF");
         }
-        gfx_text_right(CW - 18, y + 7, v, PAL.cyan, 2);
+        gfx_text_right(CW - 18, y + (ph - 14) / 2, v, PAL.cyan, 2);
         y += h;
     }
     hint_c("UP/DN SELECT - L/R VOLUME - PUSH ACTION - BACK", HINT_Y);
@@ -1206,8 +1240,8 @@ static void render_sound(void) {
 
 /* ================= IMU DEBUG (real MPU6050) ================= */
 static void dbg_bar(int y, const char *label, float v, float half, uint16_t col) {
-    gfx_text(160, y, label, PAL.dim, 0);
-    int x0 = 176, w = 96, xc = x0 + w / 2;
+    const int x0 = 200, w = CW - x0 - 70, xc = x0 + w / 2;
+    gfx_text(x0 - 26, y, label, PAL.dim, 0);
     gfx_fill(x0, y + 1, w, 6, PAL.surface2);
     gfx_vline(xc, y - 1, 9, PAL.centerline);
     float f = v / half; if (f > 1) f = 1; if (f < -1) f = -1;
@@ -1215,7 +1249,7 @@ static void dbg_bar(int y, const char *label, float v, float half, uint16_t col)
     if (len >= 0) gfx_fill(xc, y + 2, len, 4, col);
     else          gfx_fill(xc + len, y + 2, -len, 4, col);
     char b[12]; u_fmt_f(b, sizeof b, v, 2);
-    gfx_text(280, y, b, PAL.text, 0);
+    gfx_text(CW - 60, y, b, PAL.text, 0);
 }
 
 static void render_imu_debug(void) {
@@ -1225,7 +1259,7 @@ static void render_imu_debug(void) {
              g.imu_ok ? PAL.green : PAL.red, 1);
 
     /* bubble level (tilt from accel X/Y) */
-    int cx = 84, cy = 128, R = 68;
+    int cx = 90, cy = CH / 2 + 4, R = 88;
     gfx_circle(cx, cy, R, PAL.centerline);
     gfx_circle(cx, cy, R / 2, PAL.centerline);
     gfx_hline(cx - R, cy, 2 * R, PAL.centerline);
@@ -1245,15 +1279,17 @@ static void render_imu_debug(void) {
     gfx_text(cx - 12, cy + R + 5, "TILT", PAL.dim, 0);
 
     /* G force, calibrated to the boot pose (0 at rest) */
-    gfx_text(160, 34, "G FORCE", PAL.cyan, 0);
-    dbg_bar(48, "GX", g.i_ax, 2.0f, PAL.green);
-    dbg_bar(68, "GY", g.i_ay, 2.0f, PAL.green);
-    dbg_bar(88, "GZ", g.i_az, 2.0f, PAL.cyan);
+    const int rx = 174, by = 40, step = 22;
+    gfx_text(rx, by, "G FORCE", PAL.cyan, 0);
+    dbg_bar(by + 16, "GX", g.i_ax, 2.0f, PAL.green);
+    dbg_bar(by + 16 + step, "GY", g.i_ay, 2.0f, PAL.green);
+    dbg_bar(by + 16 + step * 2, "GZ", g.i_az, 2.0f, PAL.cyan);
     /* rotation rate */
-    gfx_text(160, 108, "RATE d/s", PAL.cyan, 0);
-    dbg_bar(122, "RX", g.i_gx, 250.0f, PAL.yellow);
-    dbg_bar(142, "RY", g.i_gy, 250.0f, PAL.yellow);
-    dbg_bar(162, "RZ", g.i_gz, 250.0f, PAL.orange);
+    const int ry = by + 16 + step * 3 + 14;
+    gfx_text(rx, ry, "RATE d/s", PAL.cyan, 0);
+    dbg_bar(ry + 16, "RX", g.i_gx, 250.0f, PAL.yellow);
+    dbg_bar(ry + 16 + step, "RY", g.i_gy, 250.0f, PAL.yellow);
+    dbg_bar(ry + 16 + step * 2, "RZ", g.i_gz, 250.0f, PAL.orange);
 
     char t[16];
     {
@@ -1261,31 +1297,34 @@ static void render_imu_debug(void) {
         float h1 = a3[(g.i_vaxis + 1) % 3], h2 = a3[(g.i_vaxis + 2) % 3];
         u_fmt_f(t, sizeof t, sqrtf(h1 * h1 + h2 * h2), 2);
     }
-    gfx_text(160, 180, "|G|", PAL.dim, 0);
-    gfx_text(182, 180, t, PAL.white, 0);
+    const int ty = ry + 16 + step * 3 + 14;
+    gfx_text(rx, ty, "|G|", PAL.dim, 0);
+    gfx_text(rx + 22, ty, t, PAL.white, 0);
     u_fmt_f(t, sizeof t, g.i_gmax, 2);
-    gfx_text(228, 180, "PEAK", PAL.dim, 0);
-    gfx_text(256, 180, t, PAL.gold, 0);
+    gfx_text(rx + 80, ty, "PEAK", PAL.dim, 0);
+    gfx_text(rx + 110, ty, t, PAL.gold, 0);
 
     u_fmt_f(t, sizeof t, g.i_temp, 1);
-    gfx_text(160, 196, "TEMP", PAL.dim, 0);
-    gfx_text(190, 196, t, PAL.text, 0);
-    gfx_text(224, 196, "C", PAL.dim, 0);
+    gfx_text(rx, ty + 18, "TEMP", PAL.dim, 0);
+    gfx_text(rx + 30, ty + 18, t, PAL.text, 0);
+    gfx_text(rx + 66, ty + 18, "C", PAL.dim, 0);
 
-    gfx_text(6, 216, "PUSH TARE - BACK EXIT", PAL.dim, 0);
+    gfx_text(6, HINT_Y, "PUSH TARE - BACK EXIT", PAL.dim, 0);
 }
 
 /* ================= MODE SELECT ================= */
-static void mode_box(int y, const char *name, const char *sub, bool sel) {
-    panel_box(30, y, CW - 60, 56, sel, false);
-    gfx_text_center(CW / 2, y + 14, name, sel ? PAL.cyan : PAL.white, 1);
-    gfx_text_center(CW / 2, y + 34, sub, sel ? PAL.text2 : PAL.dim, 1);
+static void mode_box(int y, int h, const char *name, const char *sub, bool sel) {
+    panel_box(30, y, CW - 60, h, sel, false);
+    gfx_text_center(CW / 2, y + h / 2 - 14, name, sel ? PAL.cyan : PAL.white, 1);
+    gfx_text_center(CW / 2, y + h / 2 + 6, sub, sel ? PAL.text2 : PAL.dim, 1);
 }
 static void render_mode_select(void) {
     gfx_fill(0, 0, CW, CH, PAL.stage);
     title_c("SELECT MODE", 6);
-    mode_box(52, "NEW TRACK", "MAP + RACE MODE", g.sel == 0);
-    mode_box(128, "RECORDED TRACK", "KNOWN TRACK", g.sel == 1);
+    const int y0 = 52, gap = 12;
+    const int bh = (HINT_Y - 4 - y0 - gap) / 2;
+    mode_box(y0, bh, "NEW TRACK", "MAP + RACE MODE", g.sel == 0);
+    mode_box(y0 + bh + gap, bh, "RECORDED TRACK", "KNOWN TRACK", g.sel == 1);
     hint_c("UP/DOWN SELECT - PUSH ENTER - BACK", HINT_Y);
 }
 
@@ -1366,14 +1405,15 @@ static void render_record_track(void) {
     const char *fx = gp->fix_type == 2 ? "3D FIX" : (gp->fix_type == 1 ? "2D FIX" : "NO FIX");
     gfx_text(6, 18, fx, gp->fix_type == 2 ? PAL.green : PAL.orange, 1);
     snprintf(b, sizeof b, "SAT %d", gp->sats_used);
-    gfx_text(72, 18, b, PAL.dim, 1);
+    gfx_text(SX(72), 18, b, PAL.dim, 1);
     if (g.rec_state == 1) {
         bool blink = ((int)(g.now / 400)) % 2 == 0;
-        gfx_text(180, 18, "REC", blink ? PAL.red : PAL.dim, 1);
+        gfx_text(SX(180), 18, "REC", blink ? PAL.red : PAL.dim, 1);
     }
 
     /* live recorded path */
-    int mx = 4, my = 36, mw = 184, mh = 160;
+    int rx = CW - 116;
+    int mx = 4, my = 36, mw = rx - 12, mh = CH - my - 26;
     gfx_fill(mx, my, mw, mh, PAL.mapbg);
     gfx_rect(mx, my, mw, mh, PAL.mapborder);
     if (g.rec_n > 1 && g.rec_pts) {
@@ -1434,7 +1474,6 @@ static void render_record_track(void) {
     }
 
     /* stats + hint */
-    int rx = 196;
     if (g.rec_state == 1) {
         char tb[24];
         snprintf(b, sizeof b, "LAP %d", g.rec_laps + 1);
@@ -1475,9 +1514,9 @@ static void render_record_track(void) {
     else { hint = "WAIT 3D FIX"; hc = PAL.orange; }
     gfx_text(rx, 132, hint, hc, 1);
     if (gp->fix_type < 2)
-        gfx_text(6, 210, "DOWN: GPS DEBUG   BACK CANCEL", PAL.orange, 0);
+        gfx_text(6, HINT_Y, "DOWN: GPS DEBUG   BACK CANCEL", PAL.orange, 0);
     else
-        gfx_text(6, 210, "PUSH START/FINISH   BACK CANCEL", PAL.dim, 0);
+        gfx_text(6, HINT_Y, "PUSH START/FINISH   BACK CANCEL", PAL.dim, 0);
 }
 
 /* ================= RECORDED LAPS / FUSION ================= */
@@ -1490,8 +1529,9 @@ static pt_t rec_norm_point(pt_t m) {
 static void render_rec_lap_select(void) {
     gfx_fill(0, 0, CW, CH, PAL.stage);
     title_c("RECORDED LAPS", 4);
+    const int mapw = CW * 55 / 100;
     if (!s_map_ready) {
-        map_init(&s_map, 4, 20, 176, 194);
+        map_init(&s_map, 4, 20, mapw, CH - 50);
         s_map_ready = true;
     }
     map_begin(&s_map);
@@ -1513,7 +1553,8 @@ static void render_rec_lap_select(void) {
 
     int start, end;
     windowed(g.rec_lap_n + 1, g.rec_sel_cursor, 5, &start, &end);
-    int x = 190, y = 30, rh = 28;
+    int x = 4 + mapw + 10, y = 30;
+    int rh = (CH - 30 - 44) / 5;
     for (int i = start; i < end; i++) {
         bool cur = i == g.rec_sel_cursor;
         if (i < g.rec_lap_n) {
@@ -1540,15 +1581,15 @@ static void render_rec_lap_select(void) {
         y += rh;
     }
     char b[32]; snprintf(b, sizeof b, "%d LAPS SELECTED", rec_selected_count());
-    gfx_text(6, 220, b, PAL.dim, 0);
-    gfx_text_center(CW / 2, 232, "UP/DN SELECT  PUSH TOGGLE/BUILD  BACK", PAL.dim, 0);
+    gfx_text(6, CH - 24, b, PAL.dim, 0);
+    gfx_text_center(CW / 2, CH - 12, "UP/DN SELECT  PUSH TOGGLE/BUILD  BACK", PAL.dim, 0);
 }
 
 static void render_rec_preview(void) {
     gfx_fill(0, 0, CW, CH, PAL.stage);
     title_c("FUSED TRACK", 4);
     if (!s_map_ready) {
-        map_init(&s_map, 4, 22, CW - 8, 190);
+        map_init(&s_map, 4, 22, CW - 8, CH - 56);
         map_set_track(&s_map, &g.sessionTrack);
         s_map_ready = true;
     }
@@ -1558,7 +1599,7 @@ static void render_rec_preview(void) {
     pt_t sp = track_point_at(&g.sessionTrack, 0);
     pt_t st = track_tangent_at(&g.sessionTrack, 0);
     map_start_checker_at(&s_map, sp, st, RGB565(0, 0, 0));
-    gfx_text_center(CW / 2, 216, "PUSH CONFIRM - BACK REDO", PAL.dim, 0);
+    gfx_text_center(CW / 2, CH - 26, "PUSH CONFIRM - BACK REDO", PAL.dim, 0);
 }
 
 /* ================= RACING ================= */
@@ -1598,6 +1639,7 @@ static void racing_map(bool recorded, engine_t *e, float dt) {
         map_trace(&s_map, e->laps[l].gps, e->laps[l].nGps, PAL.gpstracehist, 2);
     map_trace(&s_map, e->gpsLapTrace, e->nGps, PAL.gpstrace, 2);
     map_trail(&s_map, e);
+    if (!e->track) return;
     if (recorded) {
         float sf = track_line_fraction(e->track);
         pt_t sp = track_point_at(e->track, sf);
@@ -1706,7 +1748,7 @@ static void render_racing_panel(bool recorded, engine_t *e, float dt) {
         float delta_show = delta_display_value(e);
         u_fmt_delta(b2, sizeof b2, delta_show, 3);
         uint16_t dc = fabsf(delta_show) < DELTA_DEADBAND_S ? PAL.dim : (delta_show > 0 ? PAL.red : PAL.green);
-        gfx_text_right(236, 3, b2, dc, 2);
+        gfx_text_right(SX(236), 3, b2, dc, 2);
     } else if (g.panel == 1) {
         float delta_show = delta_display_value(e);
         bool neutral = !isfinite((double)delta_show) || fabsf(delta_show) < DELTA_DEADBAND_S;
@@ -1724,19 +1766,21 @@ static void render_racing_panel(bool recorded, engine_t *e, float dt) {
         gfx_text_ext_center(CW / 2, 22, b, PAL.white, 5, 4);
 
         /* Live lap time is the second line. */
-        gfx_text_ext(12, 70, "LIVE", PAL.white, 1, 4);
+        int ly = top_h / 2 + 6;
+        gfx_text_ext(12, ly, "LIVE", PAL.white, 1, 4);
         u_fmt_time(b, sizeof b, e->elapsed);
-        gfx_text_ext_center(CW / 2, 88, b, PAL.white, 4, 4);
+        gfx_text_ext_center(CW / 2, ly + 18, b, PAL.white, 4, 4);
 
         /* Best lap below the coloured header. */
-        gfx_text_ext(12, 168, "BEST", PAL.gold, 1, 4);
+        int by = top_h + 8;
+        gfx_text_ext(12, by, "BEST", PAL.gold, 1, 4);
         if (e->hasBestLap) {
             snprintf(b2, sizeof b2, "L%d", e->bestIndex);
-            gfx_text_ext_right(CW - 12, 168, b2, PAL.gold, 1, 4);
+            gfx_text_ext_right(CW - 12, by, b2, PAL.gold, 1, 4);
             u_fmt_time(b, sizeof b, e->bestTime);
-            gfx_text_ext_center(CW / 2, 190, b, PAL.white, 4, 4);
+            gfx_text_ext_center(CW / 2, by + 22, b, PAL.white, 4, 4);
         } else {
-            gfx_text_ext_center(CW / 2, 190, "--:--.---", PAL.dim, 4, 4);
+            gfx_text_ext_center(CW / 2, by + 22, "--:--.---", PAL.dim, 4, 4);
         }
     } else if (g.panel == 2) {
         gps_state_t *gp = gps_get();
@@ -1750,59 +1794,64 @@ static void render_racing_panel(bool recorded, engine_t *e, float dt) {
 
         /* large G-G plot on the left, with absolute FWD/RIGHT/LEFT/REV
          * component values in its four corners */
-        map_draw_gmeter(10, 46, 156, 148, e->gLat, e->gLong,
+        const int gx = 14, gy = 50;
+        const int gw = CW * 45 / 100, gh = CH - gy - 34;
+        map_draw_gmeter(gx, gy, gw, gh, e->gLat, e->gLong,
                         e->gTrail, e->nGTrail, 2);
         char gv[16];
         u_fmt_f(gv, sizeof gv, e->gLong > 0 ? e->gLong : 0, 2);
-        gfx_text_center(88, 22, "FWD", PAL.dim, 0);
-        gfx_text_center(88, 32, gv, PAL.white, 1);
+        gfx_text_center(gx + gw / 2, gy - 26, "FWD", PAL.dim, 0);
+        gfx_text_center(gx + gw / 2, gy - 16, gv, PAL.white, 1);
         u_fmt_f(gv, sizeof gv, e->gLat > 0 ? e->gLat : 0, 2);
-        gfx_text_right(170, 108, "RIGHT", PAL.dim, 0);
-        gfx_text_right(170, 119, gv, PAL.white, 1);
+        gfx_text_right(gx + gw + 4, gy + gh / 2 - 6, "RIGHT", PAL.dim, 0);
+        gfx_text_right(gx + gw + 4, gy + gh / 2 + 5, gv, PAL.white, 1);
         u_fmt_f(gv, sizeof gv, e->gLat < 0 ? -e->gLat : 0, 2);
-        gfx_text(4, 108, "LEFT", PAL.dim, 0);
-        gfx_text(4, 119, gv, PAL.white, 1);
+        gfx_text(4, gy + gh / 2 - 6, "LEFT", PAL.dim, 0);
+        gfx_text(4, gy + gh / 2 + 5, gv, PAL.white, 1);
         u_fmt_f(gv, sizeof gv, e->gLong < 0 ? -e->gLong : 0, 2);
-        gfx_text_center(88, 202, "REV", PAL.dim, 0);
-        gfx_text_center(88, 212, gv, PAL.white, 1);
+        gfx_text_center(gx + gw / 2, gy + gh + 4, "REV", PAL.dim, 0);
+        gfx_text_center(gx + gw / 2, gy + gh + 14, gv, PAL.white, 1);
 
         /* speed + distance, same information as before */
+        const int cx2 = gx + gw + 40;
+        const int rx2 = CW - 12;
         int sx = (int)lroundf(engine_speed_kmh(e));
         snprintf(b, sizeof b, "%d", sx);
-        gfx_text(188, 20, "SPEED", PAL.dim, 0);
-        gfx_text(184, 28, b, PAL.white, 6);
-        gfx_text(190, 84, "KM/H", PAL.dim, 0);
+        gfx_text(cx2, 20, "SPEED", PAL.dim, 0);
+        gfx_text(cx2 - 4, 28, b, PAL.white, 6);
+        gfx_text(cx2 + 2, 84, "KM/H", PAL.dim, 0);
         snprintf(b, sizeof b, "%.0f M", engine_dist_m(e));
-        gfx_text(190, 102, "DIST", PAL.dim, 0);
-        gfx_text(190, 114, b, PAL.cyan, 1);
+        gfx_text(cx2 + 2, 102, "DIST", PAL.dim, 0);
+        gfx_text(cx2 + 2, 114, b, PAL.cyan, 1);
 
         /* real GNSS status in the lower-right */
-        gfx_hline(186, 136, 124, PAL.line2);
-        gfx_text(188, 142, "GNSS", PAL.cyan, 0);
+        const int gy2 = 136, gs = 16;
+        gfx_hline(cx2 - 2, gy2, rx2 - cx2 + 2, PAL.line2);
+        gfx_text(cx2, gy2 + 6, "GNSS", PAL.cyan, 0);
         snprintf(b, sizeof b, "%d/%d", sats_used, sats_vis);
-        gfx_text(188, 156, "SATS", PAL.dim, 0);
-        gfx_text_right(310, 156, b, sats_used ? PAL.green : PAL.red, 0);
+        gfx_text(cx2, gy2 + 6 + gs, "SATS", PAL.dim, 0);
+        gfx_text_right(rx2, gy2 + 6 + gs, b, sats_used ? PAL.green : PAL.red, 0);
         u_fmt_f(b, sizeof b, hdop, 1);
-        gfx_text(188, 170, "HDOP", PAL.dim, 0);
-        gfx_text_right(310, 170, b, PAL.text, 0);
-        gfx_text(188, 184, "FIX", PAL.dim, 0);
-        gfx_text_right(310, 184, fix_str(fix), fix ? PAL.green : PAL.red, 0);
+        gfx_text(cx2, gy2 + 6 + gs * 2, "HDOP", PAL.dim, 0);
+        gfx_text_right(rx2, gy2 + 6 + gs * 2, b, PAL.text, 0);
+        gfx_text(cx2, gy2 + 6 + gs * 3, "FIX", PAL.dim, 0);
+        gfx_text_right(rx2, gy2 + 6 + gs * 3, fix_str(fix), fix ? PAL.green : PAL.red, 0);
         u_fmt_f(b, sizeof b, alt, 1);
-        gfx_text(188, 198, "ALT", PAL.dim, 0);
-        gfx_text_right(310, 198, b, PAL.text, 0);
+        gfx_text(cx2, gy2 + 6 + gs * 4, "ALT", PAL.dim, 0);
+        gfx_text_right(rx2, gy2 + 6 + gs * 4, b, PAL.text, 0);
         snprintf(b, sizeof b, "%d", hdg);
-        gfx_text(188, 212, "HDG", PAL.dim, 0);
-        gfx_text_right(310, 212, b, PAL.text, 0);
+        gfx_text(cx2, gy2 + 6 + gs * 5, "HDG", PAL.dim, 0);
+        gfx_text_right(rx2, gy2 + 6 + gs * 5, b, PAL.text, 0);
         if (real) {
             snprintf(b, sizeof b, "%s", gps_pps_ok() ? "PPS" : "--");
-            gfx_text(188, 226, "SYNC", PAL.dim, 0);
-            gfx_text_right(310, 226, b, gps_pps_ok() ? PAL.green : PAL.dim, 0);
+            gfx_text(cx2, gy2 + 6 + gs * 6, "SYNC", PAL.dim, 0);
+            gfx_text_right(rx2, gy2 + 6 + gs * 6, b, gps_pps_ok() ? PAL.green : PAL.dim, 0);
         }
     } else {
         gfx_fill(0, 0, CW, CH, PAL.stage);
         title_c("SECTOR SPLITS", 6);
-        int n = recorded ? e->track->nsec : g.session_nsec;
-        const float *sections = recorded ? e->track->sections : g.sessionSections;
+        int n = (recorded && e->track) ? e->track->nsec : g.session_nsec;
+        const float *sections = (recorded && e->track) ? e->track->sections : g.sessionSections;
         float deltas[MAX_SECTIONS];
         engine_section_deltas(e, deltas);
         int cur = -1;
@@ -1813,20 +1862,23 @@ static void render_racing_panel(bool recorded, engine_t *e, float dt) {
             hint_c("NO SECTION DATA", 80);
         } else {
             float start = 0;
+            const int rh = (HINT_Y - 8 - 26) / 6;
             for (int i = 0; i < n && i < 6; i++) {
-                int y = 26 + i * 26;
+                int y = 26 + i * rh;
+                int ph = rh - 4;
+                int ty = y + (ph - 11) / 2;
                 bool on = i == cur;
-                gfx_pxbox(12, y, CW - 24, 24, on ? PAL.cyan : PAL.line, 1, on ? PAL.seltint : PAL.surface);
+                gfx_pxbox(12, y, CW - 24, ph, on ? PAL.cyan : PAL.line, 1, on ? PAL.seltint : PAL.surface);
                 snprintf(b, sizeof b, "S%d", i + 1);
-                gfx_text(20, y + 8, b, PAL.white, 1);
+                gfx_text(20, ty, b, PAL.white, 1);
                 snprintf(b, sizeof b, "%d-%d%%", (int)(start * 100), (int)(sections[i] * 100));
-                gfx_text(70, y + 8, b, PAL.dim, 1);
+                gfx_text(70, ty, b, PAL.dim, 1);
                 if (isnan(deltas[i])) {
-                    gfx_text_right(CW - 20, y + 8, "--.---", PAL.dim, 1);
+                    gfx_text_right(CW - 20, ty, "--.---", PAL.dim, 1);
                 } else {
                     u_fmt_delta(b2, sizeof b2, deltas[i], 3);
                     uint16_t c = fabsf(deltas[i]) < 0.02f ? PAL.dim : (deltas[i] > 0 ? PAL.red : PAL.green);
-                    gfx_text_right(CW - 20, y + 8, b2, c, 1);
+                    gfx_text_right(CW - 20, ty, b2, c, 1);
                 }
                 start = sections[i];
             }
@@ -1840,7 +1892,8 @@ static void render_racing_panel(bool recorded, engine_t *e, float dt) {
 static void render_lap_select(void) {
     char b[24];
     gfx_fill(0, 0, CW, CH, PAL.stage);
-    if (!s_map_ready) { map_init(&s_map, 0, 0, 176, 226); if (g.engine.track) map_set_track(&s_map, g.engine.track); s_map_ready = true; }
+    const int mapw = CW * 55 / 100;
+    if (!s_map_ready) { map_init(&s_map, 0, 0, mapw, CH); if (g.engine.track) map_set_track(&s_map, g.engine.track); s_map_ready = true; }
     map_begin(&s_map);
     map_centerline(&s_map, PAL.centerline, 2);
     for (int i = 0; i < g.engine.nLaps; i++)
@@ -1849,21 +1902,25 @@ static void render_lap_select(void) {
     title_c("SELECT LAPS", 6);
     int start, end;
     windowed(g.engine.nLaps, g.sel, 5, &start, &end);
+    const int lx = mapw + 10, lw = CW - lx - 8;
+    const int rh = (CH - 24 - 60) / 5;
     for (int i = start; i < end; i++) {
-        int y = 24 + (i - start) * 24;
+        int y = 24 + (i - start) * rh;
+        int ph = rh - 4;
+        int ty = y + (ph - 11) / 2;
         bool cur = i == g.sel;
-        gfx_pxbox(182, y, 132, 22, cur ? PAL.white : PAL.line, 1, PAL.surface);
-        gfx_fill(190, y + 7, 8, 8, g.lapChecked[i] ? PAL.green : PAL.checkboxoff);
+        gfx_pxbox(lx, y, lw, ph, cur ? PAL.white : PAL.line, 1, PAL.surface);
+        gfx_fill(lx + 8, ty + 1, 8, 8, g.lapChecked[i] ? PAL.green : PAL.checkboxoff);
         snprintf(b, sizeof b, "L%d", g.engine.laps[i].index);
-        gfx_text(206, y + 8, b, PAL.dim, 1);
+        gfx_text(lx + 24, ty, b, PAL.dim, 1);
         u_fmt_time(b, sizeof b, g.engine.laps[i].time);
-        gfx_text_right(310, y + 8, b, PAL.text2, 1);
+        gfx_text_right(CW - 12, ty, b, PAL.text2, 1);
     }
     int nsel = 0;
     for (int i = 0; i < g.engine.nLaps; i++) if (g.lapChecked[i]) nsel++;
     snprintf(b, sizeof b, "PICKED %d / MIN 2", nsel);
-    gfx_text(182, 190, b, PAL.dim, 0);
-    gfx_text(182, 206, "PUSH CHECK - 2xPUSH GO", PAL.dim, 0);
+    gfx_text(lx, CH - 34, b, PAL.dim, 0);
+    gfx_text(lx, CH - 20, "PUSH CHECK - 2xPUSH GO", PAL.dim, 0);
 }
 
 /* ================= SECTION MARKING ================= */
@@ -1871,7 +1928,8 @@ static void render_section(void) {
     char b[32];
     gfx_fill(0, 0, CW, CH, PAL.stage);
     if (g.sessionTrack.N <= 0) { title_c("SECTION", 6); hint_c("NO ACTIVE TRACK", 100); return; }
-    if (!s_map_ready) { map_init(&s_map, 0, 0, 176, 226); map_set_track(&s_map, &g.sessionTrack); s_map_ready = true; }
+    const int mapw = CW * 55 / 100;
+    if (!s_map_ready) { map_init(&s_map, 0, 0, mapw, CH); map_set_track(&s_map, &g.sessionTrack); s_map_ready = true; }
     map_begin(&s_map);
     map_track_ribbon(&s_map, g.sessionTrack.widthM > 0 ? g.sessionTrack.widthM : TRACK_WIDTH_M, PAL.line2);
     map_centerline(&s_map, PAL.dim, 3);
@@ -1881,20 +1939,21 @@ static void render_section(void) {
     bool blink = ((int)(g.now / 250)) % 2 == 0;
     map_marker(&s_map, g.sec_pos, PAL.orange, 5, blink);
     title_c("SECTION", 6);
+    const int rx = mapw + 12;
     snprintf(b, sizeof b, "MARKED %d", g.sec_n);
-    gfx_text(182, 24, b, PAL.orange, 1);
+    gfx_text(rx, 24, b, PAL.orange, 1);
     snprintf(b, sizeof b, "POS %d%%", (int)(g.sec_pos * 100));
-    gfx_text(182, 40, b, PAL.orange, 1);
+    gfx_text(rx, 42, b, PAL.orange, 1);
     snprintf(b, sizeof b, "REMAIN %d%%", (int)((1 - g.sec_prev) * 100));
-    gfx_text(182, 56, b, PAL.orange, 1);
+    gfx_text(rx, 60, b, PAL.orange, 1);
     if (!isnan(g.sec_cand)) {
         snprintf(b, sizeof b, "CAND %d%%", (int)(g.sec_cand * 100));
-        gfx_text(182, 72, b, PAL.yellow, 1);
+        gfx_text(rx, 78, b, PAL.yellow, 1);
     }
-    gfx_text(182, 168, "UP/DOWN MOVE", PAL.dim, 1);
-    gfx_text(182, 184, "PUSH MARK", PAL.dim, 1);
-    gfx_text(182, 200, "2xPUSH FINISH", PAL.dim, 1);
-    gfx_text(182, 216, "BACK EXIT", PAL.dim, 1);
+    gfx_text(rx, CH - 70, "UP/DOWN MOVE", PAL.dim, 1);
+    gfx_text(rx, CH - 54, "PUSH MARK", PAL.dim, 1);
+    gfx_text(rx, CH - 38, "2xPUSH FINISH", PAL.dim, 1);
+    gfx_text(rx, CH - 22, "BACK EXIT", PAL.dim, 1);
 }
 
 /* ================= VEHICLE SELECT ================= */
@@ -1936,15 +1995,18 @@ static void render_vehicle(void) {
     title_c((s_vehicle_after == VEH_AFTER_SAVE_LOG ||
              s_vehicle_after == VEH_AFTER_SAVE_NEW) ?
             "SAVE RACE LOG - VEHICLE" : "SELECT VEHICLE", 3);
-    const int bx = 8, by = 20, bw = 96, bh = 86, gap = 8;
+    const int bx = 8, by = 20, gap = 8;
+    const int bw = (CW - bx * 2 - gap * 2) / 3;
+    const int bh = (HINT_Y - 6 - by - 5) / 2;
     for (int i = 0; i < VEH_COUNT; i++) {
         int col = i % 3, row = i / 3;
         int x = bx + col * (bw + gap), y = by + row * (bh + 5);
         bool on = i == g.sel;
         gfx_pxbox(x, y, bw, bh, on ? PAL.cyan : PAL.line, 1,
                   on ? PAL.seltint : PAL.panel);
-        vehicle_logo(x + (bw - VEH_LOGO_W) / 2, y + 2, VEH_LOGO_W, VEH_LOGO_H, i, on);
-        gfx_text_center(x + bw / 2, y + 65, VEH_NAMES[i],
+        int ly = y + (bh - VEH_LOGO_H - 14) / 2;
+        vehicle_logo(x + (bw - VEH_LOGO_W) / 2, ly, VEH_LOGO_W, VEH_LOGO_H, i, on);
+        gfx_text_center(x + bw / 2, ly + VEH_LOGO_H + 3, VEH_NAMES[i],
                         on ? VEH_COLORS[i] : PAL.dim, 1);
     }
     hint_c("L/R U/D SELECT - PUSH CONFIRM", HINT_Y);
@@ -1956,16 +2018,18 @@ static void render_naming(void) {
     gfx_fill(0, 0, CW, CH, PAL.stage);
     title_c("NAME TRACK", 6);
     char big[2] = {g.avail[g.sel], 0};
-    gfx_text_center(CW / 2, 40, big, PAL.cyan, 8);
+    int big_y = CH / 2 - 60;
+    gfx_text_center(CW / 2, big_y, big, PAL.cyan, 8);
     int step = 8, total = g.navail * step;
     int x0 = (CW - total) / 2;
+    int row_y = big_y + 110;
     for (int i = 0; i < g.navail; i++) {
         char ch[2] = {g.avail[i], 0};
         if (i == g.sel) {
-            gfx_fill(x0 + i * step - 1, 156, 8, 14, PAL.cyan);
-            gfx_text(x0 + i * step, 160, ch, PAL.white, 0);
+            gfx_fill(x0 + i * step - 1, row_y - 4, 8, 14, PAL.cyan);
+            gfx_text(x0 + i * step, row_y, ch, PAL.white, 0);
         } else {
-            gfx_text(x0 + i * step, 160, ch, PAL.glyphoff, 0);
+            gfx_text(x0 + i * step, row_y, ch, PAL.glyphoff, 0);
         }
     }
     hint_c("LEFT/RIGHT LETTER - PUSH SAVE", HINT_Y);
@@ -1997,7 +2061,9 @@ static void render_track_detail(void) {
     if (!t) { title_c("TRACK DETAIL", 6); hint_c("NO TRACK", 80); return; }
     char b[40];
     gfx_fill(0, 0, CW, CH, PAL.stage);
-    if (!s_map_ready) { map_init(&s_map, 0, 0, 184, 226); map_set_track(&s_map, t); s_map_ready = true; }
+    const int mapw = CW * 55 / 100;
+    const int rx = mapw + 10;
+    if (!s_map_ready) { map_init(&s_map, 0, 0, mapw, CH); map_set_track(&s_map, t); s_map_ready = true; }
     map_begin(&s_map);
     map_centerline(&s_map, PAL.yellow, 6);
     pt_t line_p, line_d;
@@ -2006,9 +2072,9 @@ static void render_track_detail(void) {
                                t->reverse ? PAL.orange : PAL.red);
     }
     gfx_text(6, 4, t->name, PAL.cyan, 1);
-    gfx_text(190, 4, "BEST LAP", PAL.dim, 0);
-    gfx_text(254, 16, "CW", PAL.green, 0);
-    gfx_text_right(314, 16, "CCW", PAL.orange, 0);
+    gfx_text(rx, 4, "BEST LAP", PAL.dim, 0);
+    gfx_text(rx + 34, 16, "CW", PAL.green, 0);
+    gfx_text_right(CW - 8, 16, "CCW", PAL.orange, 0);
     float best[VEH_COUNT][2];
     for (int v = 0; v < VEH_COUNT; v++) { best[v][0] = -1; best[v][1] = -1; }
     for (int i = 0; i < g.nlog; i++) {
@@ -2023,19 +2089,20 @@ static void render_track_detail(void) {
                 best[v][rev ? 1 : 0] = r->lapTime[k];
         }
     }
+    const int vstep = (CH - 30 - 60) / VEH_COUNT;
     for (int v = 0; v < VEH_COUNT; v++) {
-        int y = 30 + v * 23;
-        gfx_fill(188, y, 26, 19, vehicle_dark(v));
-        gfx_rect(188, y, 26, 19, VEH_COLORS[v]);
-        gfx_text_center(201, y + 6, VEH_NAMES[v], VEH_COLORS[v], 0);
+        int y = 30 + v * vstep;
+        gfx_fill(rx, y, 26, 19, vehicle_dark(v));
+        gfx_rect(rx, y, 26, 19, VEH_COLORS[v]);
+        gfx_text_center(rx + 13, y + 6, VEH_NAMES[v], VEH_COLORS[v], 0);
         if (best[v][0] > 0) {
             u_fmt_time(b, sizeof b, best[v][0]);
-            gfx_text(222, y + 6, b, PAL.green, 0);
-        } else gfx_text(232, y + 6, "--", PAL.dim, 0);
+            gfx_text(rx + 34, y + 6, b, PAL.green, 0);
+        } else gfx_text(rx + 44, y + 6, "--", PAL.dim, 0);
         if (best[v][1] > 0) {
             u_fmt_time(b, sizeof b, best[v][1]);
-            gfx_text_right(314, y + 6, b, PAL.orange, 0);
-        } else gfx_text_right(306, y + 6, "--", PAL.dim, 0);
+            gfx_text_right(CW - 8, y + 6, b, PAL.orange, 0);
+        } else gfx_text_right(CW - 16, y + 6, "--", PAL.dim, 0);
     }
     float start_pct = 0.0f;
     if (t->geo && t->nscale > 1e-9f) {
@@ -2048,8 +2115,8 @@ static void render_track_detail(void) {
     char startbuf[40];
     snprintf(startbuf, sizeof startbuf, "START %.1f%%  %s", start_pct * 100.0f,
              t->reverse ? "CCW" : "CW");
-    gfx_text(188, 168, startbuf, PAL.dim, 0);
-    blink_box(188, 184, 126, 22, "PUSH EDIT", PAL.cyan);
+    gfx_text(rx, CH - 50, startbuf, PAL.dim, 0);
+    blink_box(rx, CH - 34, CW - rx - 8, 22, "PUSH EDIT", PAL.cyan);
     gfx_text_center(CW / 2, HINT_Y, "BACK EXIT", PAL.dim, 0);
 }
 
@@ -2057,7 +2124,8 @@ static void render_track_detail(void) {
 static void render_track_start(void) {
     track_t *t = g.engine.track;
     if (!t) return;
-    if (!s_map_ready) { map_init(&s_map, 0, 0, 184, 226); map_set_track(&s_map, t); s_map_ready = true; }
+    const int mapw = CW * 55 / 100;
+    if (!s_map_ready) { map_init(&s_map, 0, 0, mapw, CH); map_set_track(&s_map, t); s_map_ready = true; }
     map_begin(&s_map);
     map_centerline(&s_map, PAL.yellow, 6);
     pt_t sp = track_point_at(t, g.start_f);
@@ -2077,19 +2145,22 @@ static void render_track_start(void) {
     snprintf(vals[1], sizeof vals[1], "%.1fm", (double)s_edit_width);
     snprintf(vals[2], sizeof vals[2], "%+.1fm", (double)s_edit_offset);
     snprintf(vals[3], sizeof vals[3], "%s", s_edit_reverse ? "CCW" : "CW");
-    int rx = 190;
+    int rx = mapw + 12;
+    const int frh = (CH - 30 - 100) / 4;
     for (int i = 0; i < 4; i++) {
-        int y = 30 + i * 30;
+        int y = 30 + i * frh;
+        int ph = frh - 4;
+        int ty = y + (ph - 11) / 2;
         bool on = i == s_edit_field;
-        panel_box(rx, y, CW - rx - 8, 26, on, false);
-        gfx_text(rx + 7, y + 7, names[i], on ? PAL.white : PAL.text, 1);
-        gfx_text_right(CW - 16, y + 7, vals[i],
+        panel_box(rx, y, CW - rx - 8, ph, on, false);
+        gfx_text(rx + 7, ty, names[i], on ? PAL.white : PAL.text, 1);
+        gfx_text_right(CW - 16, ty, vals[i],
                        i == 3 ? (s_edit_reverse ? PAL.orange : PAL.green) : PAL.cyan, 1);
     }
-    gfx_text(rx, 158, "UP/DN FIELD", PAL.dim, 0);
-    gfx_text(rx, 172, "L/R ADJUST", PAL.dim, 0);
-    blink_box(rx, 184, CW - rx - 8, 22, "CONFIRM", PAL.green);
-    gfx_text(rx, 210, "BACK CANCEL", PAL.dim, 0);
+    gfx_text(rx, CH - 62, "UP/DN FIELD", PAL.dim, 0);
+    gfx_text(rx, CH - 48, "L/R ADJUST", PAL.dim, 0);
+    blink_box(rx, CH - 36, CW - rx - 8, 22, "CONFIRM", PAL.green);
+    gfx_text(rx, CH - 10, "BACK CANCEL", PAL.dim, 0);
 }
 
 #define HIST_PREVIEW_PTS 96
@@ -2171,7 +2242,9 @@ static void vehicle_badge(int x, int y, int w, int h, int stored, bool show_dir)
 static void render_history(void) {
     char b[48];
     gfx_fill(0, 0, CW, CH, PAL.stage);
-    map_init(&s_map, 0, 0, 134, 226);
+    const int mapw = CW * 40 / 100;
+    const int lx = mapw + 8, lw = CW - lx - 6;
+    map_init(&s_map, 0, 0, mapw, CH);
     if (g.hist_sel < 0) g.hist_sel = 0;
     if (g.nlog && g.hist_sel >= g.nlog) g.hist_sel = g.nlog - 1;
     histrec_t *rec = g.nlog ? &g.log[g.nlog - 1 - g.hist_sel] : NULL;
@@ -2181,25 +2254,28 @@ static void render_history(void) {
     }
     map_begin(&s_map);
     if (rec) hist_draw96(&s_map, rec->trace, rec->nTrace, PAL.purple);
-    gfx_text(140, 2, "RACE LOG", PAL.cyan, 1);
+    gfx_text(lx, 2, "RACE LOG", PAL.cyan, 1);
     snprintf(b, sizeof b, "%d/%d", g.nlog, log_store_capacity());
-    gfx_text_right(314, 2, b, PAL.dim, 0);
+    gfx_text_right(CW - 6, 2, b, PAL.dim, 0);
     if (!g.nlog) hint_c("(NO RECORDS)", 80);
     int start, end;
     windowed(g.nlog, g.hist_sel, 4, &start, &end);
+    const int rh = (HINT_Y - 6 - 20) / 4;
     for (int i = start; i < end; i++) {
-        int y = 20 + (i - start) * 46;
+        int y = 20 + (i - start) * rh;
+        int ph = rh - 4;
         bool on = i == g.hist_sel;
         histrec_t *r = &g.log[g.nlog - 1 - i];
-        gfx_pxbox(140, y, 176, 43, on ? PAL.cyan : vehicle_color(r->vehicle), 1,
+        gfx_pxbox(lx, y, lw, ph, on ? PAL.cyan : vehicle_color(r->vehicle), 1,
                   on ? PAL.seltint : PAL.panel);
-        vehicle_badge(144, y + 5, 28, 33, r->vehicle, true);
+        vehicle_badge(lx + 4, y + (ph - 33) / 2, 28, 33, r->vehicle, true);
         char laps[12];
         snprintf(laps, sizeof laps, "%dL", r->lapCount);
-        int name_w = 312 - gfx_text_w(laps, 1) - 6 - 178;
+        int tx = lx + 38;
+        int name_w = CW - 8 - gfx_text_w(laps, 1) - 6 - tx;
         fit_text_width(b, sizeof b, r->trackName, name_w, 1);
-        gfx_text(178, y + 14, b, PAL.white, 1);
-        gfx_text_right(312, y + 14, laps, PAL.cyan, 1);
+        gfx_text(tx, y + (ph - 11) / 2, b, PAL.white, 1);
+        gfx_text_right(CW - 8, y + (ph - 11) / 2, laps, PAL.cyan, 1);
     }
     hint_c("UP/DN/L/R SELECT - PUSH OPEN - BACK", HINT_Y);
 }
@@ -2323,7 +2399,7 @@ static void render_history_loading(void) {
     d[dots] = 0;
     gfx_text_center(CW / 2, 108, d, PAL.cyan, 2);
     gfx_text_center(CW / 2, 140, "READING RECORDED LAPS", PAL.dim, 1);
-    gfx_text_center(CW / 2, 156, "PLEASE WAIT", PAL.orange, 1);
+    gfx_text_center(CW / 2, CH / 2 + 20, "PLEASE WAIT", PAL.orange, 1);
     gfx_text_center(CW / 2, HINT_Y, "BACK CANCEL", PAL.dim, 0);
 }
 
@@ -2331,7 +2407,9 @@ static void render_history_detail(void) {
     char b[40];
     gfx_fill(0, 0, CW, CH, PAL.stage);
     histrec_t *r = (g.hist_rec >= 0 && g.hist_rec < g.nlog) ? &g.log[g.hist_rec] : NULL;
-    map_init(&s_map, 0, 0, 176, 226);
+    const int mapw = CW * 55 / 100;
+    const int rx = mapw + 10, rw = CW - rx - 8;
+    map_init(&s_map, 0, 0, mapw, CH);
     int fit = -1;
     if (r) {
         s_map.track = find_track_by_name(r->trackName);
@@ -2378,45 +2456,48 @@ static void render_history_detail(void) {
     }
     if (!r) { title_c("RACE", 6); hint_c("NO RECORD", 60); return; }
     if (!s_hist_prev_raw) {
-        gfx_text(182, 136, "NO RAW LAP TRACE", PAL.orange, 0);
-        gfx_text(182, 148, "ONLY BEST TRACE", PAL.dim, 0);
+        gfx_text(rx, CH - 96, "NO RAW LAP TRACE", PAL.orange, 0);
+        gfx_text(rx, CH - 84, "ONLY BEST TRACE", PAL.dim, 0);
     }
     snprintf(b, sizeof b, "RACE %s", r->trackName);
     title_c(b, 6);
-    vehicle_badge(258, 2, 56, 18, r->vehicle, false);
+    vehicle_badge(CW - 62, 2, 56, 18, r->vehicle, false);
     u_fmt_time(b, sizeof b, r->duration);
     char sb[48];
     snprintf(sb, sizeof sb, "%dL - %s", r->lapCount, b);
-    gfx_text(182, 22, sb, PAL.cyan, 1);
+    gfx_text(rx, 22, sb, PAL.cyan, 1);
     int start, end;
     windowed(r->lapCount, g.sel, 5, &start, &end);
+    const int rh = (CH - 38 - 76) / 5;
     for (int i = start; i < end; i++) {
-        int y = 38 + (i - start) * 20;
+        int y = 38 + (i - start) * rh;
+        int ph = rh - 2;
+        int ty = y + (ph - 11) / 2;
         bool best = r->hasBest && r->lapIndex[i] == r->bestIndex;
         bool cur = i == g.sel;
-        if (best) gfx_fill(182, y, 132, 18, PAL.purple);
-        else gfx_fill(182, y, 132, 18, PAL.surface);
-        if (cur) gfx_rect(182, y, 132, 18, PAL.white);
+        if (best) gfx_fill(rx, y, rw, ph, PAL.purple);
+        else gfx_fill(rx, y, rw, ph, PAL.surface);
+        if (cur) gfx_rect(rx, y, rw, ph, PAL.white);
         bool shown = s_hist_prev_raw && (s_hist_mask & (1u << i)) != 0;
-        gfx_fill(182 + 5, y + 5, 8, 8,
+        gfx_fill(rx + 5, ty + 1, 8, 8,
                  s_hist_prev_raw ? (shown ? lap_col[i] : PAL.checkboxoff) : PAL.line);
         snprintf(b, sizeof b, "L%d", r->lapIndex[i]);
-        gfx_text(196, y + 5, b, best ? PAL.white : PAL.dim, 1);
+        gfx_text(rx + 19, ty, b, best ? PAL.white : PAL.dim, 1);
         u_fmt_time(b, sizeof b, r->lapTime[i]);
-        gfx_text_right(310, y + 5, b, best ? PAL.white : PAL.text2, 1);
+        gfx_text_right(CW - 12, ty, b, best ? PAL.white : PAL.text2, 1);
     }
-    gfx_text(182, 158, "SECTION BEST", PAL.gold, 1);
+    gfx_text(rx, CH - 70, "SECTION BEST", PAL.gold, 1);
     for (int i = 0; i < r->nsec && i < 3; i++) {
-        int y = 172 + i * 16;
+        int y = CH - 54 + i * 16;
         snprintf(b, sizeof b, "S%d", i + 1);
-        gfx_text(182, y, b, PAL.white, 1);
+        gfx_text(rx, y, b, PAL.white, 1);
         if (r->secValid[i]) {
             u_fmt_time(b, sizeof b, r->secBest[i]);
-            gfx_text(208, y, b, PAL.green, 1);
+            gfx_text(rx + 26, y, b, PAL.green, 1);
             snprintf(b, sizeof b, "L%d", r->secBestLap[i]);
-            gfx_text_right(310, y, b, PAL.gold, 1);
+            gfx_text_right(CW - 12, y, b, PAL.gold, 1);
         } else {
-            gfx_text(208, y, "--", PAL.dim, 1);
+            gfx_text(rx + 26, y, "--", PAL.dim, 1);
         }
     }
 }
@@ -2445,32 +2526,35 @@ static void render_sat_page(void) {
     gfx_text(6, 18, b, gp->fix_type >= 1 ? PAL.green : PAL.orange, 1);
 
     /* column header */
+    const int c_snr = 56, c_bar = 96, c_el = CW * 62 / 100, c_az = CW * 76 / 100,
+              c_u = CW * 90 / 100;
+    const int bar_w = c_el - c_bar - 16;
     gfx_text(6, 38, "SYS", PAL.dim, 0);
-    gfx_text(42, 38, "SNR", PAL.dim, 0);
-    gfx_text(206, 38, "EL", PAL.dim, 0);
-    gfx_text(240, 38, "AZ", PAL.dim, 0);
-    gfx_text(290, 38, "U", PAL.dim, 0);
+    gfx_text(c_snr, 38, "SNR", PAL.dim, 0);
+    gfx_text(c_el, 38, "EL", PAL.dim, 0);
+    gfx_text(c_az, 38, "AZ", PAL.dim, 0);
+    gfx_text(c_u, 38, "U", PAL.dim, 0);
 
+    const int srh = (CH - 50 - 16) / 8;
     for (int r = 0; r < 8 && r < no; r++) {
         gps_sat_t *s = &gp->sats[order[r]];
-        int y = 50 + r * 19;
+        int y = 50 + r * srh;
         const char *sn = s->sys == 'P' ? "G" : s->sys == 'B' ? "B" : s->sys == 'A' ? "E" :
                          s->sys == 'L' ? "R" : s->sys == 'Q' ? "J" : "?";
         uint16_t col = s->snr >= 40 ? PAL.green : (s->snr >= 30 ? PAL.yellow : PAL.red);
         snprintf(b, sizeof b, "%s%02d", sn, s->prn);
         gfx_text(6, y, b, s->used ? PAL.cyan : PAL.text, 1);
         snprintf(b, sizeof b, "%d", s->snr);
-        gfx_text(42, y, b, col, 1);
-        int bx = 78, bw = 116;
-        gfx_fill(bx, y + 3, bw, 6, PAL.surface2);
-        int w = (int)(bw * (s->snr / 50.0f));
-        if (w > bw) w = bw;
-        gfx_fill(bx, y + 3, w, 6, col);
+        gfx_text(c_snr, y, b, col, 1);
+        gfx_fill(c_bar, y + 3, bar_w, 6, PAL.surface2);
+        int w = (int)(bar_w * (s->snr / 50.0f));
+        if (w > bar_w) w = bar_w;
+        gfx_fill(c_bar, y + 3, w, 6, col);
         snprintf(b, sizeof b, "%d", s->el);
-        gfx_text(206, y, b, PAL.text2, 1);
+        gfx_text(c_el, y, b, PAL.text2, 1);
         snprintf(b, sizeof b, "%d", s->az);
-        gfx_text(240, y, b, PAL.text2, 1);
-        if (s->used) gfx_text(290, y, "*", PAL.green, 1);
+        gfx_text(c_az, y, b, PAL.text2, 1);
+        if (s->used) gfx_text(c_u, y, "*", PAL.green, 1);
     }
     if (no == 0) gfx_text(6, 50, "no satellites", PAL.dim, 1);
 }
@@ -2507,7 +2591,8 @@ static void render_gps_debug(void) {
 
     /* header + top-right sky radar (the battery chrome sits just above it) */
     gfx_text(6, 2, "GPS DEBUG", PAL.cyan, 1);
-    int sx = 262, sy = 14, SW = 52, SH = 52;
+    int SW = 72, SH = 72;
+    int sx = CW - SW - 10, sy = 14;
     float cx = sx + SW / 2.0f, cy = sy + SH / 2.0f, R = SW / 2.0f - 5;
     gfx_circle((int)cx, (int)cy, (int)R, PAL.centerline);
     gfx_circle((int)cx, (int)cy, (int)(R / 2), PAL.centerline);
@@ -2525,54 +2610,59 @@ static void render_gps_debug(void) {
     }
 
     /* big fix line */
-    gfx_text(6, 18, fxl, gp->fix_type >= 1 ? PAL.green : PAL.orange, 2);
+    const int ly = 18, ls = 18;
+    gfx_text(6, ly, fxl, gp->fix_type >= 1 ? PAL.green : PAL.orange, 2);
     u_fmt_f(t1, sizeof t1, gp->hdop, 1);
     snprintf(l, sizeof l, "SAT %d/%d   HDOP %s   %s", gp->sats_used, gp->sats_visible, t1,
              gp->source == 1 ? "I2C" : "UART");
-    gfx_text(6, 40, l, PAL.text, 1);
+    gfx_text(6, ly + 22, l, PAL.text, 1);
 
     /* position (shown once, emphasized) */
     u_fmt_f(t1, sizeof t1, (float)fabs(gp->lat), 5);
     u_fmt_f(t2, sizeof t2, (float)fabs(gp->lon), 5);
     snprintf(latlon, sizeof latlon, "%s%c %s%c", t1, gp->lat >= 0 ? 'N' : 'S', t2, gp->lon >= 0 ? 'E' : 'W');
-    gfx_text(6, 58, latlon, PAL.cyan, 2);
+    gfx_text(6, ly + 40, latlon, PAL.cyan, 2);
     if (gps_pps_ok()) {
         char pb[20]; snprintf(pb, sizeof pb, "PPS %dms", gps_pps_period_ms());
-        gfx_text_right(CW - 8, 70, pb, PAL.green, 0);
+        gfx_text_right(CW - 8, ly + 62, pb, PAL.green, 0);
     } else {
-        gfx_text_right(CW - 8, 70, "PPS --", PAL.dim, 0);
+        gfx_text_right(CW - 8, ly + 62, "PPS --", PAL.dim, 0);
     }
 
     /* sentence summaries (no duplicated data) */
     u_fmt_f(t1, sizeof t1, gp->hdop, 1);
     snprintf(l, sizeof l, "GGA q%d  %d/%d  HDOP %s", gp->fix_quality, gp->sats_used, gp->sats_visible, t1);
-    gfx_text(6, 80, l, PAL.white, 1);
+    gfx_text(6, ly + 62 + ls, l, PAL.white, 1);
     snprintf(l, sizeof l, "GSA %s  USED G%d B%d A%d L%d", fxs, uG, uB, uA, uL);
-    gfx_text(6, 96, l, PAL.dim, 1);
+    gfx_text(6, ly + 62 + ls * 2, l, PAL.dim, 1);
     snprintf(l, sizeof l, "GSV VIS G%d B%d A%d L%d  MAXSNR %d", vG, vB, vA, vL, mx);
-    gfx_text(6, 112, l, PAL.dim, 1);
+    gfx_text(6, ly + 62 + ls * 3, l, PAL.dim, 1);
     u_fmt_f(t1, sizeof t1, gp->speed_kmh, 1);
     snprintf(l, sizeof l, "RMC %s  %s KM/H  UTC %02d:%02d:%02d", gp->has_pos ? "A" : "V", t1,
              gp->utc_h, gp->utc_m, gp->utc_s);
-    gfx_text(6, 128, l, PAL.white, 1);
+    gfx_text(6, ly + 62 + ls * 4, l, PAL.white, 1);
 
     /* bottom box: live raw NMEA (latest sentence, wrapped over 2 lines) */
-    gfx_pxbox(4, 142, CW - 8, CH - 162, PAL.line, 1, PAL.surface);
+    const int by = ly + 62 + ls * 5 + 8;
+    const int bh = CH - by - 8;
+    gfx_pxbox(4, by, CW - 8, bh, PAL.line, 1, PAL.surface);
     const char *raw = gp->raw_n ? gp->raw[0] : "";
     int len = (int)strlen(raw);
+    const int wrap = (CW - 24) / 9;
     if (len == 0) {
-        gfx_text(8, 152, "waiting...", PAL.dim, 1);
+        gfx_text(8, by + 10, "waiting...", PAL.dim, 1);
     } else {
         for (int r = 0; r < 2; r++) {
-            int off = r * 34;
+            int off = r * wrap;
             if (off >= len) break;
-            int n = len - off; if (n > 34) n = 34;
-            char chunk[36];
+            int n = len - off; if (n > wrap) n = wrap;
+            char chunk[80];
+            if (n > (int)sizeof(chunk) - 1) n = (int)sizeof(chunk) - 1;
             memcpy(chunk, raw + off, n); chunk[n] = 0;
-            gfx_text(8, 150 + r * 15, chunk, PAL.curtrace, 1);
+            gfx_text(8, by + 8 + r * 15, chunk, PAL.curtrace, 1);
         }
     }
-    if (gp->txt_toostrong) gfx_text(8, 182, "!! RF INPUT TOO STRONG", PAL.red, 1);
+    if (gp->txt_toostrong) gfx_text(8, by + bh - 14, "!! RF INPUT TOO STRONG", PAL.red, 1);
 }
 
 /* ================= PHONE (NavBridge BLE full-frame map) ================= */
@@ -2598,18 +2688,30 @@ static void render_phone(void) {
         btmap_frame_unlock();
         return;
     }
+    if (img && w > 0 && h > 0) {
+        /* NavBridge still streams 320x240: nearest-neighbour scale to panel. */
+        uint16_t *fb = gfx_fb();
+        for (int y = 0; y < CH; y++) {
+            const uint16_t *src = img + (size_t)((y * h) / CH) * w;
+            uint16_t *dst = fb + (size_t)y * LCD_W;
+            for (int x = 0; x < CW; x++) dst[x] = src[(x * w) / CW];
+        }
+        btmap_frame_unlock();
+        return;
+    }
     btmap_frame_unlock();
 
     gfx_fill(0, 0, CW, CH, PAL.stage);
-    gfx_text_center(CW / 2, 78, "PHONE MAP", PAL.cyan, 2);
-    gfx_text_center(CW / 2, 118, btmap_state(), btmap_connected() ? PAL.green : PAL.yellow, 1);
-    gfx_text_center(CW / 2, 142, btmap_connected() ? "WAITING FOR FRAME..." : "CONNECT VIA NAVBRIDGE", PAL.dim, 1);
+    const int my = CH / 2 - 50;
+    gfx_text_center(CW / 2, my, "PHONE MAP", PAL.cyan, 2);
+    gfx_text_center(CW / 2, my + 40, btmap_state(), btmap_connected() ? PAL.green : PAL.yellow, 1);
+    gfx_text_center(CW / 2, my + 64, btmap_connected() ? "WAITING FOR FRAME..." : "CONNECT VIA NAVBRIDGE", PAL.dim, 1);
     if (btmap_has_frame()) {
         int age = btmap_age_ms();
         snprintf(b, sizeof b, "LAST %d MS", age < 0 ? 0 : age);
-        gfx_text_center(CW / 2, 166, b, PAL.dim, 0);
+        gfx_text_center(CW / 2, my + 88, b, PAL.dim, 0);
     }
-    gfx_text_center(CW / 2, 210, "BACK EXIT", PAL.dim, 0);
+    gfx_text_center(CW / 2, HINT_Y, "BACK EXIT", PAL.dim, 0);
 }
 
 /* ================= MEDIA (phone Bluetooth playback control) ================= */
@@ -2843,15 +2945,17 @@ static int s_lyr_menu_sel;
 static const char *LYR_MODES[5] = {"AUTO", "LRCLIB", "NETEASE", "NOTIF", "TITLE"};
 
 static void media_lyric_menu(void) {
-    const int x = 116, y = 12, w = 194;
-    gfx_fill(x, y, w, 204, PAL.panel);
-    gfx_rect(x, y, w, 204, PAL.cyan);
+    const int w = 240, x = CW - w - 10, y = 12;
+    const int h = CH - 24;
+    const int rh = (h - 22 - 26) / 6;
+    gfx_fill(x, y, w, h, PAL.panel);
+    gfx_rect(x, y, w, h, PAL.cyan);
     gfx_text(x + 8, y + 6, "LYRIC SOURCE", PAL.cyan, 1);
     for (int i = 0; i < 6; i++) {
-        int ry = y + 22 + i * 23;
+        int ry = y + 22 + i * rh;
         bool sel = i == s_lyr_menu_sel;
         bool cur = i == btmap_media_lyric_mode();
-        if (sel) gfx_fill(x + 5, ry - 2, w - 10, 21, PAL.seltint);
+        if (sel) gfx_fill(x + 5, ry - 2, w - 10, rh - 2, PAL.seltint);
         if (i < 5) {
             gfx_text(x + 12, ry + 3, LYR_MODES[i], sel ? PAL.white : PAL.text, 1);
             if (cur) gfx_text_right(x + w - 12, ry + 3, "*", PAL.cyan, 1);
@@ -2861,19 +2965,20 @@ static void media_lyric_menu(void) {
             gfx_text(x + 12, ry + 3, b, sel ? PAL.white : PAL.text, 0);
         }
     }
-    gfx_text(x + 8, y + 178, "UP/DN  L/R OFFSET  PUSH  BACK", PAL.dim, 0);
+    gfx_text(x + 8, y + h - 14, "UP/DN  L/R OFFSET  PUSH  BACK", PAL.dim, 0);
 }
 
 static void render_media(void) {
     char b[96];
     if (!g.entered) {
         gfx_fill(0, 0, CW, CH, PAL.stage);
-        gfx_text_center(CW / 2, 56, "MEDIA", PAL.cyan, 2);
-        gfx_text_center(CW / 2, 96, "PHONE MUSIC CONTROL", PAL.white, 1);
-        gfx_text_center(CW / 2, 126, btmap_connected() ? "BT CONNECTED" : "BT NO LINK",
+        const int my = CH / 2 - 60;
+        gfx_text_center(CW / 2, my, "MEDIA", PAL.cyan, 2);
+        gfx_text_center(CW / 2, my + 40, "PHONE MUSIC CONTROL", PAL.white, 1);
+        gfx_text_center(CW / 2, my + 70, btmap_connected() ? "BT CONNECTED" : "BT NO LINK",
                         btmap_connected() ? PAL.green : PAL.red, 1);
-        gfx_text_center(CW / 2, 160, "PUSH TO ENTER", PAL.yellow, 1);
-        gfx_text_center(CW / 2, 210, "L/R PAGE - BACK HOME", PAL.dim, 0);
+        gfx_text_center(CW / 2, my + 104, "PUSH TO ENTER", PAL.yellow, 1);
+        gfx_text_center(CW / 2, HINT_Y, "L/R PAGE - BACK HOME", PAL.dim, 0);
         return;
     }
 
@@ -2884,7 +2989,7 @@ static void render_media(void) {
         (btmap_album_black_dominant() ? PAL.white : PAL.cyan);
 
     /* Original-size cover, top-left. */
-    int ax = 14, ay = 10, aw = 96, ah = 96;
+    int ax = 14, ay = 14, aw = 96, ah = 96;
     int iw = 0, ih = 0;
     const uint16_t *art = btmap_album_art(&iw, &ih);
     bool art_ok = art && iw == aw && ih == ah;
@@ -2929,7 +3034,7 @@ static void render_media(void) {
     }
 
     /* Metadata stays in the current column, enlarged; long values scroll. */
-    int rx = 124, rw = 166;
+    int rx = ax + aw + 14, rw = CW - rx - 40;
     const char *title = btmap_media_title();
     const char *artist = btmap_media_artist();
     const char *album = btmap_media_album();
@@ -2949,12 +3054,12 @@ static void render_media(void) {
         int pct = (vol * 100 + vmax / 2) / vmax;
         if (pct < 0) pct = 0;
         if (pct > 100) pct = 100;
-        int vx = CW - 18, vy = 30, vh = 70;
+        int vx = CW - 18, vy = 24, vh = 86;
         gfx_fill(vx, vy, 7, vh, PAL.surface2);
         gfx_fill(vx, vy + vh - (vh * pct) / 100, 7, (vh * pct) / 100, bar_col);
         gfx_rect(vx, vy, 7, vh, PAL.line);
         snprintf(b, sizeof b, "%d", pct);
-        gfx_text_right(CW - 14, 104, b, bar_col, 0);
+        gfx_text_right(CW - 14, vy + vh + 4, b, bar_col, 0);
     }
 
     /* Current and next lyric, full width, wrapped without truncation. The
@@ -2964,14 +3069,15 @@ static void render_media(void) {
     if (btmap_media_lyrics(&ly_active, lyrics)) {
         const char *cur = lyrics[ly_active];
         const char *next = (ly_active + 1 < 5) ? lyrics[ly_active + 1] : "";
+        const int ly0 = ay + ah + 12;
         gfx_set_cn_size(24);
-        int lines = media_wrap(cur, 10, 108, CW - 20, 2, 2, 25, PAL.cyan);
-        int ny = 108 + lines * 25 + 4;
+        int lines = media_wrap(cur, 10, ly0, CW - 20, 2, 2, 25, PAL.cyan);
+        int ny = ly0 + lines * 25 + 4;
         gfx_set_cn_size(20);
         if (next[0]) media_wrap(next, 10, ny, CW - 20, 1, 1, 20, PAL.dim);
         gfx_set_cn_size(0);
     } else {
-        gfx_text(10, 112, "NO LYRICS", PAL.dim, 0);
+        gfx_text(10, ay + ah + 14, "NO LYRICS", PAL.dim, 0);
     }
 
     /* Low, full-width progress immediately above the transport row. */
@@ -2979,17 +3085,17 @@ static void render_media(void) {
     if (btmap_media_progress(&pos, &dur)) {
         char tb[20];
         media_clock(tb, sizeof tb, pos);
-        gfx_text(10, 184, tb, PAL.dim, 0);
+        gfx_text(10, CH - 66, tb, PAL.dim, 0);
         media_clock(tb, sizeof tb, dur);
-        gfx_text_right(CW - 14, 184, tb, PAL.dim, 0);
-        gfx_fill(10, 196, CW - 20, 5, PAL.surface2);
-        gfx_fill(10, 196, ((CW - 20) * pos) / dur, 5, bar_col);
-        gfx_rect(10, 196, CW - 20, 5, PAL.line);
+        gfx_text_right(CW - 14, CH - 66, tb, PAL.dim, 0);
+        gfx_fill(10, CH - 54, CW - 20, 5, PAL.surface2);
+        gfx_fill(10, CH - 54, ((CW - 20) * pos) / dur, 5, bar_col);
+        gfx_rect(10, CH - 54, CW - 20, 5, PAL.line);
     }
 
     /* Flat glass transport row, flush with the bottom edge. */
-    const int by = 216, bh = 24, gap = 14;
-    const int bw = 78;
+    const int by = CH - 34, bh = 28, gap = 20;
+    const int bw = 110;
     const int bx0 = (CW - (bw * 3 + gap * 2)) / 2;
     int bx[3] = { bx0, bx0 + bw + gap, bx0 + 2 * (bw + gap) };
     for (int i = 0; i < 3; i++) media_glass_box(bx[i], by, bw, bh, media_pressed(i));
@@ -3056,11 +3162,11 @@ static void render_btn_debug(void) {
     gfx_text_right(CW - 6, 22, btxt, (b.enc_a || b.enc_b) ? PAL.cyan : PAL.dim, 1);
 
     bool dir = b.up || b.down || b.left || b.right;
-    int cx = CW / 2, cy = 114;
-    btn_arrow_box(cx, 56, 46, 30, 0, b.up);
-    btn_arrow_box(cx, 172, 46, 30, 1, b.down);
-    btn_arrow_box(84, cy, 46, 30, 2, b.left);
-    btn_arrow_box(CW - 84, cy, 46, 30, 3, b.right);
+    int cx = CW / 2, cy = CH / 2 - 6;
+    btn_arrow_box(cx, cy - 58, 46, 30, 0, b.up);
+    btn_arrow_box(cx, cy + 58, 46, 30, 1, b.down);
+    btn_arrow_box(cx - 96, cy, 46, 30, 2, b.left);
+    btn_arrow_box(cx + 96, cy, 46, 30, 3, b.right);
 
     bool center = b.push && !dir;
     uint16_t cfill = center ? PAL.cyan : PAL.surface;
@@ -3072,10 +3178,10 @@ static void render_btn_debug(void) {
 
     const char *ds = btn_dir_name(&b);
     uint16_t dc = !strcmp(ds, "RELEASED") ? PAL.dim : PAL.cyan;
-    gfx_text_center(cx, 198, ds, dc, 2);
-    gfx_text(6, 216, b.push ? "COMMON LOW" : "COMMON HIGH",
+    gfx_text_center(cx, CH - 58, ds, dc, 2);
+    gfx_text(6, CH - 28, b.push ? "COMMON LOW" : "COMMON HIGH",
              b.push ? PAL.yellow : PAL.dim, 0);
-    gfx_text_right(CW - 6, 216, b.back ? "BACK LOW" : "BACK HIGH",
+    gfx_text_right(CW - 6, CH - 28, b.back ? "BACK LOW" : "BACK HIGH",
                    b.back ? PAL.cyan : PAL.dim, 0);
 
     /* Encoder rotation direction: latch the last movement so it remains
@@ -3091,8 +3197,8 @@ static void render_btn_debug(void) {
     }
     if (last_enc_dir != 0 && esp_timer_get_time() - last_enc_us > 500000LL)
         last_enc_dir = 0;
-    btn_arrow_box(30, 226, 26, 16, 2, last_enc_dir < 0);
-    btn_arrow_box(CW - 30, 226, 26, 16, 3, last_enc_dir > 0);
+    btn_arrow_box(30, CH - 10, 26, 16, 2, last_enc_dir < 0);
+    btn_arrow_box(CW - 30, CH - 10, 26, 16, 3, last_enc_dir > 0);
     snprintf(btxt, sizeof btxt, "ENC %+d", b.enc_count);
     gfx_text_center(cx, 224, btxt, PAL.dim, 0);
     int led_test = (int)(g.now / 500.0f) % LED_COUNT;
@@ -3101,8 +3207,8 @@ static void render_btn_debug(void) {
 }
 
 /* ================= CHINA MAP (flat map + GPS) ================= */
-#define LMAP_X 4
-#define LMAP_Y 16
+#define LMAP_X ((CW - CN_MAPW) / 2)
+#define LMAP_Y 22
 #define LMAP_W CN_MAPW
 #define LMAP_H CN_MAPH
 
@@ -3143,19 +3249,19 @@ static void render_location(void) {
     u_fmt_f(b2, sizeof b2, (float)gp->lon, 5);
     gfx_text(6, ty, "LAT", PAL.dim, 0);
     gfx_text(34, ty, b, PAL.white, 0);
-    gfx_text(120, ty, "LON", PAL.dim, 0);
-    gfx_text(148, ty, b2, PAL.white, 0);
+    gfx_text(SX(120), ty, "LON", PAL.dim, 0);
+    gfx_text(SX(148), ty, b2, PAL.white, 0);
 
     u_fmt_f(b, sizeof b, gp->alt, 1);
     u_fmt_f(b2, sizeof b2, gp->speed_kmh, 1);
     gfx_text(6, ty + 13, "ALT", PAL.dim, 0);
     gfx_text(34, ty + 13, b, PAL.text, 0);
-    gfx_text(90, ty + 13, "SPD", PAL.dim, 0);
-    gfx_text(118, ty + 13, b2, PAL.text, 0);
+    gfx_text(SX(90), ty + 13, "SPD", PAL.dim, 0);
+    gfx_text(SX(118), ty + 13, b2, PAL.text, 0);
     char t[16];
     snprintf(t, sizeof t, "%02d:%02d:%02d", gp->utc_h, gp->utc_m, gp->utc_s);
-    gfx_text(170, ty + 13, "UTC", PAL.dim, 0);
-    gfx_text(198, ty + 13, t, PAL.text, 0);
+    gfx_text(SX(170), ty + 13, "UTC", PAL.dim, 0);
+    gfx_text(SX(198), ty + 13, t, PAL.text, 0);
 
     const char *fx = gp->fix_type == 2 ? "3D" : (gp->fix_type == 1 ? "2D" : (gp->fix_type == 0 ? "NO" : "--"));
     u_fmt_f(b, sizeof b, gp->hdop, 1);
@@ -3244,8 +3350,9 @@ static int imu_pct(void) {
 }
 
 static void imu_bubble(void) {
-    gfx_fill(0, 0, 176, CH, PAL.stage);
-    float cx = 88, cy = 112, R = 74;
+    const int bw = CW * 45 / 100;
+    gfx_fill(0, 0, bw, CH, PAL.stage);
+    float cx = bw / 2.0f, cy = CH / 2.0f, R = (CH / 2.0f) - 40.0f;
     float scale = R / 0.15f;
     gfx_circle((int)cx, (int)cy, (int)(0.05f * scale), PAL.gmring);
     gfx_circle((int)cx, (int)cy, (int)(0.10f * scale), PAL.gmring);
@@ -3277,7 +3384,7 @@ static void imu_bubble(void) {
 static void render_imu_calib(void) {
     char b[40];
     imu_bubble();
-    int rx = 182;
+    int rx = CW * 45 / 100 + 12;
     gfx_text(rx, 6, "IMU CALIB", PAL.white, 1);
     gfx_text(rx, 20, "MPU6050 - 6-AXIS", PAL.dim, 1);
     gfx_text(rx, 36, g.imu_phase == 1 ? "DONE" : (g.imu_stable ? "STABLE" : "MOVING"),
@@ -3289,13 +3396,14 @@ static void render_imu_calib(void) {
         u_fmt_f(v, sizeof v, s.ay, 3); snprintf(b, sizeof b, "  %s", v); gfx_text(rx + 60, 60, b, PAL.text, 0);
         u_fmt_f(v, sizeof v, s.gz, 1); snprintf(b, sizeof b, "GZ %s", v); gfx_text(rx, 74, b, PAL.text, 0);
     }
-    gfx_rect(rx, 92, 120, 8, PAL.line);
-    gfx_fill(rx + 1, 93, (int)(118 * imu_frac()), 6, PAL.cyan);
+    const int pw = CW - rx - 12;
+    gfx_rect(rx, 92, pw, 8, PAL.line);
+    gfx_fill(rx + 1, 93, (int)((pw - 2) * imu_frac()), 6, PAL.cyan);
     snprintf(b, sizeof b, "%d%%", imu_pct());
-    gfx_text_center(rx + 60, 104, b, PAL.cyan, 1);
-    gfx_text(rx, 150, "PUSH FORCE  2xPUSH REDO", PAL.dim, 0);
-    gfx_text(rx, 166, "BACK SKIP", PAL.dim, 0);
-    gfx_text(rx, 210, "KEEP DEVICE STILL - BACK SKIP", PAL.dim, 0);
+    gfx_text_center(rx + pw / 2, 104, b, PAL.cyan, 1);
+    gfx_text(rx, CH - 76, "PUSH FORCE  2xPUSH REDO", PAL.dim, 0);
+    gfx_text(rx, CH - 60, "BACK SKIP", PAL.dim, 0);
+    gfx_text(rx, HINT_Y, "KEEP DEVICE STILL - BACK SKIP", PAL.dim, 0);
 }
 
 /* ================= STATIC COVER TEST ================= */
@@ -3335,7 +3443,7 @@ static void render_cover_test(void) {
         gfx_text_center(CW / 2, 80, "NO BUFFER", PAL.red, 1);
         return;
     }
-    const int size = 192, x0 = (CW - size) / 2, y0 = 4;
+    const int size = CH - 40, x0 = (CW - size) / 2, y0 = 20;
     uint16_t *fb = gfx_fb();
     for (int y = 0; y < size; y++) {
         const uint16_t *src = s_cover_test_buf + (y * COVER_TEST_W / size) * COVER_TEST_W;
@@ -3346,7 +3454,7 @@ static void render_cover_test(void) {
     gfx_text(4, 4, "COVER", PAL.cyan, 0);
     gfx_text(4, 16, "HOLD", PAL.cyan, 0);
     gfx_text(4, 90, s_cover_test_placeholder ? "NO ART" : "STATIC", PAL.dim, 0);
-    gfx_text(4, 190, "BACK", PAL.dim, 0);
+    gfx_text(4, CH - 14, "BACK", PAL.dim, 0);
 }
 
 /* ================= MEDIA COLOUR TUNING ================= */
@@ -3357,19 +3465,20 @@ static void render_color_tune(void) {
 
     int iw = 0, ih = 0;
     const uint16_t *art = btmap_album_art(&iw, &ih);
+    const int ay = 32;
     if (art && iw == 96 && ih == 96) {
-        gfx_blit(10, 32, art, iw, ih, iw);
+        gfx_blit(10, ay, art, iw, ih, iw);
     } else {
-        gfx_fill(10, 32, 96, 96, PAL.panel);
-        gfx_text_center(58, 74, "NO ART", PAL.dim, 0);
+        gfx_fill(10, ay, 96, 96, PAL.panel);
+        gfx_text_center(58, ay + 42, "NO ART", PAL.dim, 0);
     }
-    gfx_rect(10, 32, 96, 96, PAL.line2);
+    gfx_rect(10, ay, 96, 96, PAL.line2);
 
     static const char *keys[2] = {"BLACK%", "NEAR BLK"};
     int vals[2] = {g.media_black_pct, g.media_near_black};
-    const int rx = 116, rw = 194, rh = 28;
+    const int rx = 122, rw = CW - rx - 10, rh = 32;
     for (int i = 0; i < 2; i++) {
-        int y = 32 + i * 36;
+        int y = ay + i * 40;
         bool on = i == g.sel;
         panel_box(rx, y, rw, rh, on, false);
         gfx_text(rx + 8, y + 9, keys[i], PAL.text, 1);
@@ -3381,14 +3490,15 @@ static void render_color_tune(void) {
     uint16_t accent = btmap_album_accent565();
     uint16_t bar = accent ? accent :
         (btmap_album_black_dominant() ? PAL.white : PAL.cyan);
-    gfx_fill(10, 140, 96, 34, media_bg_color());
-    gfx_rect(10, 140, 96, 34, PAL.line2);
-    gfx_text(14, 147, "BG 40%", PAL.white, 0);
-    gfx_fill(rx, 140, rw, 12, bar);
-    gfx_rect(rx, 140, rw, 12, PAL.line2);
+    const int by2 = ay + 110;
+    gfx_fill(10, by2, 96, 34, media_bg_color());
+    gfx_rect(10, by2, 96, 34, PAL.line2);
+    gfx_text(14, by2 + 7, "BG 40%", PAL.white, 0);
+    gfx_fill(rx, by2, rw, 12, bar);
+    gfx_rect(rx, by2, rw, 12, PAL.line2);
     snprintf(b, sizeof b, "ACCENT %04X", accent);
-    gfx_text(rx, 158, b, PAL.dim, 0);
-    gfx_text(rx, 172, btmap_album_black_dominant() ? "BLACK DOMINANT" : "COLOUR DOMINANT",
+    gfx_text(rx, by2 + 18, b, PAL.dim, 0);
+    gfx_text(rx, by2 + 32, btmap_album_black_dominant() ? "BLACK DOMINANT" : "COLOUR DOMINANT",
              btmap_album_black_dominant() ? PAL.white : PAL.dim, 0);
     hint_c("UP/DN SELECT - L/R ADJUST - PUSH SAVE - BACK", HINT_Y);
 }
@@ -5072,6 +5182,21 @@ void screens_handle_racing_common(const event_t *ev) {
 }
 
 /* ================= chrome ================= */
+void screens_dbg_map(char *out, int cap) {
+    uint32_t h = 2166136261u;
+    if (s_map.track) {
+        const uint8_t *p = (const uint8_t *)s_map.track->points;
+        for (int i = 0; i < (int)(sizeof(pt_t) * TRK_N); i++) h = (h ^ p[i]) * 16777619u;
+    }
+    snprintf(out, cap,
+             "map ready=%d vx=%d vy=%d vw=%d vh=%d scale=%.4f ox=%.2f oy=%.2f has=%d "
+             "track=%p N=%d cur=%d pts=%08lx",
+             s_map_ready, s_map.vx, s_map.vy, s_map.vw, s_map.vh,
+             (double)s_map.scale, (double)s_map.ox, (double)s_map.oy, s_map.has,
+             (const void *)s_map.track, s_map.track ? s_map.track->N : -1, (int)g.cur,
+             (unsigned long)h);
+}
+
 void screens_chrome(void) {
     char b[80];
     g.statusColor = PAL.dim;

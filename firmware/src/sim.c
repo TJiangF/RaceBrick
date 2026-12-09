@@ -279,6 +279,10 @@ bool track_project_near(const track_t *t, pt_t q, float s_hint, float window, fl
 
 pt_t track_point_at(const track_t *t, float f) {
     int N = t->N;
+    if (N <= 0) {          /* empty track: avoid the divide-by-zero trap */
+        pt_t z = {0, 0};
+        return z;
+    }
     f = fmodf(f, 1.0f);
     if (f < 0) f += 1.0f;
     float i = f * N;

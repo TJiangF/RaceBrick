@@ -7,6 +7,7 @@
 #include "i18n.h"
 #include "font_extra.h"
 #include "esp_heap_caps.h"
+#include "esp_log.h"
 #include <math.h>
 #include <string.h>
 
@@ -82,6 +83,18 @@ static int f1_text_width(const char *s, int scale) {
     return w;
 }
 
+/* Identity view (no scale, no offset, full clip): write straight into the
+ * framebuffer instead of going through gfx_pixel's transform + clip tests. */
+static inline bool view_identity(void) {
+    return s_scale == 1.0f && s_dx == 0 && s_dy == 0 &&
+           s_cx0 == 0 && s_cy0 == 0 && s_cx1 == LCD_W && s_cy1 == LCD_H;
+}
+
+static inline void put_px(int x, int y, uint16_t c) {
+    if ((unsigned)x < (unsigned)LCD_W && (unsigned)y < (unsigned)LCD_H)
+        s_fb[(size_t)y * LCD_W + x] = c;
+}
+
 void gfx_reset_view(void) {
     s_dx = 0; s_dy = 0; s_scale = 1.0f;
     s_cx0 = 0; s_cy0 = 0; s_cx1 = LCD_W; s_cy1 = LCD_H;
@@ -95,14 +108,53 @@ void gfx_set_clip(int x, int y, int w, int h) {
     s_cy1 = y + h; if (s_cy1 > LCD_H) s_cy1 = LCD_H;
 }
 
-void gfx_clear(uint16_t c) {
+static bool     s_clear_pending;
+static uint16_t s_clear_color;
+
+static void do_clear(uint16_t c) {
     uint32_t v = (uint32_t)c | ((uint32_t)c << 16);
-    int words = LCD_W * LCD_H / 2;
-    uint32_t *p = (uint32_t *)s_fb;
-    for (int i = 0; i < words; i++) p[i] = v;
+    uint64_t v64 = (uint64_t)v | ((uint64_t)v << 32);
+    uint64_t *p64 = (uint64_t *)s_fb;
+    int words = LCD_W * LCD_H / 4;
+    for (int i = 0; i < words; i++) p64[i] = v64;
 }
 
+/* The frame loop clears the panel every frame, but nearly every screen starts
+ * with a full-canvas background fill. Defer the clear so that fill can replace
+ * it instead of paying for two 307 KB PSRAM passes. */
+void gfx_clear(uint16_t c) {
+    s_clear_pending = true;
+    s_clear_color = c;
+}
+
+static inline void flush_clear(void) {
+    if (!s_clear_pending) return;
+    s_clear_pending = false;
+    do_clear(s_clear_color);
+}
+
+#if defined(ROW_DEBUG)
+/* Bench-only: catch the fill that paints a full-panel block with a non-palette
+ * colour (the stray band seen in the tour dumps). */
+static void gfx_dbg_watch(const char *fn, int x, int y, int w, int h, uint16_t c) {
+    if (c == 0xDFF7 || (int64_t)w * h > 40000) {
+        ESP_LOGW("gfxwatch", "%s x=%d y=%d w=%d h=%d c=%04x caller=%p",
+                 fn, x, y, w, h, c, __builtin_return_address(0));
+    }
+}
+#else
+#define gfx_dbg_watch(fn, x, y, w, h, c) ((void)0)
+#endif
+
 void gfx_pixel(int x, int y, uint16_t c) {
+    flush_clear();
+#if defined(ROW_DEBUG)
+    if (c == 0xDFF7) {
+        static int s_hits;
+        if (s_hits++ < 8)
+            ESP_LOGW("gfxwatch", "pixel x=%d y=%d caller=%p", x, y, __builtin_return_address(0));
+    }
+#endif
     x = (int)lroundf(x * s_scale) + s_dx;
     y = (int)lroundf((y + s_dy) * s_scale);
     if (x < s_cx0 || x >= s_cx1 || y < s_cy0 || y >= s_cy1) return;
@@ -113,11 +165,19 @@ void gfx_pixel(int x, int y, uint16_t c) {
  * 12px otherwise); do not apply the numeric UI scale or text overlaps its
  * neighbour and appears clipped/hollow. */
 static void gfx_pixel_raw(int x, int y, uint16_t c) {
+    flush_clear();
     if (x < s_cx0 || x >= s_cx1 || y < s_cy0 || y >= s_cy1) return;
     s_fb[y * LCD_W + x] = c;
 }
 
 void gfx_blit(int x, int y, const uint16_t *src, int w, int h, int stride) {
+    flush_clear();
+#if defined(ROW_DEBUG)
+    if ((int64_t)w * h > 2000)
+        ESP_LOGW("gfxwatch", "blit x=%d y=%d w=%d h=%d stride=%d src=%p c0=%04x caller=%p",
+                 x, y, w, h, stride, (const void *)src, src ? src[0] : 0,
+                 __builtin_return_address(0));
+#endif
     for (int r = 0; r < h; r++) {
         int dy = y + r + s_dy;
         if (dy < s_cy0 || dy >= s_cy1) continue;
@@ -133,6 +193,12 @@ void gfx_blit(int x, int y, const uint16_t *src, int w, int h, int stride) {
 
 void gfx_blit_indexed(int x, int y, const uint8_t *idx, const uint16_t *pal,
                       int w, int h, int stride) {
+    flush_clear();
+#if defined(ROW_DEBUG)
+    if ((int64_t)w * h > 2000)
+        ESP_LOGW("gfxwatch", "blitidx x=%d y=%d w=%d h=%d stride=%d src=%p caller=%p",
+                 x, y, w, h, stride, (const void *)idx, __builtin_return_address(0));
+#endif
     for (int r = 0; r < h; r++) {
         int dy = y + r + s_dy;
         if (dy < s_cy0 || dy >= s_cy1) continue;
@@ -152,24 +218,32 @@ void gfx_blit_indexed(int x, int y, const uint8_t *idx, const uint16_t *pal,
 
 void gfx_fill(int x, int y, int w, int h, uint16_t c) {
     if (w <= 0 || h <= 0) return;
+    gfx_dbg_watch("fill", x, y, w, h, c);
     int x0 = (int)lroundf(x * s_scale) + s_dx;
     int y0 = (int)lroundf(y * s_scale) + s_dy;
     int x1 = (int)lroundf((x + w) * s_scale) + s_dx;
     int y1 = (int)lroundf((y + h) * s_scale) + s_dy;
+    if (s_clear_pending) {
+        /* a full-canvas fill replaces the pending clear */
+        if (x0 <= 0 && y0 <= 0 && x1 >= LCD_W && y1 >= LCD_H) s_clear_pending = false;
+        else flush_clear();
+    }
     if (x0 < s_cx0) x0 = s_cx0;
     if (y0 < s_cy0) y0 = s_cy0;
     if (x1 > s_cx1) x1 = s_cx1;
     if (y1 > s_cy1) y1 = s_cy1;
     uint32_t v = (uint32_t)c | ((uint32_t)c << 16);
+    uint64_t v64 = (uint64_t)v | ((uint64_t)v << 32);
     for (int yy = y0; yy < y1; yy++) {
         uint16_t *row = &s_fb[yy * LCD_W];
         int xx = x0;
         if ((xx & 1) && xx < x1) row[xx++] = c;
-        uint32_t *wp = (uint32_t *)(row + xx);
-        while (xx + 1 < x1) {
-            *wp++ = v;
-            xx += 2;
+        if ((((uintptr_t)(row + xx)) & 7) == 0) {
+            uint64_t *wp64 = (uint64_t *)(row + xx);
+            while (xx + 3 < x1) { *wp64++ = v64; xx += 4; }
         }
+        uint32_t *wp = (uint32_t *)(row + xx);
+        while (xx + 1 < x1) { *wp++ = v; xx += 2; }
         if (xx < x1) row[xx] = c;
     }
 }
@@ -197,8 +271,11 @@ void gfx_line(int x0, int y0, int x1, int y1, uint16_t c) {
     int sx = x0 < x1 ? 1 : -1;
     int sy = y0 < y1 ? 1 : -1;
     int err = dx - dy;
+    bool fast = view_identity();
+    if (fast) flush_clear();
     for (;;) {
-        gfx_pixel(x0, y0, c);
+        if (fast) put_px(x0, y0, c);
+        else gfx_pixel(x0, y0, c);
         if (x0 == x1 && y0 == y1) break;
         int e2 = err * 2;
         if (e2 > -dy) { err -= dy; x0 += sx; }
@@ -229,6 +306,20 @@ void gfx_disc(int cx, int cy, int r, uint16_t c) {
 }
 
 void gfx_poly_fill(const int *xs, const int *ys, int n, uint16_t c) {
+#if defined(ROW_DEBUG)
+    if (n >= 3) {
+        int minx = xs[0], maxx = xs[0], miny = ys[0], maxy = ys[0];
+        for (int i = 1; i < n; i++) {
+            if (xs[i] < minx) minx = xs[i];
+            if (xs[i] > maxx) maxx = xs[i];
+            if (ys[i] < miny) miny = ys[i];
+            if (ys[i] > maxy) maxy = ys[i];
+        }
+        if ((int64_t)(maxx - minx) * (maxy - miny) > 5000)
+            ESP_LOGW("gfxwatch", "poly n=%d bbox=%d,%d..%d,%d c=%04x caller=%p",
+                     n, minx, miny, maxx, maxy, c, __builtin_return_address(0));
+    }
+#endif
     if (n < 3) return;
     int miny = ys[0], maxy = ys[0];
     for (int i = 1; i < n; i++) {
@@ -255,12 +346,14 @@ void gfx_poly_fill(const int *xs, const int *ys, int n, uint16_t c) {
 }
 
 void gfx_dim(int x, int y, int w, int h, uint16_t c) {
+    flush_clear();
     for (int yy = y; yy < y + h; yy++)
         for (int xx = x; xx < x + w; xx++)
             if (((xx + yy) & 1) == 0) gfx_pixel(xx, yy, c);
 }
 
 void gfx_pxbox(int x, int y, int w, int h, uint16_t border, int filled, uint16_t fill) {
+    gfx_dbg_watch("pxbox", x, y, w, h, fill);
     if (filled) gfx_fill(x + 2, y + 2, w - 4, h - 4, fill);
     gfx_fill(x + 3, y, w - 6, 2, border);
     gfx_fill(x + 3, y + h - 2, w - 6, 2, border);
@@ -297,13 +390,29 @@ void gfx_text(int x, int y, const char *s, uint16_t c, int scale) {
     int W, H, adv;
     glyph_metrics(scale, &W, &H, &adv);
     int cx = x;
+    bool fast = view_identity();
+    if (fast) flush_clear();
     for (; *s; s++) {
         char ch = up(*s);
         if (ch == ' ') { cx += adv; continue; }
         int idx = ch - 32;
         if (idx < 0 || idx >= 96) { cx += adv; continue; }
         const uint8_t *g = FONT5X7[idx];
-        if (scale <= 0) {
+        if (fast && scale <= 0) {
+            for (int r = 0; r < 7; r++) {
+                uint8_t bits = g[r];
+                if (!bits) continue;
+                for (int col = 0; col < 5; col++)
+                    if (bits & (1 << (4 - col))) put_px(cx + col, y + r, c);
+            }
+        } else if (fast && scale == 1) {
+            for (int ty = 0; ty < H; ty++) {
+                uint8_t bits = g[ty * 7 / H];
+                if (!bits) continue;
+                for (int tx = 0; tx < W; tx++)
+                    if (bits & (1 << (4 - (tx * 5 / W)))) put_px(cx + tx, y + ty, c);
+            }
+        } else if (scale <= 0) {
             for (int r = 0; r < 7; r++) {
                 uint8_t bits = g[r];
                 if (!bits) continue;

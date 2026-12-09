@@ -4,12 +4,13 @@
 #pragma once
 #include <stdint.h>
 #include <stdbool.h>
+#include "config.h"
 
-#define NAV_IMG_SIZE 240      /* normal in-column square size, px */
-#define NAV_FULL_W   320      /* fullscreen map (logical landscape panel) */
-#define NAV_FULL_H   240
-#define NAV_IMG_MAX_W 320     /* largest decoded frame (fullscreen) */
-#define NAV_IMG_MAX_H 240
+#define NAV_IMG_SIZE LCD_H    /* normal in-column square size, px */
+#define NAV_FULL_W   LCD_W    /* fullscreen map (logical landscape panel) */
+#define NAV_FULL_H   LCD_H
+#define NAV_IMG_MAX_W LCD_W   /* largest decoded frame (fullscreen) */
+#define NAV_IMG_MAX_H LCD_H
 
 /* Zoom levels: index 0 = 4x, index 2 = 1x (base), last level = country view. */
 #define NAV_ZOOM_DEFAULT 2
