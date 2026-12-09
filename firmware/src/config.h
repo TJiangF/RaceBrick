@@ -14,21 +14,36 @@
 #define LCD_BL     38
 
 #define LCD_HOST    SPI2_HOST
+#if defined(LCD_PANEL_ST7796)
+/* 好钜润's own ESP32 example drives this module at 20 MHz; raise it once the
+ * panel is stable on the bench. */
+#define LCD_PCLK_HZ (20 * 1000 * 1000)
+#else
 #define LCD_PCLK_HZ (80 * 1000 * 1000)
+#endif
 
 /* 1 = boot straight into a color/geometry test pattern instead of the UI */
+#ifndef LCD_SELFTEST
 #define LCD_SELFTEST 0
+#endif
 #define LCD_CMD_BITS 8
 #define LCD_PARAM_BITS 8
 
-/* ---------------- panel geometry (LANDSCAPE logical 320x240) ----------------
- * Verified on the bench: the module's controller is a standard ST7789S with a
+/* ---------------- panel geometry ---------------- */
+#if defined(LCD_PANEL_ST7796)
+/* TK035F9629 3.5" IPS on the 好钜润 adapter: ST7796 with a 320x480 GRAM
+ * (native portrait 320x480 -> landscape 480x320). */
+#define LCD_W   480
+#define LCD_H   320
+#else
+/* Verified on the bench: the module's controller is a standard ST7789S with a
  * 240x320 GRAM (native portrait 240x320 -> landscape 320x240). */
 #define LCD_W   320
 #define LCD_H   240
+#endif
 /* no top/bottom chrome any more: pages own the full panel */
 #define CONTENT_Y 0
-#define CONTENT_H LCD_H                       /* 240 */
+#define CONTENT_H LCD_H
 
 /* 1 = boot into the daylight theme (Settings > THEME toggles at runtime) */
 #define START_THEME_LIGHT 0
@@ -43,7 +58,21 @@
 /* buzzer (PIN_BEE) global volume 0..100 at boot */
 #define START_SOUND_VOL 0
 
-/* panel mounting / rotation — verified on the bench: CFG4 = S1 X1 Y0 I0 */
+/* ---------------- panel mounting / rotation ---------------- */
+#if defined(LCD_PANEL_ST7796)
+/* 好钜润's ESP32 example runs this panel with BGR order and inversion on.
+ * Landscape = swap axes; flip MIRROR_X / MIRROR_Y if the self-test quadrants
+ * come out mirrored, and LCD_COLOR_ORDER_BGR if red and blue are swapped. */
+#define LCD_COLOR_ORDER_BGR 1
+#define LCD_SWAP_XY  1
+#define LCD_MIRROR_X 0
+#define LCD_MIRROR_Y 0
+#define LCD_INVERT   1
+#define LCD_GAP_X    0
+#define LCD_GAP_Y    0
+#else
+/* verified on the bench: CFG4 = S1 X1 Y0 I0 */
+#define LCD_COLOR_ORDER_BGR 0
 #define LCD_SWAP_XY  1
 #define LCD_MIRROR_X 1
 #define LCD_MIRROR_Y 0
@@ -51,6 +80,7 @@
 /* some 240x360 panels need a small offset (in native portrait coords) */
 #define LCD_GAP_X    0
 #define LCD_GAP_Y    0
+#endif
 
 /* ---------------- input: RKJXM1015004 5-way + back, V4.0 ----------------
  * Up-io15  Down-io18  Left-io17  Right-io8  Push-io16  Back-io5

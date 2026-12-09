@@ -20,6 +20,9 @@
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_panel_vendor.h"
 #include "esp_log.h"
+#if defined(LCD_PANEL_ST7796)
+#include "panel_st7796.h"
+#endif
 
 static const char *TAG = "lcd";
 
@@ -111,11 +114,20 @@ void lcd_init(void) {
     /* ---- panel ---- */
     esp_lcd_panel_dev_config_t panel_config = {
         .reset_gpio_num = LCD_RST,
-        .rgb_ele_order = LCD_RGB_ELEMENT_ORDER_RGB,
+        .rgb_ele_order = LCD_COLOR_ORDER_BGR ? LCD_RGB_ELEMENT_ORDER_BGR
+                                             : LCD_RGB_ELEMENT_ORDER_RGB,
+#if defined(LCD_PANEL_ST7796)
+        .data_endian = LCD_RGB_DATA_ENDIAN_BIG,   /* swapped in copy_strip() */
+#else
         .data_endian = LCD_RGB_DATA_ENDIAN_LITTLE,
+#endif
         .bits_per_pixel = 16,
     };
+#if defined(LCD_PANEL_ST7796)
+    ESP_ERROR_CHECK(esp_lcd_new_panel_st7796(s_io, &panel_config, &s_panel));
+#else
     ESP_ERROR_CHECK(esp_lcd_new_panel_st7789(s_io, &panel_config, &s_panel));
+#endif
 
     ESP_ERROR_CHECK(esp_lcd_panel_reset(s_panel));
     ESP_ERROR_CHECK(esp_lcd_panel_init(s_panel));
@@ -130,7 +142,11 @@ void lcd_init(void) {
     bl_init();
     lcd_set_brightness(60);
 
+#if defined(LCD_PANEL_ST7796)
+    ESP_LOGI(TAG, "ST7796 ready  %dx%d", LCD_W, LCD_H);
+#else
     ESP_LOGI(TAG, "ST7789 ready  %dx%d", LCD_W, LCD_H);
+#endif
 }
 
 void lcd_reconfigure(int swap_xy, int mirror_x, int mirror_y, int invert) {
@@ -143,6 +159,19 @@ void lcd_set_gap(int x, int y) {
     esp_lcd_panel_set_gap(s_panel, x, y);
 }
 
+static void copy_strip(uint16_t *dst, const uint16_t *src, size_t n) {
+#if defined(LCD_PANEL_ST7796)
+    /* ST7796 has no RAMCTRL little-endian bit (0xB0 is IFMODE), so RGB565 has
+     * to leave the MCU MSB first. */
+    for (size_t i = 0; i < n; i++) {
+        uint16_t v = src[i];
+        dst[i] = (uint16_t)((v >> 8) | (v << 8));
+    }
+#else
+    memcpy(dst, src, n * sizeof(uint16_t));
+#endif
+}
+
 static void flush_strips(const uint16_t *fb, int x, int y, int w, int h, int stride) {
     int buf = 0;
     int queued = 0;
@@ -153,15 +182,19 @@ static void flush_strips(const uint16_t *fb, int x, int y, int w, int h, int str
             queued--;
         }
         for (int r = 0; r < n; r++) {
-            memcpy(s_bounce[buf] + (size_t)r * w,
-                   fb + (size_t)(y + yy + r) * stride + x,
-                   (size_t)w * sizeof(uint16_t));
+            copy_strip(s_bounce[buf] + (size_t)r * w,
+                       fb + (size_t)(y + yy + r) * stride + x,
+                       (size_t)w);
         }
         esp_lcd_panel_draw_bitmap(s_panel, x, y + yy, x + w, y + yy + n, s_bounce[buf]);
         buf ^= 1;
         queued++;
     }
     while (queued-- > 0) xSemaphoreTake(s_flush_done, portMAX_DELAY);
+}
+
+static bool strips_ready(void) {
+    return s_bounce[0] && s_bounce[1];
 }
 
 void lcd_flush_rect(const uint16_t *fb, int x, int y, int w, int h) {
@@ -171,15 +204,21 @@ void lcd_flush_rect(const uint16_t *fb, int x, int y, int w, int h) {
     if (x + w > LCD_W) w = LCD_W - x;
     if (y + h > LCD_H) h = LCD_H - y;
     if (w <= 0 || h <= 0) return;
-    if (!s_bounce[0] || !s_bounce[1]) { lcd_flush(fb); return; }
+    if (!strips_ready()) { lcd_flush(fb); return; }
     flush_strips(fb, x, y, w, h, LCD_W);
 }
 
 void lcd_flush(const uint16_t *fb) {
     if (!fb) return;
-    if (!s_bounce[0] || !s_bounce[1]) {   /* fallback (may not work with a PSRAM framebuffer) */
+    if (!strips_ready()) {   /* fallback (may not work with a PSRAM framebuffer) */
+#if defined(LCD_PANEL_ST7796)
+        /* No bounce strips means no byte swap and no DMA-safe buffer: this
+         * panel cannot be fed straight from the PSRAM framebuffer. */
+        ESP_LOGE(TAG, "bounce strips unavailable, flush skipped");
+#else
         esp_lcd_panel_draw_bitmap(s_panel, 0, 0, LCD_W, LCD_H, fb);
         xSemaphoreTake(s_flush_done, portMAX_DELAY);
+#endif
         return;
     }
     /* Two internal strips are queued at a time: PSRAM copy of strip N+1

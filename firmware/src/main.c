@@ -44,7 +44,9 @@ static void selftest(void) {
         gfx_fill(hw + 1, hh + 1, LCD_W - hw - 3, LCD_H - hh - 3, WHT); /* bot-right WHITE */
         for (int x = 0; x < LCD_W; x += 40) gfx_vline(x, 0, LCD_H, CYA);
         gfx_fill(4, 4, 200, 34, 0);
-        gfx_text(6, 6, "SELFTEST 320x240", WHT, 1);
+        char lbl[32];
+        snprintf(lbl, sizeof lbl, "SELFTEST %dx%d", LCD_W, LCD_H);
+        gfx_text(6, 6, lbl, WHT, 1);
         gfx_text(6, 20, "TL R / TR G / BL B / BR W", YEL, 1);
         int bx = (f * 3) % (LCD_W - 24);
         gfx_fill(bx, LCD_H - 24, 24, 20, YEL);
