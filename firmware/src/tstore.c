@@ -224,7 +224,9 @@ static void head_remove_slot(int slot) {
 static bool ext_available(void) {
     uint8_t id[3] = {0};
     if (!ext_flash_probe(id)) return false;
-    return id[0] == 0xEF && id[1] == 0x40 && id[2] == 0x18;
+    /* Any card answers with a non-zero CID; the old W25Q128 JEDEC check
+     * (EF 40 18) no longer applies now that storage is an SD NAND. */
+    return (id[0] | id[1] | id[2]) != 0;
 }
 
 static bool read_slot(int slot) {
@@ -353,7 +355,7 @@ bool tstore_begin(void) {
     if (s_ext) {
         s_cap = TSTORE_EXT_SLOTS;
         s_part = NULL;
-        ESP_LOGI(TAG, "using external W25Q128, %d track slots", s_cap);
+        ESP_LOGI(TAG, "using external SD NAND, %d track slots", s_cap);
     } else {
         s_part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_SPIFFS, NULL);
         if (!s_part) { ESP_LOGE(TAG, "no 'storage' data/spiffs partition"); tstore_unlock(); return false; }

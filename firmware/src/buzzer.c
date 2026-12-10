@@ -11,10 +11,19 @@
 #define BEE_RES   LEDC_TIMER_10_BIT
 
 /* NS8002 SD pin: high = shutdown, low = amplifier on. Keep it off whenever
- * no tone is playing so the speaker stays silent and the amp draws ~1 uA. */
+ * no tone is playing so the speaker stays silent and the amp draws ~1 uA.
+ * s_mute_idle_level is flippable from the bench console in case the board
+ * inverts the line. */
+static int s_mute_idle_level = 1;
+
 static void amp_enable(bool on) {
-    gpio_set_level(PIN_MUTE, on ? MUTE_LEVEL_ON : 1);
+    int idle = s_mute_idle_level;
+    int active = idle ? 0 : 1;
+    gpio_set_level(PIN_MUTE, on ? active : idle);
 }
+
+void buzzer_set_mute_idle(int level) { s_mute_idle_level = level ? 1 : 0; }
+int  buzzer_mute_idle(void) { return s_mute_idle_level; }
 
 void buzzer_init(void) {
     gpio_config_t io = {
@@ -47,19 +56,20 @@ void buzzer_init(void) {
 void buzzer_tone(int freq_hz, int volume_percent) {
     if (volume_percent < 0) volume_percent = 0;
     if (volume_percent > 100) volume_percent = 100;
+    if (volume_percent == 0) { buzzer_off(); return; }
     if (freq_hz > 0) ledc_set_freq(BEE_MODE, BEE_TIMER, freq_hz);
-    amp_enable(volume_percent > 0);
-    /* passive buzzer: PWM frequency = pitch, duty = loudness. A square
-     * wave is loudest near 50% duty, so map 1..100% -> ~5%..50%. */
-    uint32_t duty = 0;
-    if (volume_percent > 0)
-        duty = 51 + (uint32_t)(volume_percent * (512 - 51)) / 100;
-    ledc_set_duty(BEE_MODE, BEE_CHAN, duty);
+    /* NS8002 has an analog input: any duty other than 50 % puts a DC
+     * component on the speaker (it heats up and stays silent). The PWM
+     * therefore stays symmetric and the gain is set by the external
+     * resistors - software volume is on/off only. */
+    ledc_set_duty(BEE_MODE, BEE_CHAN, 512);      /* 50 % of 10 bit */
     ledc_update_duty(BEE_MODE, BEE_CHAN);
+    amp_enable(true);
 }
 
 void buzzer_off(void) {
-    ledc_set_duty(BEE_MODE, BEE_CHAN, 0);
+    /* park the input at mid-rail, then shut the amplifier down */
+    ledc_set_duty(BEE_MODE, BEE_CHAN, 512);
     ledc_update_duty(BEE_MODE, BEE_CHAN);
     amp_enable(false);
 }

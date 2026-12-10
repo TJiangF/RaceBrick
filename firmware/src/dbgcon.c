@@ -60,7 +60,7 @@ static void cmd_help(void) {
            "      row | store | recdump <idx> | heap | sys | shot | theme <0|1>\n"
            "      tour [dwell_ms] | bench <screen> [ms] | benchall [ms] | perf | fake [laps]\n"
            "      laplog | savelog | logdump | logdel <idx>\n"
-           "      sdretry | sdprobe | nandprobe | sdtest | beep [hz] [ms] | song | amp\n"
+           "      sdretry | sdprobe | nandprobe | sdtest | beep [hz] [ms] | song | amp | mute <0|1>\n"
            "      simrow <spm> [ratio] [yaw_deg] | simrow off\n"
            "      gpsfake <lat> <lon> <kmh> [turn_deg_s] | gpsfake off\n"
            "      fix <0|1|2>\n");
@@ -472,6 +472,14 @@ static void dispatch(char *cmd) {
         printf("SDTEST size=%u MB cid=%02X%02X%02X block=%s partial=%s\n",
                (unsigned)(ext_flash_size() / (1024u * 1024u)), id[0], id[1], id[2],
                ok ? "OK" : "FAIL", ok2 ? "OK" : "FAIL");
+        return;
+    }
+    if (!strcmp(cmd, "mute")) {
+        char *a = strtok(NULL, " \t");
+        int lvl = a ? atoi(a) : 1;
+        buzzer_set_mute_idle(lvl);
+        buzzer_off();
+        printf("MUTE idle level=%d (now %d)\n", lvl, gpio_get_level(PIN_MUTE));
         return;
     }
     if (!strcmp(cmd, "song")) {
