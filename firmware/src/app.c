@@ -38,27 +38,18 @@ volatile bool g_ui_freeze = false;
 static const scid_t HOME_PAGES[8] = {SC_HOME, SC_NAV, SC_PHONE, SC_MEDIA, SC_PERF, SC_HISTORY, SC_TRACK_EDIT, SC_SETTINGS};
 
 /* ================= records ================= */
+/* Section bests are accumulated by the engine over every lap, so they cover
+ * the whole race and not just the first MAX_LAPS trace slots. */
 static void section_best_from_engine(const engine_t *e, histrec_t *r) {
-    int nsec = r->nsec;
-    for (int i = 0; i < nsec; i++) { r->secValid[i] = false; r->secBest[i] = 0; r->secBestLap[i] = 0; }
-    if (!nsec) return;
-    for (int li = 0; li < e->nLaps; li++) {
-        const lap_t *l = &e->laps[li];
-        float prev = 0;
-        for (int si = 0; si < nsec; si++) {
-            float f = r->sections[si];
-            int iEnd = (int)floorf(f * TRK_N); if (iEnd > TRK_N - 1) iEnd = TRK_N - 1;
-            int iStart = (prev == 0) ? 0 : (int)floorf(prev * TRK_N);
-            if (iStart > TRK_N - 1) iStart = TRK_N - 1;
-            float tE = l->times[iEnd];
-            float tS = (prev == 0) ? 0 : l->times[iStart];
-            if (!isnan(tE) && !isnan(tS)) {
-                float t = tE - tS;
-                if (t >= 0 && (!r->secValid[si] || t < r->secBest[si])) {
-                    r->secValid[si] = true; r->secBest[si] = t; r->secBestLap[si] = l->index;
-                }
-            }
-            prev = f;
+    for (int i = 0; i < MAX_SECTIONS; i++) {
+        if (i < r->nsec) {
+            r->secValid[i] = e->secValid[i];
+            r->secBest[i] = e->secBest[i];
+            r->secBestLap[i] = e->secBestLap[i];
+        } else {
+            r->secValid[i] = false;
+            r->secBest[i] = 0;
+            r->secBestLap[i] = 0;
         }
     }
 }
@@ -75,9 +66,8 @@ static void record_from_engine(const char *date, float duration, int mode) {
     snprintf(r->date, sizeof(r->date), "%s", date);
     r->mode = mode;
     r->duration = duration;
-    int lapCount = g.engine.nLaps;
+    int lapCount = g.engine.lapLogN;
     if (lapCount < 0) lapCount = 0;
-    if (lapCount > MAX_LAPS) lapCount = MAX_LAPS;
     if (lapCount > HISTORY_LAPS) lapCount = HISTORY_LAPS;
     r->lapCount = lapCount;
     r->vehicle = (g.sessionVehicle & 0x0F) |
@@ -86,18 +76,23 @@ static void record_from_engine(const char *date, float duration, int mode) {
     r->bestTime = g.engine.bestTime;
     r->bestIndex = g.engine.bestIndex;
     for (int i = 0; i < lapCount; i++) {
-        r->lapTime[i] = g.engine.laps[i].time;
-        r->lapIndex[i] = g.engine.laps[i].index;
+        r->lapTime[i] = g.engine.lapLogTime[i];
+        r->lapIndex[i] = g.engine.lapLogIndex[i];
     }
     r->nsec = g.engine.track->nsec;
     for (int i = 0; i < r->nsec; i++) r->sections[i] = g.engine.track->sections[i];
     section_best_from_engine(&g.engine, r);
+    /* Only the first MAX_LAPS laps keep a trace, so fall back to the fastest
+     * stored lap when the race best sits outside those slots. */
     const lap_t *best = NULL;
     if (g.engine.hasBestLap && g.engine.bestIndex >= 1 &&
-        g.engine.bestIndex <= lapCount) {
+        g.engine.bestIndex <= g.engine.nLaps) {
         best = &g.engine.laps[g.engine.bestIndex - 1];
-    } else if (lapCount > 0) {
-        best = &g.engine.laps[0];
+    } else {
+        for (int i = 0; i < g.engine.nLaps; i++) {
+            if (!best || (g.engine.laps[i].time > 0 &&
+                          g.engine.laps[i].time < best->time)) best = &g.engine.laps[i];
+        }
     }
     if (best) {
         int nt = best->nTrace;

@@ -594,9 +594,16 @@ void engine_reset(engine_t *e) {
     e->elapsed = 0;
     e->time = 0;
     e->nLaps = 0;
+    e->lapLogN = 0;
     e->hasBestLap = false;
     e->bestTime = 0;
     e->bestIndex = 0;
+    for (int i = 0; i < TRK_N; i++) e->bestTimes[i] = NAN;
+    for (int i = 0; i < MAX_SECTIONS; i++) {
+        e->secValid[i] = false;
+        e->secBest[i] = 0;
+        e->secBestLap[i] = 0;
+    }
     for (int i = 0; i < TRK_N; i++) e->currentTimes[i] = NAN;
     e->nTrace = 0;
     e->nGps = 0;
@@ -650,9 +657,47 @@ void engine_fill_times(engine_t *e) {
     }
 }
 
+/* Bookkeeping that must happen for EVERY completed lap, not just the first
+ * MAX_LAPS ones: the race log, the best-lap reference and the section bests. */
+static void engine_note_lap(engine_t *e, float lapTime, bool valid) {
+    if (e->lapLogN < ENGINE_LAP_LOG) {
+        e->lapLogTime[e->lapLogN] = lapTime;
+        e->lapLogIndex[e->lapLogN] = e->lap;
+        e->lapLogN++;
+    }
+    if (valid && (!e->hasBestLap || lapTime < e->bestTime)) {
+        e->hasBestLap = true;
+        e->bestTime = lapTime;
+        e->bestIndex = e->lap;
+        memcpy(e->bestTimes, e->currentTimes, sizeof(float) * TRK_N);
+    }
+    const track_t *t = e->track;
+    if (!t || t->nsec <= 0) return;
+    float prev = 0;
+    for (int si = 0; si < t->nsec && si < MAX_SECTIONS; si++) {
+        float f = t->sections[si];
+        int iEnd = (int)floorf(f * TRK_N);
+        if (iEnd > TRK_N - 1) iEnd = TRK_N - 1;
+        int iStart = (prev == 0) ? 0 : (int)floorf(prev * TRK_N);
+        if (iStart > TRK_N - 1) iStart = TRK_N - 1;
+        float tE = e->currentTimes[iEnd];
+        float tS = (prev == 0) ? 0.0f : e->currentTimes[iStart];
+        if (!isnan(tE) && !isnan(tS)) {
+            float dt = tE - tS;
+            if (dt >= 0 && (!e->secValid[si] || dt < e->secBest[si])) {
+                e->secValid[si] = true;
+                e->secBest[si] = dt;
+                e->secBestLap[si] = e->lap;
+            }
+        }
+        prev = f;
+    }
+}
+
 void engine_complete_lap(engine_t *e) {
     float lapTime = e->elapsed;
     engine_fill_times(e);
+    engine_note_lap(e, lapTime, lapTime > 1.0f);
     if (e->nLaps < MAX_LAPS) {
         lap_t *lap = &e->laps[e->nLaps];
         lap->index = e->nLaps + 1;
@@ -663,14 +708,9 @@ void engine_complete_lap(engine_t *e) {
         lap->nGps = e->nGps;
         memcpy(lap->gps, e->gpsLapTrace, sizeof(pt_t) * e->nGps);
         lap->valid = lapTime > 1.0f;
-        if (lap->valid && (!e->hasBestLap || lapTime < e->bestTime)) {
-            e->hasBestLap = true;
-            e->bestTime = lapTime;
-            e->bestIndex = lap->index;
-        }
         e->nLaps++;
-        e->lap_event = true;
     }
+    e->lap_event = true;
     e->elapsed = 0;
     e->lap++;
     for (int i = 0; i < TRK_N; i++) e->currentTimes[i] = NAN;
@@ -708,8 +748,7 @@ static void engine_compute_diff(engine_t *e) {
     } else {
         int idx = ((int)floorf(e->s)) % TRK_N;
         if (idx < 0) idx += TRK_N;
-        const lap_t *best = &e->laps[e->bestIndex - 1];
-        float bt = best->times[idx];
+        float bt = e->bestTimes[idx];
         e->diff = isnan(bt) ? 0 : (e->elapsed - bt);
 
         /* Assetto-style live delta over the last 30 metres of travel, not
@@ -724,7 +763,7 @@ static void engine_compute_diff(engine_t *e) {
             past = (idx - back + TRK_N) % TRK_N;
         }
         float curPast = e->currentTimes[past];
-        float bestPast = best->times[past];
+        float bestPast = e->bestTimes[past];
         if (!isnan(bt) && !isnan(curPast) && !isnan(bestPast)) {
             e->deltaSeg = (e->elapsed - curPast) - (bt - bestPast);
         } else {
@@ -806,25 +845,21 @@ float engine_lat_g(const engine_t *e) {
 
 /* ---------------- real-GNSS racing ---------------- */
 static void engine_gnss_lap(engine_t *e) {
+    engine_fill_times(e);
+    engine_note_lap(e, e->elapsed, e->elapsed > 2.0f && e->nGps >= 20);
     if (e->nLaps < MAX_LAPS) {
         lap_t *lap = &e->laps[e->nLaps];
         lap->index = e->nLaps + 1;
         lap->time = e->elapsed;
-        engine_fill_times(e);
         memcpy(lap->times, e->currentTimes, sizeof(float) * TRK_N);
         lap->nTrace = e->nTrace;
         memcpy(lap->trace, e->lapTrace, sizeof(pt_t) * e->nTrace);
         lap->nGps = e->nGps;
         memcpy(lap->gps, e->gpsLapTrace, sizeof(pt_t) * e->nGps);
         lap->valid = e->elapsed > 2.0f && lap->nGps >= 20;
-        if (lap->valid && (!e->hasBestLap || e->elapsed < e->bestTime)) {
-            e->hasBestLap = true;
-            e->bestTime = e->elapsed;
-            e->bestIndex = lap->index;
-        }
         e->nLaps++;
-        e->lap_event = true;
     }
+    e->lap_event = true;
     e->elapsed = 0;
     e->lap++;
     e->nTrace = 0;
@@ -1014,7 +1049,7 @@ void engine_section_deltas(const engine_t *e, float *out) {
         if (!e->hasBestLap) { out[i] = NAN; continue; }
         int idx = (int)floorf(f * TRK_N);
         if (idx > TRK_N - 1) idx = TRK_N - 1;
-        float bt = e->laps[e->bestIndex - 1].times[idx];
+        float bt = e->bestTimes[idx];
         float t = NAN;
         if (f <= engine_progress(e) + 0.001f) t = e->currentTimes[idx];
         out[i] = (!isnan(t) && !isnan(bt)) ? (t - bt) : NAN;

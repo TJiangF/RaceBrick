@@ -22,6 +22,7 @@ typedef int dbgcon_unused_t;
 #include "lcd.h"
 #include "config.h"
 #include "sim.h"
+#include "log_store.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include <stdio.h>
@@ -54,7 +55,8 @@ static void cmd_help(void) {
     printf("cmds: help | key <up|down|left|right|push|back> | hold <btn> <ms>\n"
            "      goto <home|sports|rowing|train|records|detail|race|mode|newtrack|settings|gps|imu|flash|perf|history>\n"
            "      row | store | recdump <idx> | heap | sys | shot | theme <0|1>\n"
-           "      tour [dwell_ms] | bench <screen> [ms] | benchall [ms] | perf | fake\n"
+           "      tour [dwell_ms] | bench <screen> [ms] | benchall [ms] | perf | fake [laps]\n"
+           "      laplog | savelog | logdump | logdel <idx>\n"
            "      simrow <spm> [ratio] [yaw_deg] | simrow off\n"
            "      gpsfake <lat> <lon> <kmh> [turn_deg_s] | gpsfake off\n"
            "      fix <0|1|2>\n");
@@ -289,7 +291,7 @@ static void cmd_bench_all(int ms) {
 }
 
 /* 台架用：造一条内置赛道 + 跑一段模拟圈速，让依赖赛道/圈速的页面有数据可画。 */
-static void cmd_fake(void) {
+static void cmd_fake(int laps) {
     if (!g.tracks) { printf("fake: no track storage\n"); return; }
     track_build_def(&g.tracks[0], 0);
     g.ntracks = 1;
@@ -299,10 +301,13 @@ static void cmd_fake(void) {
     g.engine.useSensors = false;
     g.engine.running = true;
     g.engine_valid = true;
-    for (int i = 0; i < 6000; i++) engine_update(&g.engine, 0.01f);
-    printf("fake track='%s' N=%d len=%.0fm laps=%d best=%.3f\n",
+    int target = laps > 0 ? laps : 6;
+    for (int i = 0; i < 60000 && g.engine.lapLogN < target; i++)
+        engine_update(&g.engine, 0.01f);
+    printf("fake track='%s' N=%d len=%.0fm traceLaps=%d logLaps=%d best=L%d %.3f\n",
            g.tracks[0].name, g.tracks[0].N, (double)g.tracks[0].lengthM,
-           g.engine.nLaps, (double)g.engine.bestTime);
+           g.engine.nLaps, g.engine.lapLogN, g.engine.bestIndex,
+           (double)g.engine.bestTime);
 }
 
 static void cmd_perf(void) {
@@ -427,7 +432,37 @@ static void dispatch(char *cmd) {
         printf("MAPDBG %s\n", b);
         return;
     }
-    if (!strcmp(cmd, "fake")) { cmd_fake(); return; }
+    if (!strcmp(cmd, "fake")) {
+        char *a = strtok(NULL, " \t");
+        cmd_fake(a ? atoi(a) : 0);
+        return;
+    }
+    if (!strcmp(cmd, "laplog")) {
+        printf("LAPLOG log=%d trace=%d best=L%d %.3f\n", g.engine.lapLogN,
+               g.engine.nLaps, g.engine.bestIndex, (double)g.engine.bestTime);
+        for (int i = 0; i < g.engine.lapLogN && i < 32; i++)
+            printf("  L%d %.3f\n", g.engine.lapLogIndex[i], (double)g.engine.lapLogTime[i]);
+        return;
+    }
+    if (!strcmp(cmd, "savelog")) {
+        app_record_race(0);
+        printf("savelog nlog=%d\n", g.nlog);
+        return;
+    }
+    if (!strcmp(cmd, "logdump")) {
+        printf("LOGDUMP store=%d ram=%d\n", log_store_count(), g.nlog);
+        for (int i = 0; i < g.nlog && i < 8; i++)
+            printf("  [%d] '%s' laps=%d best=L%d %.3f dur=%.1f\n", i,
+                   g.log[i].trackName, g.log[i].lapCount, g.log[i].bestIndex,
+                   (double)g.log[i].bestTime, (double)g.log[i].duration);
+        return;
+    }
+    if (!strcmp(cmd, "logdel")) {
+        char *a = strtok(NULL, " \t");
+        int idx = a ? atoi(a) : -1;
+        printf("logdel %d -> %d\n", idx, log_store_delete(idx));
+        return;
+    }
     if (!strcmp(cmd, "theme")) {
         char *a = strtok(NULL, " \t");
         g.theme_light = (a && atoi(a)) ? 1 : 0;

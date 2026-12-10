@@ -663,11 +663,11 @@ void race_store_end(const engine_t *e) {
     int n = 0;
     uint32_t dur = 0;
     if (e) {
-        n = e->nLaps > RACE_LAPS ? RACE_LAPS : e->nLaps;
+        n = e->lapLogN > RACE_LAPS ? RACE_LAPS : e->lapLogN;
         dur = (uint32_t)(e->time * 1000.0f);
         for (int i = 0; i < n; i++) {
-            times[i] = e->laps[i].time;
-            samples[i] = (uint32_t)e->laps[i].nGps;
+            times[i] = e->lapLogTime[i];
+            samples[i] = (i < e->nLaps) ? (uint32_t)e->laps[i].nGps : 0;
         }
     }
     end_common(n, times, samples, dur);

@@ -189,7 +189,7 @@
 #define MAX_SECTIONS    8
 #define MAX_TRACKS      16
 #define HISTORY_RECORDS 32
-#define HISTORY_LAPS    16
+#define HISTORY_LAPS    64       /* laps kept per race-log record (v2 layout) */
 #define REC_INITIAL     4096  /* PSRAM-backed recording buffer, grows as needed */
 #define REC_FUSION_LAPS 16    /* completed laps kept for average-track fusion */
 

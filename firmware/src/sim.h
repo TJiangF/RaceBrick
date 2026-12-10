@@ -122,6 +122,7 @@ void gnss_init(gnss_t *g);
 void gnss_update(gnss_t *g, float dt);
 
 /* ---------------- laps / engine ---------------- */
+#define ENGINE_LAP_LOG 64      /* every lap, independent of the MAX_LAPS trace slots */
 typedef struct {
     int   index;
     float time;
@@ -171,6 +172,16 @@ typedef struct {
     float histBest;
     bool  hasHistBest;
     float traceEvery;
+
+    /* Full lap log: MAX_LAPS only keeps the heavy per-lap traces, so a 20-lap
+     * race used to lose everything past lap 8 in the race log. */
+    float lapLogTime[ENGINE_LAP_LOG];
+    int   lapLogIndex[ENGINE_LAP_LOG];
+    int   lapLogN;
+    float bestTimes[TRK_N];          /* best lap's per-sample times (live delta) */
+    float secBest[MAX_SECTIONS];
+    int   secBestLap[MAX_SECTIONS];
+    bool  secValid[MAX_SECTIONS];
 
     /* real-GNSS mode */
     bool  real;         /* track->geo: drive from real GPS instead of the sim */

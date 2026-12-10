@@ -1714,14 +1714,15 @@ static void lap_flash_engine(const engine_t *e) {
     g.rec_flash_time = 0;
     g.rec_flash_lap = 0;
     g.rec_flash_color = 1;
-    if (e->nLaps <= 0) return;
-    const lap_t *lap = &e->laps[e->nLaps - 1];
-    if (lap->time <= 0) return;
-    g.rec_flash_time = lap->time;
-    g.rec_flash_lap = lap->index;
-    if (e->hasBestLap && e->bestIndex == lap->index) {
+    if (e->lapLogN <= 0) return;
+    int li = e->lapLogN - 1;
+    float t = e->lapLogTime[li];
+    if (t <= 0) return;
+    g.rec_flash_time = t;
+    g.rec_flash_lap = e->lapLogIndex[li];
+    if (e->hasBestLap && e->bestIndex == e->lapLogIndex[li]) {
         g.rec_flash_color = 2;
-    } else if (e->nLaps >= 2 && lap->time < e->laps[e->nLaps - 2].time) {
+    } else if (li >= 1 && t < e->lapLogTime[li - 1]) {
         g.rec_flash_color = 0;
     }
 }

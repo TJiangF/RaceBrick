@@ -8,6 +8,8 @@
 #include "freertos/semphr.h"
 
 #define LOG_MAGIC 0x524C4F47u  /* 'RLOG' */
+#define LOG_VER   2            /* v2 = HISTORY_LAPS laps per record */
+#define LOG_LAPS_V1 16         /* v1 records on flash were written with 16 */
 static const char *TAG = "logstore";
 static int s_count = -1;
 static SemaphoreHandle_t s_lock;
@@ -20,12 +22,43 @@ typedef struct {
     histrec_t rec;
 } log_rec_t;
 
-_Static_assert(sizeof(log_rec_t) <= LOG_SLOT_SIZE, "race log record exceeds slot");
+/* v1 layout, kept so records written before the lap-count bump stay readable. */
+typedef struct {
+    char  trackName[12];
+    char  date[20];
+    int   mode;
+    float duration;
+    int   lapCount;
+    float lapTime[LOG_LAPS_V1];
+    int   lapIndex[LOG_LAPS_V1];
+    float bestTime; int bestIndex; bool hasBest;
+    int   vehicle;
+    int   nsec;
+    float sections[MAX_SECTIONS];
+    float secBest[MAX_SECTIONS];
+    int   secBestLap[MAX_SECTIONS];
+    bool  secValid[MAX_SECTIONS];
+    pt_t  trace[TRACE_MAX];
+    int   nTrace;
+} histrec_v1_t;
 
-/* log_rec_t is ~1.6 KiB. Keeping two of them on the 3.5 KiB main-task stack
+typedef struct {
+    uint32_t magic;
+    uint16_t ver;
+    uint16_t reserved;
+    uint32_t hash;
+    histrec_v1_t rec;
+} log_rec_v1_t;
+
+_Static_assert(sizeof(log_rec_t) <= LOG_SLOT_SIZE, "race log record exceeds slot");
+_Static_assert(sizeof(log_rec_v1_t) <= LOG_SLOT_SIZE, "v1 race log record exceeds slot");
+
+/* log_rec_t is ~2 KiB. Keeping two of them on the 3.5 KiB main-task stack
  * overflowed when KEEP RACE LOG? called log_store_save(). Use BSS scratch. */
-static log_rec_t s_io;
-static log_rec_t s_tx;
+static log_rec_t    s_io;
+static log_rec_v1_t s_io1;
+static log_rec_t    s_tx;
+static histrec_t    s_tmp;
 
 static void log_lock(void) {
     if (!s_lock) s_lock = xSemaphoreCreateRecursiveMutex();
@@ -46,9 +79,44 @@ static uint32_t slot_addr(int slot) {
     return LOG_BASE + (uint32_t)slot * LOG_SLOT_SIZE;
 }
 
-static bool valid_rec(const log_rec_t *r) {
-    if (r->magic != LOG_MAGIC || r->ver != 1) return false;
-    return r->hash == fnv((const uint8_t *)r, (int)offsetof(log_rec_t, hash));
+static void v1_to_v2(const histrec_v1_t *o, histrec_t *n) {
+    memset(n, 0, sizeof(*n));
+    memcpy(n, o, offsetof(histrec_v1_t, lapTime));
+    for (int i = 0; i < LOG_LAPS_V1; i++) {
+        n->lapTime[i] = o->lapTime[i];
+        n->lapIndex[i] = o->lapIndex[i];
+    }
+    memcpy((char *)n + offsetof(histrec_t, bestTime),
+           (const char *)o + offsetof(histrec_v1_t, bestTime),
+           sizeof(histrec_v1_t) - offsetof(histrec_v1_t, bestTime));
+}
+
+/* Read one slot, accepting both the v1 (16 laps) and v2 layouts. */
+static bool read_rec(uint32_t addr, histrec_t *out) {
+    if (!ext_flash_read(addr, &s_io, sizeof(s_io))) return false;
+    if (s_io.magic != LOG_MAGIC) return false;
+    if (s_io.ver == LOG_VER) {
+        if (s_io.hash != fnv((const uint8_t *)&s_io, (int)offsetof(log_rec_t, hash))) return false;
+        if (out) *out = s_io.rec;
+        return true;
+    }
+    if (s_io.ver == 1) {
+        if (!ext_flash_read(addr, &s_io1, sizeof(s_io1))) return false;
+        if (s_io1.hash != fnv((const uint8_t *)&s_io1, (int)offsetof(log_rec_v1_t, hash))) return false;
+        if (out) v1_to_v2(&s_io1.rec, out);
+        return true;
+    }
+    return false;
+}
+
+static bool write_rec(uint32_t addr, const histrec_t *rec) {
+    memset(&s_tx, 0, sizeof(s_tx));
+    s_tx.magic = LOG_MAGIC;
+    s_tx.ver = LOG_VER;
+    s_tx.rec = *rec;
+    s_tx.hash = fnv((const uint8_t *)&s_tx, (int)offsetof(log_rec_t, hash));
+    if (!ext_flash_erase_sector(addr)) return false;
+    return ext_flash_write(addr, &s_tx, sizeof(s_tx));
 }
 
 int log_store_capacity(void) { return LOG_SLOTS; }
@@ -61,7 +129,7 @@ int log_store_count(void) {
     if (s_count >= 0) { log_unlock(); return s_count; }
     int n = 0;
     for (int i = 0; i < LOG_SLOTS; i++) {
-        if (ext_flash_read(slot_addr(i), &s_io, sizeof(s_io)) && valid_rec(&s_io)) n++;
+        if (read_rec(slot_addr(i), NULL)) n++;
     }
     s_count = n;
     log_unlock();
@@ -73,14 +141,14 @@ int log_store_load(histrec_t *out, int cap) {
     if (!out || cap <= 0) { log_unlock(); return 0; }
     int total = 0;
     for (int i = 0; i < LOG_SLOTS; i++) {
-        if (ext_flash_read(slot_addr(i), &s_io, sizeof(s_io)) && valid_rec(&s_io)) total++;
+        if (read_rec(slot_addr(i), NULL)) total++;
     }
     int skip = total > cap ? total - cap : 0;
     int n = 0;
     for (int i = 0; i < LOG_SLOTS; i++) {
-        if (!ext_flash_read(slot_addr(i), &s_io, sizeof(s_io)) || !valid_rec(&s_io)) continue;
+        if (!read_rec(slot_addr(i), &s_tmp)) continue;
         if (skip) { skip--; continue; }
-        out[n++] = s_io.rec;
+        out[n++] = s_tmp;
     }
     s_count = total;
     ESP_LOGI(TAG, "loaded %d/%d logs, %u/%u KiB used", n, total,
@@ -91,6 +159,20 @@ int log_store_load(histrec_t *out, int cap) {
 }
 
 
+
+bool log_store_delete(int index) {
+    log_lock();
+    if (index < 0) { log_unlock(); return false; }
+    int seen = 0;
+    bool ok = false;
+    for (int i = 0; i < LOG_SLOTS; i++) {
+        if (!read_rec(slot_addr(i), NULL)) continue;
+        if (seen++ == index) { ok = ext_flash_erase_sector(slot_addr(i)); break; }
+    }
+    if (ok) s_count = -1;
+    log_unlock();
+    return ok;
+}
 
 bool log_store_clear(void) {
     log_lock();
@@ -108,12 +190,10 @@ int log_store_rename(const char *old_name, const char *new_name) {
     if (!old_name || !new_name || !new_name[0]) { log_unlock(); return 0; }
     int changed = 0;
     for (int i = 0; i < LOG_SLOTS; i++) {
-        if (!ext_flash_read(slot_addr(i), &s_io, sizeof(s_io)) || !valid_rec(&s_io)) continue;
-        if (strcmp(s_io.rec.trackName, old_name) != 0) continue;
-        snprintf(s_io.rec.trackName, sizeof(s_io.rec.trackName), "%s", new_name);
-        s_io.hash = fnv((const uint8_t *)&s_io, (int)offsetof(log_rec_t, hash));
-        if (ext_flash_erase_sector(slot_addr(i)) &&
-            ext_flash_write(slot_addr(i), &s_io, sizeof(s_io))) changed++;
+        if (!read_rec(slot_addr(i), &s_tmp)) continue;
+        if (strcmp(s_tmp.trackName, old_name) != 0) continue;
+        snprintf(s_tmp.trackName, sizeof(s_tmp.trackName), "%s", new_name);
+        if (write_rec(slot_addr(i), &s_tmp)) changed++;   /* also upgrades v1 -> v2 */
     }
     if (changed) { s_count = -1; log_store_count(); }
     log_unlock();
@@ -123,20 +203,9 @@ int log_store_rename(const char *old_name, const char *new_name) {
 bool log_store_save(const histrec_t *rec_in) {
     log_lock();
     if (!rec_in) { log_unlock(); return false; }
-    memset(&s_tx, 0, sizeof(s_tx));
-    s_tx.magic = LOG_MAGIC;
-    s_tx.ver = 1;
-    s_tx.rec = *rec_in;
-    s_tx.hash = fnv((const uint8_t *)&s_tx, (int)offsetof(log_rec_t, hash));
-
     for (int i = 0; i < LOG_SLOTS; i++) {
-        if (ext_flash_read(slot_addr(i), &s_io, sizeof(s_io)) && valid_rec(&s_io)) continue;
-        if (!ext_flash_erase_sector(slot_addr(i))) {
-            ESP_LOGE(TAG, "erase slot %d failed", i);
-            log_unlock();
-            return false;
-        }
-        if (!ext_flash_write(slot_addr(i), &s_tx, sizeof(s_tx))) {
+        if (read_rec(slot_addr(i), NULL)) continue;
+        if (!write_rec(slot_addr(i), rec_in)) {
             ESP_LOGE(TAG, "write slot %d failed", i);
             log_unlock();
             return false;
