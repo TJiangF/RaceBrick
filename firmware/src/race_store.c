@@ -523,7 +523,7 @@ bool race_store_begin(int track_slot, const char *track_name, int mode,
                       const rb_uuid_t *track_id, const rb_uuid_t *track_revision_id,
                       uint32_t track_revision) {
     if (!raw_init()) return false;
-    if (s_active) race_store_end(NULL);
+    if (s_active) { ext_flash_flush(); race_store_end(NULL); }
     if (s_count >= RAW_MAX_RECORDS) {
         ESP_LOGW(TAG, "raw metadata full");
         return false;
@@ -619,6 +619,7 @@ void race_store_sample(double lat, double lon, float speed_kmh, int lap, bool fi
 static void end_common(int lap_count, const float *lap_times,
                        const uint32_t *lap_samples, uint32_t duration_ms) {
     if (!s_active) return;
+    ext_flash_flush();          /* commit the last partial sample block */
     if (lap_count < 0) lap_count = 0;
     if (lap_count > RACE_LAPS) lap_count = RACE_LAPS;
     s_hdr.duration_ms = duration_ms;

@@ -1,6 +1,7 @@
 #include "buzzer.h"
 #include "config.h"
 #include "driver/ledc.h"
+#include "driver/gpio.h"
 #include "esp_timer.h"
 
 /* LEDC timer/channel 1 (the backlight uses timer/channel 0). */
@@ -9,7 +10,20 @@
 #define BEE_CHAN  LEDC_CHANNEL_1
 #define BEE_RES   LEDC_TIMER_10_BIT
 
+/* NS8002 SD pin: high = shutdown, low = amplifier on. Keep it off whenever
+ * no tone is playing so the speaker stays silent and the amp draws ~1 uA. */
+static void amp_enable(bool on) {
+    gpio_set_level(PIN_MUTE, on ? MUTE_LEVEL_ON : 1);
+}
+
 void buzzer_init(void) {
+    gpio_config_t io = {
+        .pin_bit_mask = 1ULL << PIN_MUTE,
+        .mode = GPIO_MODE_INPUT_OUTPUT,   /* input buffer on: level can be read back */
+    };
+    gpio_config(&io);
+    amp_enable(false);
+
     ledc_timer_config_t t = {
         .speed_mode = BEE_MODE,
         .duty_resolution = BEE_RES,
@@ -34,6 +48,7 @@ void buzzer_tone(int freq_hz, int volume_percent) {
     if (volume_percent < 0) volume_percent = 0;
     if (volume_percent > 100) volume_percent = 100;
     if (freq_hz > 0) ledc_set_freq(BEE_MODE, BEE_TIMER, freq_hz);
+    amp_enable(volume_percent > 0);
     /* passive buzzer: PWM frequency = pitch, duty = loudness. A square
      * wave is loudest near 50% duty, so map 1..100% -> ~5%..50%. */
     uint32_t duty = 0;
@@ -46,6 +61,7 @@ void buzzer_tone(int freq_hz, int volume_percent) {
 void buzzer_off(void) {
     ledc_set_duty(BEE_MODE, BEE_CHAN, 0);
     ledc_update_duty(BEE_MODE, BEE_CHAN);
+    amp_enable(false);
 }
 
 /* ---- non-blocking melody sequencer ---- */

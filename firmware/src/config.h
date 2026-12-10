@@ -4,14 +4,14 @@
  */
 #pragma once
 
-/* ---------------- ST7789 wiring (new PCB) ----------------
- * BL-io38  DC-io39  MOSI-io40  CS-io41  SCK-io42 (MISO is not wired) */
-#define LCD_MOSI   40
-#define LCD_SCLK   42
-#define LCD_CS     41
-#define LCD_DC     39
+/* ---------------- panel wiring (new PCB) ----------------
+ * MOSI-io11  SCK-io12  CS-io13  BL-io14  DC-io21 (MISO is not wired) */
+#define LCD_MOSI   11
+#define LCD_SCLK   12
+#define LCD_CS     13
+#define LCD_DC     21
 #define LCD_RST    (-1)   /* not wired; software reset only */
-#define LCD_BL     38
+#define LCD_BL     14
 
 #define LCD_HOST    SPI2_HOST
 #if defined(LCD_PANEL_ST7796)
@@ -54,12 +54,18 @@
 /* boot backlight level, 0..100 (0 = backlight off) */
 #define START_BRIGHTNESS 60
 
-/* WS2812 LED strip: DI on GPIO48, first LED = leftmost. 10 LEDs. */
-#define LED_GPIO 48
+/* WS2812 LED strip: DI on GPIO42 (new PCB), first LED = leftmost. 10 LEDs. */
+#define LED_GPIO 42
 #define START_LED_BRIGHT 60   /* global LED brightness 0..100 */
 
 /* buzzer (PIN_BEE) global volume 0..100 at boot */
 #define START_SOUND_VOL 0
+
+/* ---------------- speaker amp NS8002 (new PCB) ----------------
+ * io47 = PWM into the amp input, io48 = SD pin (HIGH = shutdown, LOW = on). */
+#define PIN_BEE   47
+#define PIN_MUTE  48
+#define MUTE_LEVEL_ON  0     /* NS8002 SD: low = amplifier enabled */
 
 /* ---------------- panel mounting / rotation ---------------- */
 #if defined(LCD_PANEL_ST7796)
@@ -114,15 +120,16 @@
 /* 0.25 dBm units: 34 = 8.5 dBm. Lower peak current helps USB/battery rails. */
 #define WIFI_AP_TX_POWER_QDBM 80
 
-/* ---------------- external SPI flash (W25Q128), Rev.C ----------------
- * FLASH-CS-io41  FLASH-MISO-io40  FLASH-SCK-io39  FLASH-MOSI-io38
- * uses SPI3 (the LCD stays on SPI2) */
-#define EXT_FLASH_CS    13
-#define EXT_FLASH_MISO  14
-#define EXT_FLASH_SCLK  12
-#define EXT_FLASH_MOSI  11
-#define EXT_FLASH_HZ    (10 * 1000 * 1000)
-#define EXT_FLASH_TEST  1     /* boot probe: JEDEC only, non-destructive */
+/* ---------------- external storage: SD NAND (HHW4GS60I-B1, SD 2.0 SPI) ----
+ * FLASH-CS-io40  FLASH-MISO-io39  FLASH-SCK-io41  FLASH-MOSI-io38
+ * uses SPI3 (the LCD stays on SPI2). The card does ECC / wear levelling /
+ * bad-block handling internally, so the host only sees 512-byte blocks. */
+#define EXT_FLASH_CS    40
+#define EXT_FLASH_MISO  39
+#define EXT_FLASH_SCLK  41
+#define EXT_FLASH_MOSI  38
+#define EXT_FLASH_HZ    (20 * 1000 * 1000)   /* SD SPI: 25 MHz max */
+#define EXT_FLASH_TEST  1     /* boot probe: card init + CID, non-destructive */
 
 /* ---------------- other on-board peripherals (new PCB) --------------------
  * I2C (MPU6050) Scl-io6  Sda-io5   (MPU INT not wired)
@@ -137,9 +144,9 @@
 #define PIN_GPS_TX  9    /* ESP TX -> NEO-RX (module RX) */
 #define PIN_GPS_RX  10   /* ESP RX <- NEO-TX (module TX) */
 #define PIN_GPS_TP  20
-#define PIN_BEE     21
-#define PIN_WS2812  48
-#define PIN_VBAT_EN 47   /* Rev.C: io21 is now LCD MOSI */
+#define PIN_BEE     47
+#define PIN_WS2812  42
+#define PIN_VBAT_EN 2    /* CHECK_TOGGLE (new PCB) */
 #define PIN_VBAT_ADC 1
 
 /* ---------------- MPU6050 axis correction ----------------

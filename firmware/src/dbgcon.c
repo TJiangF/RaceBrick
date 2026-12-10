@@ -23,6 +23,9 @@ typedef int dbgcon_unused_t;
 #include "config.h"
 #include "sim.h"
 #include "log_store.h"
+#include "extflash.h"
+#include "buzzer.h"
+#include "driver/gpio.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include <stdio.h>
@@ -57,6 +60,7 @@ static void cmd_help(void) {
            "      row | store | recdump <idx> | heap | sys | shot | theme <0|1>\n"
            "      tour [dwell_ms] | bench <screen> [ms] | benchall [ms] | perf | fake [laps]\n"
            "      laplog | savelog | logdump | logdel <idx>\n"
+           "      sdretry | sdprobe | nandprobe | sdtest | beep [hz] [ms] | song | amp\n"
            "      simrow <spm> [ratio] [yaw_deg] | simrow off\n"
            "      gpsfake <lat> <lon> <kmh> [turn_deg_s] | gpsfake off\n"
            "      fix <0|1|2>\n");
@@ -424,6 +428,81 @@ static void dispatch(char *cmd) {
         t1 = esp_timer_get_time();
         printf("FILLBENCH row hash %lld us/row  (acc %lu)\n",
                (long long)((t1 - t0) / 10), (unsigned long)acc);
+        return;
+    }
+    if (!strcmp(cmd, "sdretry")) {
+        ext_flash_retry();
+        printf("SDRETRY init=%d size=%u MB\n", ext_flash_init(),
+               (unsigned)(ext_flash_size() / (1024u * 1024u)));
+        return;
+    }
+    if (!strcmp(cmd, "sdprobe")) { ext_flash_dbg_probe(); return; }
+    if (!strcmp(cmd, "nandprobe")) { ext_flash_dbg_nand(); return; }
+    if (!strcmp(cmd, "sdvariants")) { ext_flash_dbg_variants(); return; }
+    if (!strcmp(cmd, "sdswap")) { ext_flash_dbg_swap(); return; }
+    if (!strcmp(cmd, "sdhold")) { ext_flash_dbg_hold(); return; }
+    if (!strcmp(cmd, "sda41")) { ext_flash_dbg_acmd41(); return; }
+    if (!strcmp(cmd, "sdtest")) {
+        if (!ext_flash_init()) { printf("SDTEST init failed\n"); return; }
+        uint32_t base = 0x01000000u;      /* past the 16 MB store layout */
+        static uint8_t w[512], r[512];
+        for (int i = 0; i < 512; i++) w[i] = (uint8_t)(i * 7 + 0x5A);
+        bool ok = ext_flash_write(base, w, 512) &&
+                  ext_flash_read(base, r, 512) && memcmp(w, r, 512) == 0;
+        uint8_t p[20], q[20];
+        for (int i = 0; i < 20; i++) p[i] = (uint8_t)(0xA0 + i);
+        bool ok2 = ext_flash_write(base + 512, p, 20) && ext_flash_flush() &&
+                   ext_flash_read(base + 512, q, 20) && memcmp(p, q, 20) == 0;
+        uint8_t id[3] = {0};
+        ext_flash_read_jedec(id);
+        printf("SDTEST size=%u MB cid=%02X%02X%02X block=%s partial=%s\n",
+               (unsigned)(ext_flash_size() / (1024u * 1024u)), id[0], id[1], id[2],
+               ok ? "OK" : "FAIL", ok2 ? "OK" : "FAIL");
+        return;
+    }
+    if (!strcmp(cmd, "song")) {
+        /* Ode to Joy, played through the NS8002 amp on io47 (PWM) with io48
+         * as the shutdown/mute line. */
+        static const note_t ode[] = {
+            {330, 400}, {330, 400}, {349, 400}, {392, 400},
+            {392, 400}, {349, 400}, {330, 400}, {294, 400},
+            {262, 400}, {262, 400}, {294, 400}, {330, 400},
+            {330, 600}, {294, 200}, {294, 800},
+            {330, 400}, {330, 400}, {349, 400}, {392, 400},
+            {392, 400}, {349, 400}, {330, 400}, {294, 400},
+            {262, 400}, {262, 400}, {294, 400}, {330, 400},
+            {294, 600}, {262, 200}, {262, 800},
+        };
+        int n = (int)(sizeof(ode) / sizeof(ode[0]));
+        int total = 0;
+        for (int i = 0; i < n; i++) total += ode[i].ms;
+        buzzer_set_volume(60);
+        buzzer_play(ode, n);
+        int64_t t0 = esp_timer_get_time();
+        while (esp_timer_get_time() - t0 < (int64_t)total * 1000 + 300000) {
+            buzzer_update();
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+        buzzer_off();
+        printf("SONG done: %d notes, %d ms, mute=%d\n", n, total,
+               gpio_get_level(PIN_MUTE));
+        return;
+    }
+    if (!strcmp(cmd, "beep")) {
+        char *a = strtok(NULL, " \t");
+        char *b = strtok(NULL, " \t");
+        int f = a ? atoi(a) : 2000;
+        int ms = b ? atoi(b) : 300;
+        buzzer_tone(f, 60);
+        vTaskDelay(pdMS_TO_TICKS(ms));
+        printf("BEEP %d Hz %d ms mute=%d\n", f, ms, gpio_get_level(PIN_MUTE));
+        buzzer_off();
+        printf("BEEP off mute=%d\n", gpio_get_level(PIN_MUTE));
+        return;
+    }
+    if (!strcmp(cmd, "amp")) {
+        printf("AMP bee=%d level=%d mute=%d level=%d\n", PIN_BEE, gpio_get_level(PIN_BEE),
+               PIN_MUTE, gpio_get_level(PIN_MUTE));
         return;
     }
     if (!strcmp(cmd, "mapdbg")) {
