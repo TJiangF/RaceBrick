@@ -72,6 +72,19 @@ static uint8_t sd_byte(uint8_t v) {
 }
 
 static bool s_cs_hold;               /* bench: keep CS low across commands */
+static bool s_cs_early_low;          /* DAT3 held low from boot */
+
+/* DAT3 (CD) selects SPI mode at power-up, so pull it low before app_main
+ * runs - the card has already been powered for a while by then. */
+__attribute__((constructor)) static void sd_early_cs(void) {
+    gpio_config_t io = {
+        .pin_bit_mask = 1ULL << EXT_FLASH_CS,
+        .mode = GPIO_MODE_OUTPUT,
+    };
+    gpio_config(&io);
+    gpio_set_level(EXT_FLASH_CS, 0);
+    s_cs_early_low = true;
+}
 
 static void sd_cs(bool low) {
     if (!low && s_cs_hold) return;
@@ -93,7 +106,43 @@ static uint8_t crc7(const uint8_t *d, int n) {
     return (uint8_t)((crc << 1) | 1);
 }
 
-/* Send a command and hand back the raw response bytes (bench diagnostics). */
+/* Send a command and clock the response back in ONE continuous transfer.
+ * Reading byte-by-byte (one SPI transaction per byte) breaks the clock and the
+ * card answers with garbage, so the response window is always a single burst.
+ * Returns R1; extra/nextra receive the bytes that follow it (R3 / R7). */
+static uint8_t sd_cmd_ex(uint8_t cmd, uint32_t arg, uint8_t *extra, int nextra) {
+    uint8_t tx[8] __attribute__((aligned(4))) = {
+        cmd, (uint8_t)(arg >> 24), (uint8_t)(arg >> 16),
+        (uint8_t)(arg >> 8), (uint8_t)arg, 0xFF, 0xFF, 0xFF };
+    tx[5] = crc7(tx, 5);                 /* this card checks every CRC */
+    sd_cs(true);
+    /* The card needs a moment after CS goes low before it decodes the frame. */
+    vTaskDelay(pdMS_TO_TICKS(2));
+    if (!sd_txrx(tx, s_rx, 6)) { sd_cs(false); return 0xFF; }
+
+    enum { WIN = 24 };
+    memset(s_tx, 0xFF, WIN);
+    if (!sd_txrx(s_tx, s_rx, WIN)) { sd_cs(false); return 0xFF; }
+
+    int idx = -1;
+    for (int k = 0; k < WIN; k++) {
+        if (!(s_rx[k] & 0x80)) { idx = k; break; }
+    }
+    if (idx < 0) { sd_cs(false); return 0xFF; }
+    if (extra && nextra > 0) {
+        for (int k = 0; k < nextra; k++)
+            extra[k] = (idx + 1 + k < WIN) ? s_rx[idx + 1 + k] : 0xFF;
+    }
+    uint8_t r1 = s_rx[idx];
+    sd_cs(false);
+    return r1;
+}
+
+static uint8_t sd_cmd(uint8_t cmd, uint32_t arg) {
+    return sd_cmd_ex(cmd, arg, NULL, 0);
+}
+
+/* Bench: raw response window (single burst). */
 static void sd_cmd_raw(uint8_t cmd, uint32_t arg, uint8_t *raw, int n) {
     uint8_t tx[8] __attribute__((aligned(4))) = {
         cmd, (uint8_t)(arg >> 24), (uint8_t)(arg >> 16),
@@ -102,42 +151,33 @@ static void sd_cmd_raw(uint8_t cmd, uint32_t arg, uint8_t *raw, int n) {
     sd_cs(true);
     vTaskDelay(pdMS_TO_TICKS(2));
     sd_txrx(tx, s_rx, 6);
-    for (int i = 0; i < n; i++) raw[i] = sd_byte(0xFF);
+    int want = n > 32 ? 32 : n;
+    memset(s_tx, 0xFF, (size_t)want);
+    sd_txrx(s_tx, raw, want);
     sd_cs(false);
-}
-
-/* Send a command, return R1 (0xFF when the card never answered). */
-static uint8_t sd_cmd(uint8_t cmd, uint32_t arg) {
-    uint8_t tx[8] __attribute__((aligned(4))) = {
-        cmd, (uint8_t)(arg >> 24), (uint8_t)(arg >> 16),
-        (uint8_t)(arg >> 8), (uint8_t)arg, 0xFF, 0xFF, 0xFF };
-    tx[5] = crc7(tx, 5);                 /* this card checks every CRC */
-    sd_cs(true);
-    /* This card needs a moment after CS goes low before it will decode the
-     * command; without it CMD0 answers 0x5F instead of 0x01. */
-    vTaskDelay(pdMS_TO_TICKS(1));
-    if (!sd_txrx(tx, s_rx, 6)) return 0xFF;
-    for (int i = 0; i < 200; i++) {
-        uint8_t r = sd_byte(0xFF);
-        if (!(r & 0x80)) return r;
-    }
-    return 0xFF;
 }
 
 /* Read a data block (len bytes) that follows a command; CS stays low. */
 static bool sd_read_data(uint8_t *out, int len) {
+    int got = 0, need = len + 2;      /* payload + CRC16 */
+    bool started = false;
+    uint8_t chunk[16];
     int64_t t0 = esp_timer_get_time();
-    uint8_t tok = 0xFF;
-    while (esp_timer_get_time() - t0 < 300000) {
-        tok = sd_byte(0xFF);
-        if (tok == SD_TOKEN_READ) break;
-        if (tok != 0xFF) return false;
+    while (got < need && esp_timer_get_time() - t0 < 500000) {
+        int n = (need - got) < 16 ? (need - got) : 16;
+        memset(s_tx, 0xFF, (size_t)n);
+        if (!sd_txrx(s_tx, chunk, n)) return false;
+        for (int i = 0; i < n; i++) {
+            if (!started) {
+                if (chunk[i] == SD_TOKEN_READ) started = true;
+                else if (chunk[i] != 0xFF) return false;
+                continue;
+            }
+            if (got < len) out[got] = chunk[i];
+            got++;
+        }
     }
-    if (tok != SD_TOKEN_READ) return false;
-    memset(s_tx, 0xFF, (size_t)len + 2);
-    if (!sd_txrx(s_tx, s_rx, len + 2)) return false;
-    memcpy(out, s_rx, (size_t)len);
-    return true;
+    return started && got >= need;
 }
 
 static bool sd_read_block(uint32_t block, uint8_t *out) {
@@ -153,12 +193,11 @@ static bool sd_write_block(uint32_t block, const uint8_t *data) {
     uint32_t addr = s_hc ? block : block * SD_BLOCK;
     uint8_t r = sd_cmd(24, addr);
     if (r != 0x00) { sd_cs(false); return false; }
-    s_one[0] = SD_TOKEN_WRITE;
-    if (!sd_txrx(s_one, s_one_rx, 1)) { sd_cs(false); return false; }
-    memcpy(s_tx, data, SD_BLOCK);
-    s_tx[SD_BLOCK] = 0xFF;                /* CRC is ignored in SPI mode */
-    s_tx[SD_BLOCK + 1] = 0xFF;
-    if (!sd_txrx(s_tx, s_rx, SD_BLOCK + 2)) { sd_cs(false); return false; }
+    memcpy(s_tx + 1, data, SD_BLOCK);
+    s_tx[0] = SD_TOKEN_WRITE;
+    s_tx[SD_BLOCK + 1] = 0xFF;            /* CRC is ignored in SPI mode */
+    s_tx[SD_BLOCK + 2] = 0xFF;
+    if (!sd_txrx(s_tx, s_rx, SD_BLOCK + 3)) { sd_cs(false); return false; }
     uint8_t resp = sd_byte(0xFF);
     if ((resp & 0x1F) != SD_RESP_ACCEPT) { sd_cs(false); return false; }
     int64_t t0 = esp_timer_get_time();
@@ -186,12 +225,12 @@ void ext_flash_retry(void) {
     s_failed = false;                    /* bench: allow another init attempt */
 }
 
-static bool sd_bringup(bool use_cmd8) {
+static bool sd_bringup(bool use_cmd8, bool cs_low_always) {
     /* The card needs power-up time plus >= 74 clocks with CS high before it
      * answers CMD0 (SD 2.0 physical layer, 4.2.1). */
     vTaskDelay(pdMS_TO_TICKS(100));
     memset(s_tx, 0xFF, 16);
-    sd_txrx(s_tx, s_rx, 16);
+    sd_txrx(s_tx, s_rx, 16);          /* >= 74 dummy clocks; DAT3 stays low */
 
     /* Sanity: the CRC7 helper must reproduce the well-known CMD0/CMD8 bytes. */
     {
@@ -206,7 +245,7 @@ static bool sd_bringup(bool use_cmd8) {
     sd_cs(true);
     memset(s_tx, 0xFF, 32);
     sd_txrx(s_tx, s_rx, 32);
-    sd_cs(false);
+    if (!cs_low_always) sd_cs(false);
     vTaskDelay(pdMS_TO_TICKS(10));
     memset(s_tx, 0xFF, 16);
     sd_txrx(s_tx, s_rx, 16);
@@ -244,9 +283,7 @@ static bool sd_bringup(bool use_cmd8) {
     bool v2 = false;
     if (use_cmd8) {
         uint8_t r7[4] = {0};
-        r = sd_cmd(8, 0x000001AAu);
-        for (int i = 0; i < 4; i++) r7[i] = sd_byte(0xFF);
-        sd_cs(false);
+        r = sd_cmd_ex(8, 0x000001AAu, r7, 4);
         v2 = (r == 0x01 && r7[2] == 0xAA);
         ESP_LOGI(TAG, "CMD8 r=%02X r7=%02X %02X %02X %02X -> v2=%d", r,
                  r7[0], r7[1], r7[2], r7[3], (int)v2);
@@ -260,39 +297,31 @@ static bool sd_bringup(bool use_cmd8) {
         }
     }
 
+    vTaskDelay(pdMS_TO_TICKS(20));
     int64_t t0 = esp_timer_get_time();
     int tries = 0;
     do {
-        uint8_t raw55[8], raw41[8];
-        sd_cmd_raw(55, 0, raw55, 8);
+        uint8_t r55 = sd_cmd(55, 0);
+        vTaskDelay(pdMS_TO_TICKS(20));
         /* Datasheet step 4: reissue ACMD41 with the operating-voltage window
          * stored (2.7-3.6 V) plus HCS. */
-        sd_cmd_raw(41, 0x40FF8000u, raw41, 8);
-        uint8_t r55 = 0xFF, r41 = 0xFF;
-        for (int i = 0; i < 8; i++) if (!(raw55[i] & 0x80)) { r55 = raw55[i]; break; }
-        for (int i = 0; i < 8; i++) if (!(raw41[i] & 0x80)) { r41 = raw41[i]; break; }
+        uint8_t r41 = sd_cmd(41, 0x40FF8000u);
         r = r41;
         if (tries++ < 4)
-            ESP_LOGI(TAG, "ACMD41 try %d: CMD55[%02X %02X %02X %02X %02X %02X] CMD41[%02X %02X %02X %02X %02X %02X]",
-                     tries, raw55[0], raw55[1], raw55[2], raw55[3], raw55[4], raw55[5],
-                     raw41[0], raw41[1], raw41[2], raw41[3], raw41[4], raw41[5]);
-        if (esp_timer_get_time() - t0 > 5000000) {
-            ESP_LOGE(TAG, "ACMD41 timeout after %d tries (last r=%02X)", tries, r);
-            s_failed = true;
+            ESP_LOGI(TAG, "ACMD41 try %d: CMD55=%02X CMD41=%02X", tries, r55, r41);
+        if (esp_timer_get_time() - t0 > 1500000) {
+            ESP_LOGW(TAG, "ACMD41 gave up after %d tries (last r=%02X)", tries, r);
             return false;
         }
-        vTaskDelay(pdMS_TO_TICKS(10));
+        vTaskDelay(pdMS_TO_TICKS(20));
     } while (r != 0x00);
     ESP_LOGI(TAG, "ACMD41 ready after %d tries", tries);
 
-    uint8_t raw58[8];
-    sd_cmd_raw(58, 0, raw58, 8);
-    r = 0xFF;
-    for (int i = 0; i < 8; i++) if (!(raw58[i] & 0x80)) { r = raw58[i]; break; }
-    ESP_LOGI(TAG, "CMD58 raw: %02X %02X %02X %02X %02X %02X -> r=%02X", raw58[0], raw58[1],
-             raw58[2], raw58[3], raw58[4], raw58[5], r);
+    vTaskDelay(pdMS_TO_TICKS(20));
+    uint8_t ocr[4] = {0};
+    r = sd_cmd_ex(58, 0, ocr, 4);
+    ESP_LOGI(TAG, "CMD58 r=%02X OCR=%02X %02X %02X %02X", r, ocr[0], ocr[1], ocr[2], ocr[3]);
     if (r != 0x00) { ESP_LOGE(TAG, "CMD58 failed r=%02x", r); s_failed = true; return false; }
-    uint8_t ocr[4] = { raw58[1], raw58[2], raw58[3], raw58[4] };
     s_hc = (ocr[0] & 0x40) != 0;          /* CCS: block addressing */
 
     if (!s_hc) {
@@ -301,11 +330,11 @@ static bool sd_bringup(bool use_cmd8) {
         if (r != 0x00) { ESP_LOGE(TAG, "CMD16 failed r=%02x", r); s_failed = true; return false; }
     }
 
+    vTaskDelay(pdMS_TO_TICKS(20));
     uint8_t csd[16] = {0};
     r = sd_cmd(9, 0);
     bool csd_ok = (r == 0x00) && sd_read_data(csd, 16);
     sd_cs(false);
-    sd_byte(0xFF);
     if (!csd_ok) { ESP_LOGE(TAG, "CMD9 (CSD) failed"); s_failed = true; return false; }
     s_blocks = csd_blocks(csd);
 
@@ -316,12 +345,14 @@ bool ext_flash_init(void) {
     if (s_init) return true;
     if (s_failed) return false;          /* one attempt per boot is enough */
 
-    gpio_config_t io = {
-        .pin_bit_mask = 1ULL << EXT_FLASH_CS,
-        .mode = GPIO_MODE_OUTPUT,
-    };
-    gpio_config(&io);
-    gpio_set_level(EXT_FLASH_CS, 1);
+    if (!s_cs_early_low) {
+        gpio_config_t io = {
+            .pin_bit_mask = 1ULL << EXT_FLASH_CS,
+            .mode = GPIO_MODE_OUTPUT,
+        };
+        gpio_config(&io);
+        gpio_set_level(EXT_FLASH_CS, 1);
+    }
 
     if (!s_scratch_ready) {
         s_tx = (uint8_t *)heap_caps_aligned_alloc(32, SD_BLOCK + 16,
@@ -370,12 +401,20 @@ bool ext_flash_init(void) {
         s_lock = xSemaphoreCreateMutex();
     }
 
-    if (!sd_bringup(true)) {
-        /* This card ignores CMD8 and answers the next command with
-         * "illegal command + CRC error"; a second pass without CMD8 recovers. */
-        ESP_LOGW(TAG, "retry without CMD8");
-        if (!sd_bringup(false)) { s_failed = true; return false; }
+    /* The card keeps whatever state an earlier session left it in, and a plain
+     * CMD0 is not always enough to clear it: retry the whole bring-up, with
+     * and without CMD8, before giving up. */
+    /* Try the documented order first (dummy clocks with CS high, then DAT3 low
+     * + CMD0), then DAT3 held low throughout - the card latches its mode at
+     * power-up, so both framings are worth a shot. */
+    bool up = false;
+    for (int v = 0; v < 4 && !up; v++) {
+        bool cmd8 = (v & 1) == 0;
+        bool low = v >= 2;
+        ESP_LOGI(TAG, "bring-up variant %d (cmd8=%d cs_low=%d)", v, (int)cmd8, (int)low);
+        up = sd_bringup(cmd8, low);
     }
+    if (!up) { s_failed = true; return false; }
 
     /* switch to the run clock now that the card is initialised */
     spi_bus_remove_device(s_dev);
@@ -488,7 +527,6 @@ bool ext_flash_read_jedec(uint8_t id[3]) {
     uint8_t r = sd_cmd(10, 0);
     bool ok = (r == 0x00) && sd_read_data(cid, 16);
     sd_cs(false);
-    sd_byte(0xFF);
     if (ok) { id[0] = cid[0]; id[1] = cid[1]; id[2] = cid[2]; }
     if (s_lock) xSemaphoreGive(s_lock);
     return ok;
@@ -682,6 +720,163 @@ void ext_flash_dbg_acmd41(void) {
                  (unsigned long)args[i], r55, raw[0], raw[1], raw[2], raw[3], raw[4], raw[5]);
         vTaskDelay(pdMS_TO_TICKS(20));
     }
+}
+
+/* Bench: try the alternative bring-up paths. CMD55 answered "illegal command",
+ * so also try the MMC-style CMD1 (SEND_OP_COND) and plain ACMD41. */
+void ext_flash_dbg_paths(void) {
+    if (!s_dev_ready) { ESP_LOGE(TAG, "no spi device"); return; }
+    uint8_t raw[8];
+
+    for (int path = 0; path < 3; path++) {
+        sd_cs(true);
+        memset(s_tx, 0xFF, 32);
+        sd_txrx(s_tx, s_rx, 32);
+        sd_cs(false);
+        vTaskDelay(pdMS_TO_TICKS(10));
+        memset(s_tx, 0xFF, 16);
+        sd_txrx(s_tx, s_rx, 16);
+        sd_cmd_raw(0, 0, raw, 8);
+        uint8_t r0 = 0xFF;
+        for (int k = 0; k < 8; k++) if (!(raw[k] & 0x80)) { r0 = raw[k]; break; }
+        vTaskDelay(pdMS_TO_TICKS(20));
+
+        uint8_t r1 = 0xFF;
+        for (int i = 0; i < 8; i++) {
+            if (path == 0) {
+                sd_cmd_raw(1, 0x40FF8000u, raw, 8);            /* CMD1 SEND_OP_COND */
+            } else {
+                sd_cmd_raw(55, 0, raw, 8);
+                vTaskDelay(pdMS_TO_TICKS(5));
+                sd_cmd_raw(41, path == 1 ? 0x40FF8000u : 0u, raw, 8);
+            }
+            r1 = 0xFF;
+            for (int k = 0; k < 8; k++) if (!(raw[k] & 0x80)) { r1 = raw[k]; break; }
+            if (r1 == 0x00) break;
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+        ESP_LOGI(TAG, "PATH %d (%s): CMD0=%02X ready=%02X after %d tries",
+                 path, path == 0 ? "CMD1" : (path == 1 ? "ACMD41+win" : "ACMD41 arg0"),
+                 r0, r1, 8);
+        if (r1 == 0x00) {
+            sd_cmd_raw(58, 0, raw, 8);
+            ESP_LOGI(TAG, "PATH %d CMD58 raw: %02X %02X %02X %02X %02X %02X", path,
+                     raw[0], raw[1], raw[2], raw[3], raw[4], raw[5]);
+        }
+    }
+}
+
+/* Bench: the byte right after the command keeps looking like my own command
+ * byte (0x69 -> 0xE0, 0x77 -> 0xF0). Dump what comes back *during* the command
+ * phase to see whether DAT0 is echoing MOSI. */
+void ext_flash_dbg_echo(void) {
+    if (!s_dev_ready) { ESP_LOGE(TAG, "no spi device"); return; }
+    uint8_t raw[8];
+
+    sd_cs(true);
+    memset(s_tx, 0xFF, 32);
+    sd_txrx(s_tx, s_rx, 32);
+    sd_cs(false);
+    vTaskDelay(pdMS_TO_TICKS(10));
+    memset(s_tx, 0xFF, 16);
+    sd_txrx(s_tx, s_rx, 16);
+    sd_cmd_raw(0, 0, raw, 8);
+    ESP_LOGI(TAG, "ECHO setup CMD0: %02X %02X %02X %02X", raw[0], raw[1], raw[2], raw[3]);
+    vTaskDelay(pdMS_TO_TICKS(20));
+
+    static const uint8_t cmds[] = { 55, 41, 17 };
+    for (unsigned c = 0; c < sizeof(cmds); c++) {
+        uint8_t tx[8] __attribute__((aligned(4))) = {
+            (uint8_t)(0x40 | cmds[c]), 0, 0, 0, 0, 0xFF, 0xFF, 0xFF };
+        tx[5] = crc7(tx, 5);
+        sd_cs(true);
+        vTaskDelay(pdMS_TO_TICKS(2));
+        sd_txrx(tx, s_rx, 6);                    /* s_rx holds the echo */
+        uint8_t during[6];
+        memcpy(during, s_rx, 6);
+        for (int i = 0; i < 8; i++) raw[i] = sd_byte(0xFF);
+        sd_cs(false);
+        ESP_LOGI(TAG, "ECHO cmd=%02X sent[%02X %02X %02X %02X %02X %02X] "
+                 "during[%02X %02X %02X %02X %02X %02X] after[%02X %02X %02X %02X]",
+                 tx[0], tx[0], tx[1], tx[2], tx[3], tx[4], tx[5],
+                 during[0], during[1], during[2], during[3], during[4], during[5],
+                 raw[0], raw[1], raw[2], raw[3]);
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+}
+
+/* Bench: maybe the response simply arrives later than the 8 bytes I read.
+ * Clock 32 bytes after each command and dump them all. */
+void ext_flash_dbg_long(void) {
+    if (!s_dev_ready) { ESP_LOGE(TAG, "no spi device"); return; }
+    uint8_t raw[32];
+
+    sd_cs(true);
+    memset(s_tx, 0xFF, 32);
+    sd_txrx(s_tx, s_rx, 32);
+    sd_cs(false);
+    vTaskDelay(pdMS_TO_TICKS(10));
+    memset(s_tx, 0xFF, 16);
+    sd_txrx(s_tx, s_rx, 16);
+
+    static const uint8_t cmds[] = { 0, 55, 41, 58 };
+    for (unsigned c = 0; c < sizeof(cmds); c++) {
+        uint8_t tx[8] __attribute__((aligned(4))) = {
+            (uint8_t)(0x40 | cmds[c]), 0, 0, 0, 0, 0xFF, 0xFF, 0xFF };
+        tx[5] = crc7(tx, 5);
+        sd_cs(true);
+        vTaskDelay(pdMS_TO_TICKS(2));
+        sd_txrx(tx, s_rx, 6);
+        memset(s_tx, 0xFF, 32);
+        sd_txrx(s_tx, raw, 32);
+        sd_cs(false);
+        ESP_LOGI(TAG, "LONG cmd=%02X:", tx[0]);
+        ESP_LOGI(TAG, "  00-15: %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X",
+                 raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+                 raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15]);
+        ESP_LOGI(TAG, "  16-31: %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X",
+                 raw[16], raw[17], raw[18], raw[19], raw[20], raw[21], raw[22], raw[23],
+                 raw[24], raw[25], raw[26], raw[27], raw[28], raw[29], raw[30], raw[31]);
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+}
+
+/* Bench: the card answers CMD0 but calls CMD55 "illegal + CRC error", which is
+ * what a clock-phase mismatch looks like. Re-add the device in each SPI mode
+ * and probe CMD0 / CMD55 / CMD41. */
+void ext_flash_dbg_spimode(int mode) {
+    if (s_dev_ready) { spi_bus_remove_device(s_dev); s_dev_ready = false; }
+    spi_device_interface_config_t d = {
+        .clock_speed_hz = SD_INIT_HZ,
+        .mode = mode,
+        .spics_io_num = -1,
+        .queue_size = 1,
+    };
+    if (spi_bus_add_device(SPI3_HOST, &d, &s_dev) != ESP_OK) {
+        ESP_LOGE(TAG, "spimode %d: add device failed", mode);
+        return;
+    }
+    s_dev_ready = true;
+
+    uint8_t raw[8];
+    sd_cs(true);
+    memset(s_tx, 0xFF, 32);
+    sd_txrx(s_tx, s_rx, 32);
+    sd_cs(false);
+    vTaskDelay(pdMS_TO_TICKS(10));
+    memset(s_tx, 0xFF, 16);
+    sd_txrx(s_tx, s_rx, 16);
+
+    uint8_t r0 = sd_cmd(0, 0);
+    vTaskDelay(pdMS_TO_TICKS(20));
+    uint8_t r55 = sd_cmd(55, 0);
+    vTaskDelay(pdMS_TO_TICKS(20));
+    uint8_t r41 = sd_cmd(41, 0x40FF8000u);
+    vTaskDelay(pdMS_TO_TICKS(20));
+    uint8_t r58 = sd_cmd(58, 0);
+    ESP_LOGI(TAG, "SPIMODE %d: CMD0=%02X CMD55=%02X CMD41=%02X CMD58=%02X",
+             mode, r0, r55, r41, r58);
+    (void)raw;
 }
 
 /* Bench: hold CS low for the whole exchange instead of toggling it per

@@ -442,6 +442,14 @@ static void dispatch(char *cmd) {
     if (!strcmp(cmd, "sdswap")) { ext_flash_dbg_swap(); return; }
     if (!strcmp(cmd, "sdhold")) { ext_flash_dbg_hold(); return; }
     if (!strcmp(cmd, "sda41")) { ext_flash_dbg_acmd41(); return; }
+    if (!strcmp(cmd, "sdpaths")) { ext_flash_dbg_paths(); return; }
+    if (!strcmp(cmd, "sdecho")) { ext_flash_dbg_echo(); return; }
+    if (!strcmp(cmd, "sdlong")) { ext_flash_dbg_long(); return; }
+    if (!strcmp(cmd, "sdspi")) {
+        char *a = strtok(NULL, " \t");
+        ext_flash_dbg_spimode(a ? atoi(a) : 0);
+        return;
+    }
     if (!strcmp(cmd, "sdtest")) {
         if (!ext_flash_init()) { printf("SDTEST init failed\n"); return; }
         uint32_t base = 0x01000000u;      /* past the 16 MB store layout */

@@ -23,4 +23,8 @@ void ext_flash_dbg_variants(void);           /* bench: CMD framing variants */
 void ext_flash_dbg_swap(void);               /* bench: try MOSI/MISO swapped */
 void ext_flash_dbg_hold(void);               /* bench: keep CS low throughout */
 void ext_flash_dbg_acmd41(void);             /* bench: ACMD41 argument variants */
+void ext_flash_dbg_paths(void);              /* bench: CMD1 / ACMD41 init paths */
+void ext_flash_dbg_echo(void);               /* bench: is DAT0 echoing MOSI? */
+void ext_flash_dbg_long(void);               /* bench: 32-byte response window */
+void ext_flash_dbg_spimode(int mode);        /* bench: try SPI modes 0..3 */
 uint32_t ext_flash_size(void);
