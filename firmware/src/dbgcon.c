@@ -445,6 +445,12 @@ static void dispatch(char *cmd) {
     if (!strcmp(cmd, "sdpaths")) { ext_flash_dbg_paths(); return; }
     if (!strcmp(cmd, "sdecho")) { ext_flash_dbg_echo(); return; }
     if (!strcmp(cmd, "sdlong")) { ext_flash_dbg_long(); return; }
+    if (!strcmp(cmd, "sdpins")) { ext_flash_dbg_pins(); return; }
+    if (!strcmp(cmd, "sdwait")) {
+        char *a = strtok(NULL, " \t");
+        ext_flash_dbg_wait(a ? atoi(a) : 60);
+        return;
+    }
     if (!strcmp(cmd, "sdspi")) {
         char *a = strtok(NULL, " \t");
         ext_flash_dbg_spimode(a ? atoi(a) : 0);

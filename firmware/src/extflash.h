@@ -27,4 +27,6 @@ void ext_flash_dbg_paths(void);              /* bench: CMD1 / ACMD41 init paths 
 void ext_flash_dbg_echo(void);               /* bench: is DAT0 echoing MOSI? */
 void ext_flash_dbg_long(void);               /* bench: 32-byte response window */
 void ext_flash_dbg_spimode(int mode);        /* bench: try SPI modes 0..3 */
+void ext_flash_dbg_pins(void);               /* bench: GPIO drive/read-back */
+void ext_flash_dbg_wait(int seconds);        /* bench: retry bring-up over time */
 uint32_t ext_flash_size(void);

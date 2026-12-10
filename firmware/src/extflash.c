@@ -115,9 +115,17 @@ static uint8_t sd_cmd_ex(uint8_t cmd, uint32_t arg, uint8_t *extra, int nextra) 
         cmd, (uint8_t)(arg >> 24), (uint8_t)(arg >> 16),
         (uint8_t)(arg >> 8), (uint8_t)arg, 0xFF, 0xFF, 0xFF };
     tx[5] = crc7(tx, 5);                 /* this card checks every CRC */
+
+    /* The chip sleeps after 5 ms without a command, so wake it with a few
+     * clocks (CS high) before every frame - otherwise the command is lost and
+     * the card answers "illegal command + CRC error". */
+    sd_cs(false);
+    memset(s_tx, 0xFF, 8);
+    sd_txrx(s_tx, s_rx, 8);
+
     sd_cs(true);
-    /* The card needs a moment after CS goes low before it decodes the frame. */
-    vTaskDelay(pdMS_TO_TICKS(2));
+    /* Give the card a moment after CS goes low before it decodes the frame. */
+    vTaskDelay(pdMS_TO_TICKS(1));
     if (!sd_txrx(tx, s_rx, 6)) { sd_cs(false); return 0xFF; }
 
     enum { WIN = 24 };
@@ -148,8 +156,11 @@ static void sd_cmd_raw(uint8_t cmd, uint32_t arg, uint8_t *raw, int n) {
         cmd, (uint8_t)(arg >> 24), (uint8_t)(arg >> 16),
         (uint8_t)(arg >> 8), (uint8_t)arg, 0xFF, 0xFF, 0xFF };
     tx[5] = crc7(tx, 5);
+    sd_cs(false);
+    memset(s_tx, 0xFF, 8);
+    sd_txrx(s_tx, s_rx, 8);
     sd_cs(true);
-    vTaskDelay(pdMS_TO_TICKS(2));
+    vTaskDelay(pdMS_TO_TICKS(1));
     sd_txrx(tx, s_rx, 6);
     int want = n > 32 ? 32 : n;
     memset(s_tx, 0xFF, (size_t)want);
@@ -250,6 +261,12 @@ static bool sd_bringup(bool use_cmd8, bool cs_low_always) {
     memset(s_tx, 0xFF, 16);
     sd_txrx(s_tx, s_rx, 16);
 
+    /* A card left mid-data-transfer ignores CMD0 and keeps clocking data out,
+     * which is exactly what the "illegal command + CRC error" answers look
+     * like. CMD12 (STOP_TRANSMISSION) aborts it first. */
+    sd_cmd(12, 0);
+    vTaskDelay(pdMS_TO_TICKS(1));
+
     uint8_t r = 0xFF;
     int64_t t_c0 = esp_timer_get_time();
     int attempt = 0;
@@ -297,12 +314,10 @@ static bool sd_bringup(bool use_cmd8, bool cs_low_always) {
         }
     }
 
-    vTaskDelay(pdMS_TO_TICKS(20));
     int64_t t0 = esp_timer_get_time();
     int tries = 0;
     do {
         uint8_t r55 = sd_cmd(55, 0);
-        vTaskDelay(pdMS_TO_TICKS(20));
         /* Datasheet step 4: reissue ACMD41 with the operating-voltage window
          * stored (2.7-3.6 V) plus HCS. */
         uint8_t r41 = sd_cmd(41, 0x40FF8000u);
@@ -313,11 +328,10 @@ static bool sd_bringup(bool use_cmd8, bool cs_low_always) {
             ESP_LOGW(TAG, "ACMD41 gave up after %d tries (last r=%02X)", tries, r);
             return false;
         }
-        vTaskDelay(pdMS_TO_TICKS(20));
+        vTaskDelay(pdMS_TO_TICKS(1));
     } while (r != 0x00);
     ESP_LOGI(TAG, "ACMD41 ready after %d tries", tries);
 
-    vTaskDelay(pdMS_TO_TICKS(20));
     uint8_t ocr[4] = {0};
     r = sd_cmd_ex(58, 0, ocr, 4);
     ESP_LOGI(TAG, "CMD58 r=%02X OCR=%02X %02X %02X %02X", r, ocr[0], ocr[1], ocr[2], ocr[3]);
@@ -330,7 +344,6 @@ static bool sd_bringup(bool use_cmd8, bool cs_low_always) {
         if (r != 0x00) { ESP_LOGE(TAG, "CMD16 failed r=%02x", r); s_failed = true; return false; }
     }
 
-    vTaskDelay(pdMS_TO_TICKS(20));
     uint8_t csd[16] = {0};
     r = sd_cmd(9, 0);
     bool csd_ok = (r == 0x00) && sd_read_data(csd, 16);
@@ -877,6 +890,55 @@ void ext_flash_dbg_spimode(int mode) {
     ESP_LOGI(TAG, "SPIMODE %d: CMD0=%02X CMD55=%02X CMD41=%02X CMD58=%02X",
              mode, r0, r55, r41, r58);
     (void)raw;
+}
+
+/* Bench: can the ESP32 actually drive CS / MOSI / SCK? Drives each pin as a
+ * plain GPIO and reads it back (input buffer on). Leaves the SPI pins as
+ * outputs, so run this last / re-init afterwards. */
+void ext_flash_dbg_pins(void) {
+    static const int pins[4] = { EXT_FLASH_CS, EXT_FLASH_MOSI, EXT_FLASH_SCLK, EXT_FLASH_MISO };
+    static const char *names[4] = { "CS", "MOSI", "SCK", "MISO" };
+    for (int i = 0; i < 4; i++) {
+        gpio_config_t io = {
+            .pin_bit_mask = 1ULL << pins[i],
+            .mode = GPIO_MODE_INPUT_OUTPUT,
+            .pull_up_en = GPIO_PULLUP_DISABLE,
+            .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        };
+        gpio_config(&io);
+        gpio_set_level(pins[i], 1);
+        vTaskDelay(pdMS_TO_TICKS(2));
+        int hi = gpio_get_level(pins[i]);
+        gpio_set_level(pins[i], 0);
+        vTaskDelay(pdMS_TO_TICKS(2));
+        int lo = gpio_get_level(pins[i]);
+        ESP_LOGI(TAG, "PIN %-4s io%d: drove 1 -> read %d, drove 0 -> read %d",
+                 names[i], pins[i], hi, lo);
+    }
+    gpio_set_level(EXT_FLASH_CS, 1);
+}
+
+/* Bench: the console probe only works ~20 s after power-up, so retry the
+ * bring-up every 2 s and report when the card finally accepts commands. */
+void ext_flash_dbg_wait(int seconds) {
+    if (!s_dev_ready) { ESP_LOGE(TAG, "no spi device"); return; }
+    for (int t = 0; t <= seconds; t += 2) {
+        uint8_t r0 = sd_cmd(0, 0);
+        vTaskDelay(pdMS_TO_TICKS(1));
+        uint8_t r55 = sd_cmd(55, 0);
+        vTaskDelay(pdMS_TO_TICKS(1));
+        uint8_t r41 = sd_cmd(41, 0x40FF8000u);
+        ESP_LOGI(TAG, "WAIT t=%2ds: CMD0=%02X CMD55=%02X CMD41=%02X", t, r0, r55, r41);
+        if (r41 == 0x00) {
+            ESP_LOGI(TAG, "WAIT: card ready after ~%d s", t);
+            s_failed = false;
+            if (ext_flash_init()) ESP_LOGI(TAG, "WAIT: full init OK, %u MB",
+                                          (unsigned)(ext_flash_size() / (1024u * 1024u)));
+            return;
+        }
+        vTaskDelay(pdMS_TO_TICKS(2000));
+    }
+    ESP_LOGE(TAG, "WAIT: still not ready after %d s", seconds);
 }
 
 /* Bench: hold CS low for the whole exchange instead of toggling it per
