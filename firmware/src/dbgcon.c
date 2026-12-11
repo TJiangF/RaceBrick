@@ -26,6 +26,7 @@ typedef int dbgcon_unused_t;
 #include "extflash.h"
 #include "buzzer.h"
 #include "driver/gpio.h"
+#include "speech_pcm.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include <stdio.h>
@@ -60,7 +61,7 @@ static void cmd_help(void) {
            "      row | store | recdump <idx> | heap | sys | shot | theme <0|1>\n"
            "      tour [dwell_ms] | bench <screen> [ms] | benchall [ms] | perf | fake [laps]\n"
            "      laplog | savelog | logdump | logdel <idx>\n"
-           "      sdretry | sdprobe | nandprobe | sdtest | beep [hz] [ms] | song | amp | mute <0|1>\n"
+           "      sdretry | sdprobe | nandprobe | sdtest | beep [hz] [ms] | song | voice [gain] | amp | mute <0|1>\n"
            "      simrow <spm> [ratio] [yaw_deg] | simrow off\n"
            "      gpsfake <lat> <lon> <kmh> [turn_deg_s] | gpsfake off\n"
            "      fix <0|1|2>\n");
@@ -480,6 +481,14 @@ static void dispatch(char *cmd) {
         buzzer_set_mute_idle(lvl);
         buzzer_off();
         printf("MUTE idle level=%d (now %d)\n", lvl, gpio_get_level(PIN_MUTE));
+        return;
+    }
+    if (!strncmp(cmd, "voice", 5)) {
+        float g = 1.0f;
+        if (cmd[5] == ' ') g = (float)atof(cmd + 6);
+        printf("VOICE %d samples @ %d Hz gain=%.2f\n", SPEECH_PCM_LEN, SPEECH_PCM_RATE, g);
+        buzzer_play_pcm8(kSpeechPcm, SPEECH_PCM_LEN, SPEECH_PCM_RATE, g);
+        printf("VOICE done, mute=%d\n", gpio_get_level(PIN_MUTE));
         return;
     }
     if (!strcmp(cmd, "song")) {

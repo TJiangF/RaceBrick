@@ -59,6 +59,9 @@
 #define START_LED_BRIGHT 60   /* global LED brightness 0..100 */
 
 /* buzzer (PIN_BEE) global volume 0..100 at boot */
+/* bench: speak the test phrase once at boot (0 = silent boot) */
+#define RB_BOOT_VOICE 1
+
 #define START_SOUND_VOL 0
 
 /* ---------------- speaker amp NS8002 (new PCB) ----------------

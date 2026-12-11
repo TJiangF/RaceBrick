@@ -11,6 +11,7 @@ void buzzer_tone(int freq_hz, int volume_percent);       /* volume 0..100 */
 void buzzer_off(void);
 void buzzer_set_volume(int volume_percent);              /* global volume, 0 = mute */
 void buzzer_play(const note_t *seq, int n);              /* start a melody */
+void buzzer_play_pcm8(const int8_t *pcm, int n, int rate_hz, float gain);
 void buzzer_set_mute_idle(int level);     /* bench: 1 = SD high when idle */
 int  buzzer_mute_idle(void);
 void buzzer_update(void);                                /* advance the melody */

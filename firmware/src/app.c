@@ -5,6 +5,7 @@
 #include "battery.h"
 #include "gps.h"
 #include "buzzer.h"
+#include "speech_pcm.h"
 #include "i18n.h"
 #include "font_extra.h"
 #include "mpu6050.h"
@@ -1162,6 +1163,11 @@ void app_init(void) {
     /* bring the module up in its 1 Hz idle mode; a GNSS page bumps it later */
     gps_set_rate(1);
     app_go(SC_IMU_CALIB, 1);
+#if RB_BOOT_VOICE
+    /* bench: play the test phrase once at boot so the amp/speaker path can be
+     * checked without a console. Set RB_BOOT_VOICE to 0 in config.h to drop it. */
+    buzzer_play_pcm8(kSpeechPcm, SPEECH_PCM_LEN, SPEECH_PCM_RATE, 1.0f);
+#endif
 }
 
 /* ================= autoplay demo ================= */

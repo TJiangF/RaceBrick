@@ -3,12 +3,17 @@
 #include "driver/ledc.h"
 #include "driver/gpio.h"
 #include "esp_timer.h"
+#include "esp_log.h"
 
 /* LEDC timer/channel 1 (the backlight uses timer/channel 0). */
 #define BEE_MODE  LEDC_LOW_SPEED_MODE
 #define BEE_TIMER LEDC_TIMER_1
 #define BEE_CHAN  LEDC_CHANNEL_1
 #define BEE_RES   LEDC_TIMER_10_BIT
+/* Idle PWM: ultrasonic and DC-free, so the amp can stay biased without the
+ * speaker whistling or heating up. */
+#define BEE_IDLE_HZ 40000
+#define BEE_DUTY_50 512
 
 /* NS8002 SD pin: high = shutdown, low = amplifier on. Keep it off whenever
  * no tone is playing so the speaker stays silent and the amp draws ~1 uA.
@@ -51,6 +56,7 @@ void buzzer_init(void) {
         .hpoint = 0,
     };
     ledc_channel_config(&c);
+    buzzer_off();
 }
 
 void buzzer_tone(int freq_hz, int volume_percent) {
@@ -62,14 +68,51 @@ void buzzer_tone(int freq_hz, int volume_percent) {
      * component on the speaker (it heats up and stays silent). The PWM
      * therefore stays symmetric and the gain is set by the external
      * resistors - software volume is on/off only. */
-    ledc_set_duty(BEE_MODE, BEE_CHAN, 512);      /* 50 % of 10 bit */
+    ledc_set_duty(BEE_MODE, BEE_CHAN, BEE_DUTY_50);
     ledc_update_duty(BEE_MODE, BEE_CHAN);
     amp_enable(true);
 }
 
+/* Play signed 8-bit PCM through the amp: fixed carrier, duty = sample.
+ * The carrier sits far above the sample rate so the modulation does not alias,
+ * and well above the amp input RC corner so it is filtered away. */
+void buzzer_play_pcm8(const int8_t *pcm, int n, int rate_hz, float gain) {
+    if (!pcm || n <= 0 || rate_hz <= 0) return;
+    if (gain < 0.05f) gain = 0.05f;
+    if (gain > 1.0f) gain = 1.0f;
+    ledc_set_freq(BEE_MODE, BEE_TIMER, 64000);
+    ledc_set_duty(BEE_MODE, BEE_CHAN, BEE_DUTY_50);
+    ledc_update_duty(BEE_MODE, BEE_CHAN);
+    amp_enable(true);
+    int64_t t0 = esp_timer_get_time();
+    int64_t max_upd = 0, max_late = 0;
+    for (int i = 0; i < n; i++) {
+        int32_t duty = 512 + (int32_t)((float)pcm[i] * 4.0f * gain);
+        if (duty < 0) duty = 0;
+        if (duty > 1023) duty = 1023;
+        int64_t target = t0 + (int64_t)i * 1000000 / rate_hz;
+        while (esp_timer_get_time() < target) { }
+        int64_t ta = esp_timer_get_time();
+        /* NB: ledc_set_duty_and_update() needs the LEDC fade service installed
+         * (ledc_fade_func_install) - without it every call logs an error and
+         * the duty is never applied, which floods the UART and trips the task
+         * watchdog. Keep the plain two-step path. */
+        ledc_set_duty(BEE_MODE, BEE_CHAN, (uint32_t)duty);
+        ledc_update_duty(BEE_MODE, BEE_CHAN);
+        int64_t tb = esp_timer_get_time();
+        if (tb - ta > max_upd) max_upd = tb - ta;
+        if (tb - target > max_late) max_late = tb - target;
+    }
+    buzzer_off();
+    ESP_LOGI("buzzer", "pcm done: n=%d rate=%d period=%dus max_update=%lldus max_late=%lldus",
+             n, rate_hz, 1000000 / rate_hz, (long long)max_upd, (long long)max_late);
+}
+
 void buzzer_off(void) {
-    /* park the input at mid-rail, then shut the amplifier down */
-    ledc_set_duty(BEE_MODE, BEE_CHAN, 512);
+    /* Park the input at mid-rail on an ultrasonic carrier (inaudible, no DC),
+     * then shut the amplifier down. */
+    ledc_set_freq(BEE_MODE, BEE_TIMER, BEE_IDLE_HZ);
+    ledc_set_duty(BEE_MODE, BEE_CHAN, BEE_DUTY_50);
     ledc_update_duty(BEE_MODE, BEE_CHAN);
     amp_enable(false);
 }
