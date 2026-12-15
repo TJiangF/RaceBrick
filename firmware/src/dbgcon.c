@@ -437,6 +437,7 @@ static void dispatch(char *cmd) {
                (unsigned)(ext_flash_size() / (1024u * 1024u)));
         return;
     }
+    if (!strcmp(cmd, "sdinfo")) { ext_flash_dbg_info(); return; }
     if (!strcmp(cmd, "sdprobe")) { ext_flash_dbg_probe(); return; }
     if (!strcmp(cmd, "nandprobe")) { ext_flash_dbg_nand(); return; }
     if (!strcmp(cmd, "sdvariants")) { ext_flash_dbg_variants(); return; }

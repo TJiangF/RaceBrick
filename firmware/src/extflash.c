@@ -21,6 +21,7 @@
 #include "driver/gpio.h"
 #include "esp_timer.h"
 #include "esp_log.h"
+#include <stdlib.h>
 #include "esp_heap_caps.h"
 
 static const char *TAG = "sdcard";
@@ -256,16 +257,25 @@ static bool sd_write_block(uint32_t block, const uint8_t *data) {
     return true;
 }
 
+/* Number of 512-byte sectors the card declares. */
 static uint32_t csd_blocks(const uint8_t *csd) {
     if ((csd[0] >> 6) == 1) {            /* CSD v2: SDHC / SDXC */
         uint32_t c_size = ((uint32_t)(csd[7] & 0x3F) << 16) |
                           ((uint32_t)csd[8] << 8) | csd[9];
-        return (c_size + 1u) * 1024u;
+        return (c_size + 1u) * 1024u;    /* (C_SIZE+1) * 512 KiB */
     }
+    /* CSD v1 (SDSC): capacity in bytes is
+     *   (C_SIZE+1) * 2^(C_SIZE_MULT+2) * 2^READ_BL_LEN
+     * READ_BL_LEN is 9 (512 B) on most cards, but this NAND reports 10
+     * (1024 B) - ignoring it under-reports the card by exactly 2x (120 MiB
+     * instead of the real 240 MiB). SPI mode still transfers 512-byte
+     * blocks at byte addresses, so the result is converted to 512 B sectors. */
+    uint32_t blen   = csd[5] & 0x0F;     /* READ_BL_LEN */
     uint32_t c_size = ((uint32_t)(csd[6] & 0x03) << 10) |
                       ((uint32_t)csd[7] << 2) | (csd[8] >> 6);
     uint32_t c_mult = ((uint32_t)(csd[9] & 0x03) << 1) | (csd[10] >> 7);
-    return (c_size + 1u) << (c_mult + 2u);
+    uint64_t bytes  = (uint64_t)(c_size + 1u) << (c_mult + 2u + blen);
+    return (uint32_t)(bytes / 512u);
 }
 
 void ext_flash_retry(void) {
@@ -583,6 +593,116 @@ bool ext_flash_read_jedec(uint8_t id[3]) {
 bool ext_flash_probe(uint8_t id[3]) {
     if (!ext_flash_init()) return false;
     return ext_flash_read_jedec(id);
+}
+
+/* Bench: dump the raw CSD/CID/OCR registers and probe the address boundary.
+ * This is the evidence for the card's real capacity: the CSD is what the card
+ * itself declares, and a read past the last declared block must fail. */
+static void dbg_hex(const char *tag, const uint8_t *b, int n) {
+    char line[3 * 16 + 1];
+    for (int i = 0; i < n; i += 16) {
+        int p = 0;
+        for (int k = i; k < i + 16 && k < n; k++) p += sprintf(line + p, "%02X ", b[k]);
+        ESP_LOGI(TAG, "%s[%02d] %s", tag, i, line);
+    }
+}
+
+void ext_flash_dbg_info(void) {
+    if (!s_init) { ESP_LOGE(TAG, "not initialised"); return; }
+    if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
+
+    uint8_t csd[16] = {0}, cid[16] = {0}, ocr[4] = {0};
+    uint8_t r9  = sd_cmd_data(9, 0);
+    bool csd_ok = (r9 == 0x00) && sd_read_data(csd, 16);
+    sd_cs(false);
+    uint8_t r10 = sd_cmd_data(10, 0);
+    bool cid_ok = (r10 == 0x00) && sd_read_data(cid, 16);
+    sd_cs(false);
+    uint8_t r58 = sd_cmd_ex(58, 0, ocr, 4);
+    sd_cs(false);
+
+    ESP_LOGI(TAG, "---- SD registers (CMD9 r1=%02X ok=%d, CMD10 r1=%02X ok=%d, CMD58 r1=%02X) ----",
+             r9, csd_ok, r10, cid_ok, r58);
+    if (csd_ok) {
+        dbg_hex("CSD", csd, 16);
+        int structure = csd[0] >> 6;
+        int blen = csd[5] & 0x0F;
+        ESP_LOGI(TAG, "CSD_STRUCTURE=%d (0=v1.0/SDSC, 1=v2.0/SDHC)  READ_BL_LEN=%d (2^%d=%d bytes)",
+                 structure, blen, blen, 1 << blen);
+        if (structure == 0) {
+            uint32_t c_size = ((uint32_t)(csd[6] & 0x03) << 10) |
+                              ((uint32_t)csd[7] << 2) | (csd[8] >> 6);
+            uint32_t c_mult = ((uint32_t)(csd[9] & 0x03) << 1) | (csd[10] >> 7);
+            uint64_t bytes = (uint64_t)(c_size + 1u) << (c_mult + 2u + blen);
+            ESP_LOGI(TAG, "SDSC: C_SIZE=%u C_SIZE_MULT=%u READ_BL_LEN=%u -> "
+                          "(C_SIZE+1)<<(C_SIZE_MULT+2+READ_BL_LEN) = %llu bytes = %llu MiB = %llu MB",
+                     c_size, c_mult, blen, (unsigned long long)bytes,
+                     (unsigned long long)(bytes / 1048576ull),
+                     (unsigned long long)(bytes / 1000000ull));
+        } else {
+            uint32_t c_size = ((uint32_t)(csd[7] & 0x3F) << 16) |
+                              ((uint32_t)csd[8] << 8) | csd[9];
+            ESP_LOGI(TAG, "SDHC: C_SIZE=%u -> (C_SIZE+1)*1024 = %u blocks",
+                     c_size, (c_size + 1u) * 1024u);
+        }
+    }
+    if (cid_ok) {
+        dbg_hex("CID", cid, 16);
+        uint32_t psn = ((uint32_t)cid[9] << 24) | ((uint32_t)cid[10] << 16) |
+                       ((uint32_t)cid[11] << 8) | cid[12];
+        uint32_t mdt = (((uint32_t)(cid[13] & 0x0F)) << 8) | cid[14];
+        ESP_LOGI(TAG, "CID: MID=%02X OID=%02X%02X PNM='%c%c%c%c%c' PRV=%02X PSN=%08X MDT=%u-%02u",
+                 cid[0], cid[1], cid[2],
+                 (cid[3] >= 32 && cid[3] < 127) ? cid[3] : '.',
+                 (cid[4] >= 32 && cid[4] < 127) ? cid[4] : '.',
+                 (cid[5] >= 32 && cid[5] < 127) ? cid[5] : '.',
+                 (cid[6] >= 32 && cid[6] < 127) ? cid[6] : '.',
+                 (cid[7] >= 32 && cid[7] < 127) ? cid[7] : '.',
+                 cid[8], psn, 2000 + (mdt >> 4), mdt & 0x0F);
+    }
+    uint32_t ocr32 = ((uint32_t)ocr[0] << 24) | ((uint32_t)ocr[1] << 16) |
+                     ((uint32_t)ocr[2] << 8) | ocr[3];
+    ESP_LOGI(TAG, "OCR=%08X  powerup=%d CCS=%d (%s)",
+             ocr32, (ocr32 >> 31) & 1, (ocr32 >> 30) & 1,
+             ((ocr32 >> 30) & 1) ? "SDHC/SDXC block addressed" : "SDSC byte addressed");
+
+    uint64_t bytes = (uint64_t)s_blocks * 512u;
+    ESP_LOGI(TAG, "driver capacity: %u blocks x 512 = %llu bytes = %llu MiB = %llu MB (decimal)",
+             (unsigned)s_blocks, (unsigned long long)bytes,
+             (unsigned long long)(bytes / 1048576ull),
+             (unsigned long long)(bytes / 1000000ull));
+
+    /* Address boundary: the last declared block must read, one past it must
+     * not. A far block is compared with block 0 to catch a wrap-around. */
+    uint8_t *b0 = (uint8_t *)malloc(512), *b1 = (uint8_t *)malloc(512);
+    uint8_t *b2 = (uint8_t *)malloc(512), *b3 = (uint8_t *)malloc(512);
+    uint8_t *b4 = (uint8_t *)malloc(512);
+    if (b0 && b1 && b2 && b3 && b4) {
+        bool ok0    = sd_read_block(0, b0);
+        bool oklast = sd_read_block(s_blocks - 1, b1);
+        bool oknext = sd_read_block(s_blocks, b2);
+        uint32_t far = s_blocks + 65536u;
+        bool okfar  = sd_read_block(far, b3);
+        bool wrap_next = oknext && ok0 && memcmp(b0, b2, 512) == 0;
+        bool wrap_far  = okfar  && ok0 && memcmp(b0, b3, 512) == 0;
+        /* Alias probe: a 2 Gb (256 MiB) NAND has 524288 sectors of address
+         * space, so a read far past the declared user area should return the
+         * data of the block 524288 lower if the card aliases there. */
+        uint32_t alias = far - 524288u;
+        bool okalias = sd_read_block(alias, b4);
+        bool aliased = okfar && okalias && memcmp(b3, b4, 512) == 0;
+        ESP_LOGI(TAG, "alias: far(%u) vs far-524288(%u) -> %s%s",
+                 (unsigned)far, (unsigned)alias, okalias ? "OK" : "FAIL",
+                 aliased ? " == identical (address space wraps at 256 MiB)" : " (different)");
+        ESP_LOGI(TAG, "boundary: block 0=%s, last(%u)=%s, %u=%s%s, far(%u)=%s%s",
+                 ok0 ? "OK" : "FAIL", (unsigned)(s_blocks - 1), oklast ? "OK" : "FAIL",
+                 (unsigned)s_blocks, oknext ? "OK" : "FAIL",
+                 wrap_next ? " ==block0 (WRAPS at capacity)" : "",
+                 (unsigned)far, okfar ? "OK" : "FAIL",
+                 wrap_far ? " ==block0 (WRAPS at capacity)" : "");
+    }
+    free(b0); free(b1); free(b2); free(b3); free(b4);
+    if (s_lock) xSemaphoreGive(s_lock);
 }
 
 void ext_flash_dbg_probe(void) {
