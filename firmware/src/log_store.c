@@ -60,6 +60,12 @@ static log_rec_v1_t s_io1;
 static log_rec_t    s_tx;
 static histrec_t    s_tmp;
 
+/* Cached first free slot. log_store_save() used to walk every occupied slot
+ * and read its full 2 KiB record to find room, so a save cost ~2.4 ms per
+ * stored record (600 ms with a full 256-slot log). The scan now happens once
+ * and the result is cached; a save only validates the cached slot. */
+static int s_next_free = -1;            /* -1 = unknown, needs a scan */
+
 static void log_lock(void) {
     if (!s_lock) s_lock = xSemaphoreCreateRecursiveMutex();
     if (s_lock) xSemaphoreTakeRecursive(s_lock, portMAX_DELAY);
@@ -109,6 +115,21 @@ static bool read_rec(uint32_t addr, histrec_t *out) {
     return false;
 }
 
+/* Cheap occupancy probe: reads only the magic (one 512 B block) instead of
+ * the whole 2 KiB record. A record whose hash is damaged still counts as
+ * occupied, so it is never silently overwritten. */
+static bool slot_occupied(uint32_t addr) {
+    uint32_t magic = 0;
+    if (!ext_flash_read(addr, &magic, sizeof(magic))) return false;
+    return magic == LOG_MAGIC;
+}
+
+static int find_free_slot(void) {
+    for (int i = 0; i < LOG_SLOTS; i++)
+        if (!slot_occupied(slot_addr(i))) return i;
+    return -1;
+}
+
 static bool write_rec(uint32_t addr, const histrec_t *rec) {
     memset(&s_tx, 0, sizeof(s_tx));
     s_tx.magic = LOG_MAGIC;
@@ -139,10 +160,12 @@ int log_store_count(void) {
 int log_store_load(histrec_t *out, int cap) {
     log_lock();
     if (!out || cap <= 0) { log_unlock(); return 0; }
-    int total = 0;
+    int total = 0, free_slot = -1;
     for (int i = 0; i < LOG_SLOTS; i++) {
         if (read_rec(slot_addr(i), NULL)) total++;
+        else if (free_slot < 0) free_slot = i;
     }
+    s_next_free = free_slot;              /* free: the counting pass already read every slot */
     int skip = total > cap ? total - cap : 0;
     int n = 0;
     for (int i = 0; i < LOG_SLOTS; i++) {
@@ -167,7 +190,11 @@ bool log_store_delete(int index) {
     bool ok = false;
     for (int i = 0; i < LOG_SLOTS; i++) {
         if (!read_rec(slot_addr(i), NULL)) continue;
-        if (seen++ == index) { ok = ext_flash_erase_sector(slot_addr(i)); break; }
+        if (seen++ == index) {
+            ok = ext_flash_erase_sector(slot_addr(i));
+            if (ok && (s_next_free < 0 || i < s_next_free)) s_next_free = i;
+            break;
+        }
     }
     if (ok) s_count = -1;
     log_unlock();
@@ -181,6 +208,7 @@ bool log_store_clear(void) {
         if (!ext_flash_erase_sector(slot_addr(i))) ok = false;
     }
     s_count = 0;
+    s_next_free = 0;
     log_unlock();
     return ok;
 }
@@ -203,20 +231,28 @@ int log_store_rename(const char *old_name, const char *new_name) {
 bool log_store_save(const histrec_t *rec_in) {
     log_lock();
     if (!rec_in) { log_unlock(); return false; }
-    for (int i = 0; i < LOG_SLOTS; i++) {
-        if (read_rec(slot_addr(i), NULL)) continue;
-        if (!write_rec(slot_addr(i), rec_in)) {
-            ESP_LOGE(TAG, "write slot %d failed", i);
-            log_unlock();
-            return false;
-        }
-        if (s_count < 0) log_store_count();
-        if (s_count < LOG_SLOTS) s_count++;
-        ESP_LOGI(TAG, "saved '%s' to slot %d (%d bytes)", s_tx.rec.trackName, i, (int)sizeof(s_tx));
-        log_unlock();
-        return true;
+    if (s_next_free < 0) s_next_free = find_free_slot();
+    int slot = s_next_free;
+    if (slot >= LOG_SLOTS || slot_occupied(slot_addr(slot))) {
+        s_next_free = find_free_slot();   /* cache went stale (record added behind our back) */
+        slot = s_next_free;
     }
-    ESP_LOGW(TAG, "race log flash is full");
+    if (slot < 0) {
+        ESP_LOGW(TAG, "race log flash is full");
+        log_unlock();
+        return false;
+    }
+    if (!write_rec(slot_addr(slot), rec_in)) {
+        ESP_LOGE(TAG, "write slot %d failed", slot);
+        s_next_free = -1;
+        log_unlock();
+        return false;
+    }
+    s_next_free = slot + 1;
+    if (s_next_free >= LOG_SLOTS) s_next_free = -1;
+    if (s_count < 0) log_store_count();
+    if (s_count < LOG_SLOTS) s_count++;
+    ESP_LOGI(TAG, "saved '%s' to slot %d (%d bytes)", s_tx.rec.trackName, slot, (int)sizeof(s_tx));
     log_unlock();
-    return false;
+    return true;
 }
