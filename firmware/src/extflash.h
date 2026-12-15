@@ -17,6 +17,7 @@ bool ext_flash_read(uint32_t addr, void *buf, int n);
 bool ext_flash_write(uint32_t addr, const void *buf, int n);
 bool ext_flash_flush(void);                  /* commit the write-back block */
 void ext_flash_retry(void);                  /* bench: allow another init attempt */
+void ext_flash_dbg_bench(void);             /* bench: block read/write speed */
 void ext_flash_dbg_info(void);              /* bench: raw CSD/CID/OCR + boundary */
 void ext_flash_dbg_probe(void);              /* bench: raw CMD0 + line levels */
 void ext_flash_dbg_nand(void);               /* bench: raw SPI-NAND ID probe */

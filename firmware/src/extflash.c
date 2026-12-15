@@ -607,6 +607,38 @@ static void dbg_hex(const char *tag, const uint8_t *b, int n) {
     }
 }
 
+/* Bench: raw block read/write latency and throughput. Writes go to 16 MB,
+ * past the store layout, so no user data is touched. */
+void ext_flash_dbg_bench(void) {
+    if (!s_init) { ESP_LOGE(TAG, "not initialised"); return; }
+    if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
+    const uint32_t base = 0x01000000u / 512u;      /* sector index of 16 MB */
+    static uint8_t buf[512];
+    for (int i = 0; i < 512; i++) buf[i] = (uint8_t)(i * 7 + 0x5A);
+
+    int64_t t0 = esp_timer_get_time();
+    for (int i = 0; i < 32; i++) sd_write_block(base + i, buf);
+    int64_t t1 = esp_timer_get_time();
+    ESP_LOGI(TAG, "BENCH write: %lld us/block, %.1f KB/s",
+             (long long)((t1 - t0) / 32), 512.0 * 32 / ((t1 - t0) / 1000.0));
+
+    t0 = esp_timer_get_time();
+    for (int i = 0; i < 32; i++) sd_read_block(base + i, buf);
+    t1 = esp_timer_get_time();
+    ESP_LOGI(TAG, "BENCH read : %lld us/block, %.1f KB/s",
+             (long long)((t1 - t0) / 32), 512.0 * 32 / ((t1 - t0) / 1000.0));
+
+    /* verify the 32 blocks just written */
+    int bad = 0;
+    for (int i = 0; i < 32; i++) {
+        if (!sd_read_block(base + i, buf)) { bad++; continue; }
+        for (int k = 0; k < 512; k++)
+            if (buf[k] != (uint8_t)(k * 7 + 0x5A)) { bad++; break; }
+    }
+    ESP_LOGI(TAG, "BENCH verify: %d/32 blocks mismatched", bad);
+    if (s_lock) xSemaphoreGive(s_lock);
+}
+
 void ext_flash_dbg_info(void) {
     if (!s_init) { ESP_LOGE(TAG, "not initialised"); return; }
     if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);

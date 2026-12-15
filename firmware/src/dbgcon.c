@@ -437,6 +437,7 @@ static void dispatch(char *cmd) {
                (unsigned)(ext_flash_size() / (1024u * 1024u)));
         return;
     }
+    if (!strcmp(cmd, "sdbench")) { ext_flash_dbg_bench(); return; }
     if (!strcmp(cmd, "sdinfo")) { ext_flash_dbg_info(); return; }
     if (!strcmp(cmd, "sdprobe")) { ext_flash_dbg_probe(); return; }
     if (!strcmp(cmd, "nandprobe")) { ext_flash_dbg_nand(); return; }
@@ -456,6 +457,24 @@ static void dispatch(char *cmd) {
     if (!strcmp(cmd, "sdspi")) {
         char *a = strtok(NULL, " \t");
         ext_flash_dbg_spimode(a ? atoi(a) : 0);
+        return;
+    }
+    if (!strcmp(cmd, "logbench")) {
+        /* real use case: how long does saving a full race-log record take? */
+        histrec_t rec;
+        memset(&rec, 0, sizeof(rec));
+        snprintf(rec.trackName, sizeof(rec.trackName), "BENCH");
+        snprintf(rec.date, sizeof(rec.date), "2026-01-01 00:00");
+        rec.mode = 1; rec.duration = 191.0f; rec.lapCount = HISTORY_LAPS;
+        for (int i = 0; i < HISTORY_LAPS; i++) { rec.lapTime[i] = 9.5f + i * 0.01f; rec.lapIndex[i] = i; }
+        rec.bestTime = rec.lapTime[2]; rec.bestIndex = 2; rec.hasBest = true;
+        rec.nsec = MAX_SECTIONS; rec.nTrace = TRACE_MAX;
+        int64_t t0 = esp_timer_get_time();
+        bool ok = log_store_save(&rec);
+        int64_t t1 = esp_timer_get_time();
+        printf("LOGBENCH save=%d in %lld us  (histrec=%d B, slot=%d B, laps=%d)\n",
+               ok, (long long)(t1 - t0), (int)sizeof(histrec_t),
+               log_store_slot_size(), HISTORY_LAPS);
         return;
     }
     if (!strcmp(cmd, "sdtest")) {
