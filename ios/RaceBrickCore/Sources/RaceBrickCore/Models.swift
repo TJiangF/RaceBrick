@@ -180,6 +180,15 @@ public struct LocalSharedTrack: Codable, Identifiable, Sendable {
     public let name: String
     public let payload: TrackPayload
     public let importedAt: Int
+
+    public init(publicId: String, trackUuid: String, name: String,
+                payload: TrackPayload, importedAt: Int) {
+        self.publicId = publicId
+        self.trackUuid = trackUuid
+        self.name = name
+        self.payload = payload
+        self.importedAt = importedAt
+    }
 }
 
 public enum JSONValue: Codable, Sendable {
