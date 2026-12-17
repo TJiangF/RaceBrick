@@ -1,0 +1,14 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "default_agent": "orchestrator",
+  "instructions": [
+    "docs/COLLABORATION.md",
+    "docs/API_V2.md"
+  ],
+  "references": {
+    "server": {
+      "path": "~/RaceBrick_Sat2Pixel",
+      "description": "RaceBrick 云端服务器与 Sat2Pixel 服务（FastAPI + 账号/手机中继同步平台），独立 git 仓库，可能有未提交改动"
+    }
+  }
+}
