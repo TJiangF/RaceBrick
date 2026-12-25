@@ -1,4 +1,4 @@
-/* WS2812 (NeoPixel) strip driver over RMT. 10 LEDs, GRB order. */
+/* WS2812 (NeoPixel) strip driver over RMT. 14 LEDs on 6.0, GRB order. */
 #pragma once
 #include <stdint.h>
 

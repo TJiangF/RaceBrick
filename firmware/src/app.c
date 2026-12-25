@@ -13,6 +13,7 @@
 #include "row_store.h"
 #include "tstore.h"
 #include "nav.h"
+#include "rf_switch.h"
 #include "btmap.h"
 #include "netcfg.h"
 #include "ws2812.h"
@@ -267,6 +268,7 @@ static void confirm_choose(bool yes) {
 
 /* ================= event dispatch ================= */
 static void confirm_handle(const event_t *ev) {
+    if (ev->type == EV_PRESS && ev->button == BTN_HOME) { confirm_choose(false); return; }
     if ((ev->type == EV_PRESS || ev->type == EV_LONG || ev->type == EV_REPEAT)) {
         if (ev->button == BTN_LEFT || ev->button == BTN_RIGHT) {
             g.confirm_sel = (g.confirm_sel + (ev->button == BTN_RIGHT ? 1 : -1) + 2) % 2;
@@ -278,8 +280,30 @@ static void confirm_handle(const event_t *ev) {
     else if (ev->button == BTN_BACK) confirm_choose(false);
 }
 
+/* HOME is ignored while a race / recording / timing session is running so a
+ * stray tap cannot wipe the active state. */
+static bool home_nav_blocked(void) {
+    switch (g.cur) {
+    case SC_RACING:
+    case SC_RACING_RECORDED:
+    case SC_NEW_TRACK_MARK_START:
+    case SC_SECTION_MARKING:
+    case SC_REC_PREVIEW:
+    case SC_ROWING_TRAIN:
+        return true;
+    default:
+        return false;
+    }
+}
+
 void app_dispatch(const event_t *ev) {
     if (netcfg_transfer_active()) return;
+    if (ev->type == EV_PRESS && ev->button == BTN_HOME) {
+        if (g.overlay_active) { confirm_handle(ev); return; }   /* cancel / no */
+        if (home_nav_blocked()) return;
+        app_go_home_to(0);
+        return;
+    }
     if (g.overlay_active) confirm_handle(ev);
     else screens_handle(ev);
 }
@@ -741,6 +765,8 @@ static void settings_load(void) {
     if (nvs_get_i32(h, "ledbr", &v) == ESP_OK) g.set_ledbright = v;
     if (nvs_get_i32(h, "wifi", &v) == ESP_OK) g.set_wifi = v ? 1 : 0;
     if (nvs_get_i32(h, "bt2", &v) == ESP_OK) g.set_bt = v ? 1 : 0;
+    if (nvs_get_i32(h, "rfant", &v) == ESP_OK) g.set_rfant = v ? 1 : 0;
+    if (g.set_rfant < 0 || g.set_rfant > 1) g.set_rfant = 0;
     /* Rev.C: default buzzer OFF; old sndvol is migrated only after the user
      * changes it (sndv2 exists). */
     if (nvs_get_i32(h, "sndv2", &v) == ESP_OK) g.set_sound_vol = v;
@@ -781,6 +807,7 @@ void app_save_settings(void) {
     nvs_set_i32(h, "ledbr", g.set_ledbright);
     nvs_set_i32(h, "wifi", g.set_wifi);
     nvs_set_i32(h, "bt2", g.set_bt);
+    nvs_set_i32(h, "rfant", g.set_rfant);
     nvs_set_i32(h, "sndvol", g.set_sound_vol);
     nvs_set_i32(h, "sndv2", g.set_sound_vol);
     nvs_set_i32(h, "sndcfm", g.set_snd_confirm);
@@ -1030,6 +1057,7 @@ void app_init(void) {
     g.set_ledbright = START_LED_BRIGHT;
     g.set_sound_vol = START_SOUND_VOL;
     g.set_bt = 1;
+    g.set_rfant = 0;   /* internal antenna by default (GPIO8 low) */
     g.set_snd_confirm = true; g.set_snd_calib = true; g.set_snd_fix = true;
     g.gps_rate_hz = 10;
     g.media_black_pct = 50;
@@ -1051,6 +1079,7 @@ void app_init(void) {
         nvs_flash_init();
     }
     settings_load();
+    rf_switch_set(g.set_rfant ? 1 : 0);   /* apply persisted antenna choice */
     font_extra_load();
     g.perf_records = (perf_record_t *)heap_caps_malloc(
         sizeof(perf_record_t) * PERF_REC_MAX,

@@ -1,5 +1,6 @@
 /* NEO-M9N GPS: UART NMEA reader for bring-up / debugging.
- * Production board: GPS-TX -> ESP GPIO11 (RX), GPS-RX -> ESP GPIO12 (TX).
+ * RaceBrick 6.0: NEO-TX -> ESP GPIO10 (RX), NEO-RX -> ESP GPIO9 (TX),
+ * 1PPS TP -> GPIO18 (PIN_GPS_TP).
  */
 #pragma once
 #include <stdbool.h>

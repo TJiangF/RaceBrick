@@ -1,4 +1,6 @@
-/* dbgcon.c — 串口命令台（UART0），仅台架自测用。
+/* dbgcon.c — USB Serial/JTAG 命令台，仅台架自测用。
+ * UART0 保留给 ML307C 4G 模块（src/ml307.c），命令台与 shot 帧缓冲全部走
+ * ESP32-S3 原生 USB Serial/JTAG。
  * 正常固件不编译（需要 -DROW_DEBUG，见 platformio.ini 的 debug 环境）。 */
 #ifndef ROW_DEBUG
 typedef int dbgcon_unused_t;
@@ -16,7 +18,9 @@ typedef int dbgcon_unused_t;
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
 #include "esp_system.h"
-#include "driver/uart.h"
+#include "esp_err.h"
+#include "driver/usb_serial_jtag.h"
+#include "driver/usb_serial_jtag_vfs.h"
 #include "esp_log.h"
 #include "perf.h"
 #include "lcd.h"
@@ -25,6 +29,9 @@ typedef int dbgcon_unused_t;
 #include "log_store.h"
 #include "extflash.h"
 #include "buzzer.h"
+#include "mic.h"
+#include "ml307.h"
+#include "rf_switch.h"
 #include "driver/gpio.h"
 #include "speech_pcm.h"
 #include "freertos/FreeRTOS.h"
@@ -34,9 +41,9 @@ typedef int dbgcon_unused_t;
 #include <string.h>
 
 #define DBG_LINE 160
-#define DBG_BAUD 921600
 
 static char s_line[DBG_LINE];
+static char s_raw_line[DBG_LINE];
 static int  s_len;
 static int  s_hold_btn = -1;
 static int64_t s_hold_until;
@@ -44,7 +51,13 @@ static int64_t s_hold_until;
 static const struct { const char *name; btn_id_t id; } BTNS[] = {
     { "up", BTN_UP }, { "down", BTN_DOWN }, { "left", BTN_LEFT },
     { "right", BTN_RIGHT }, { "push", BTN_PUSH }, { "back", BTN_BACK },
+    { "home", BTN_HOME },
 };
+
+static void mute_level_str(char *out, size_t n) {
+    if (PIN_MUTE < 0) snprintf(out, n, "n/a(6.0)");
+    else snprintf(out, n, "%d", gpio_get_level(PIN_MUTE));
+}
 
 static const struct { const char *name; scid_t id; } SCREENS[] = {
     { "home", SC_HOME }, { "sports", SC_SPORTS_MENU }, { "rowing", SC_ROWING_MENU },
@@ -56,12 +69,13 @@ static const struct { const char *name; scid_t id; } SCREENS[] = {
 };
 
 static void cmd_help(void) {
-    printf("cmds: help | key <up|down|left|right|push|back> | hold <btn> <ms>\n"
+    printf("cmds (USB Serial/JTAG): help | key <up|down|left|right|push|back|home> | hold <btn> <ms>\n"
            "      goto <home|sports|rowing|train|records|detail|race|mode|newtrack|settings|gps|imu|flash|perf|history>\n"
            "      row | store | recdump <idx> | heap | sys | shot | theme <0|1>\n"
            "      tour [dwell_ms] | bench <screen> [ms] | benchall [ms] | perf | fake [laps]\n"
            "      laplog | savelog | logdump | logdel <idx>\n"
            "      sdretry | sdprobe | nandprobe | sdtest | beep [hz] [ms] | song | voice [gain] | amp | mute <0|1>\n"
+           "      mic [samples] | rfsw [0|1] | ml307 [at_cmd]\n"
            "      simrow <spm> [ratio] [yaw_deg] | simrow off\n"
            "      gpsfake <lat> <lon> <kmh> [turn_deg_s] | gpsfake off\n"
            "      fix <0|1|2>\n");
@@ -158,6 +172,23 @@ static uint32_t fb_hash(const uint16_t *fb) {
     return h;
 }
 
+/* USB Serial/JTAG driver's TX ring is 1 KiB, and xRingbufferSend() needs the
+ * whole buffer to fit in one send. Stream in small chunks so the 307 KB ST7796
+ * framebuffer actually goes out. */
+#define USB_DBG_CHUNK 512
+static size_t usb_write_all(const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    size_t done = 0;
+    while (done < len) {
+        size_t chunk = len - done;
+        if (chunk > USB_DBG_CHUNK) chunk = USB_DBG_CHUNK;
+        int n = usb_serial_jtag_write_bytes(p + done, chunk, pdMS_TO_TICKS(1000));
+        if (n <= 0) break;
+        done += (size_t)n;
+    }
+    return done;
+}
+
 static void shot_labeled(const char *label) {
     const uint16_t *fb = gfx_fb();
     if (!fb) { printf("SHOT %s EMPTY\n", label); return; }
@@ -166,10 +197,15 @@ static void shot_labeled(const char *label) {
     uint32_t h0 = fb_hash(fb);
     printf("SHOT %s BEGIN %d %d\n", label, LCD_W, LCD_H);
     fflush(stdout);
-    uart_write_bytes(UART_NUM_0, (const char *)fb, (size_t)LCD_W * LCD_H * 2);
-    uart_write_bytes(UART_NUM_0, "\nSHOT END\n", 10);
+    size_t fb_len = (size_t)LCD_W * LCD_H * 2;
+    size_t sent = usb_write_all(fb, fb_len);
+    size_t end_sent = usb_write_all("\nSHOT END\n", 10);
+    usb_serial_jtag_wait_tx_done(pdMS_TO_TICKS(2000));
     uint32_t h1 = fb_hash(fb);
     esp_log_level_set("*", prev);
+    if (sent != fb_len || end_sent != 10)
+        printf("SHOT %s SEND_FAIL %u/%u end=%u\n", label,
+               (unsigned)sent, (unsigned)fb_len, (unsigned)end_sent);
     printf("FBHASH %s before=%08lx after=%08lx %s\n", label,
            (unsigned long)h0, (unsigned long)h1, h0 == h1 ? "stable" : "CHANGED");
 }
@@ -500,20 +536,26 @@ static void dispatch(char *cmd) {
         int lvl = a ? atoi(a) : 1;
         buzzer_set_mute_idle(lvl);
         buzzer_off();
-        printf("MUTE idle level=%d (now %d)\n", lvl, gpio_get_level(PIN_MUTE));
+        if (PIN_MUTE < 0)
+            printf("MUTE not wired on 6.0 (NS8002 SD tied to GND); logical idle=%d\n",
+                   buzzer_mute_idle());
+        else
+            printf("MUTE idle level=%d (now %d)\n", lvl, gpio_get_level(PIN_MUTE));
         return;
     }
     if (!strncmp(cmd, "voice", 5)) {
         float g = 1.0f;
         if (cmd[5] == ' ') g = (float)atof(cmd + 6);
+        char ms[16];
         printf("VOICE %d samples @ %d Hz gain=%.2f\n", SPEECH_PCM_LEN, SPEECH_PCM_RATE, g);
         buzzer_play_pcm8(kSpeechPcm, SPEECH_PCM_LEN, SPEECH_PCM_RATE, g);
-        printf("VOICE done, mute=%d\n", gpio_get_level(PIN_MUTE));
+        mute_level_str(ms, sizeof ms);
+        printf("VOICE done, mute=%s\n", ms);
         return;
     }
     if (!strcmp(cmd, "song")) {
-        /* Ode to Joy, played through the NS8002 amp on io47 (PWM) with io48
-         * as the shutdown/mute line. */
+        /* Ode to Joy, played through the NS8002 amp on io42 (PIN_BEE PWM).
+         * 6.0 has no MCU mute line (NS8002 SD tied to GND). */
         static const note_t ode[] = {
             {330, 400}, {330, 400}, {349, 400}, {392, 400},
             {392, 400}, {349, 400}, {330, 400}, {294, 400},
@@ -535,8 +577,9 @@ static void dispatch(char *cmd) {
             vTaskDelay(pdMS_TO_TICKS(10));
         }
         buzzer_off();
-        printf("SONG done: %d notes, %d ms, mute=%d\n", n, total,
-               gpio_get_level(PIN_MUTE));
+        char mstr[16];
+        mute_level_str(mstr, sizeof mstr);
+        printf("SONG done: %d notes, %d ms, mute=%s\n", n, total, mstr);
         return;
     }
     if (!strcmp(cmd, "beep")) {
@@ -544,16 +587,68 @@ static void dispatch(char *cmd) {
         char *b = strtok(NULL, " \t");
         int f = a ? atoi(a) : 2000;
         int ms = b ? atoi(b) : 300;
+        char mstr[16];
         buzzer_tone(f, 60);
         vTaskDelay(pdMS_TO_TICKS(ms));
-        printf("BEEP %d Hz %d ms mute=%d\n", f, ms, gpio_get_level(PIN_MUTE));
+        mute_level_str(mstr, sizeof mstr);
+        printf("BEEP %d Hz %d ms mute=%s\n", f, ms, mstr);
         buzzer_off();
-        printf("BEEP off mute=%d\n", gpio_get_level(PIN_MUTE));
+        mute_level_str(mstr, sizeof mstr);
+        printf("BEEP off mute=%s\n", mstr);
         return;
     }
     if (!strcmp(cmd, "amp")) {
-        printf("AMP bee=%d level=%d mute=%d level=%d\n", PIN_BEE, gpio_get_level(PIN_BEE),
-               PIN_MUTE, gpio_get_level(PIN_MUTE));
+        char mstr[16];
+        mute_level_str(mstr, sizeof mstr);
+        if (PIN_MUTE < 0)
+            printf("AMP bee=%d level=%d mute=%s (NS8002 SD tied GND on 6.0)\n",
+                   PIN_BEE, gpio_get_level(PIN_BEE), mstr);
+        else
+            printf("AMP bee=%d level=%d mute=%d level=%d\n", PIN_BEE,
+                   gpio_get_level(PIN_BEE), PIN_MUTE, gpio_get_level(PIN_MUTE));
+        return;
+    }
+    if (!strcmp(cmd, "mic")) {
+        char *a = strtok(NULL, " \t");
+        int n = a ? atoi(a) : 16;
+        if (n < 1) n = 1;
+        if (n > 64) n = 64;
+        int raw = mic_read_raw(n);
+        int mv = mic_read_mv(n);
+        printf("MIC GPIO%d raw=%d mv=%d (avg %d)\n", PIN_MIC_ADC, raw, mv, n);
+        return;
+    }
+    if (!strcmp(cmd, "rfsw")) {
+        char *a = strtok(NULL, " \t");
+        if (a) rf_switch_set(atoi(a) ? 1 : 0);
+        printf("RFSW GPIO%d level=%d default=%d\n", PIN_RF_SWITCH,
+               rf_switch_get(), RF_SWITCH_DEFAULT);
+        return;
+    }
+    if (!strcmp(cmd, "ml307")) {
+        const char *at = s_raw_line + 5;   /* after "ml307" */
+        while (*at == ' ' || *at == '\t') at++;
+        if (!ml307_ready()) { printf("ML307 not initialized\n"); return; }
+        char tx[96];
+        snprintf(tx, sizeof tx, "%s\r\n", (*at) ? at : "AT");
+        ml307_flush_input();
+        int wn = ml307_write(tx, strlen(tx), 100);
+        uint8_t rx[256];
+        int total = 0;
+        int64_t t0 = esp_timer_get_time();
+        while (esp_timer_get_time() - t0 < 250000 && total < (int)sizeof(rx) - 1) {
+            int r = ml307_read(rx + total, (size_t)(sizeof(rx) - 1 - total), 20);
+            if (r > 0) total += r;
+        }
+        rx[total] = 0;
+        char clean[256];
+        int k = 0;
+        for (int i = 0; i < total && k < (int)sizeof(clean) - 1; i++) {
+            char c = (char)rx[i];
+            clean[k++] = (c == '\r' || c == '\n') ? ' ' : (c >= 0x20 && c < 0x7f ? c : '.');
+        }
+        clean[k] = 0;
+        printf("ML307 tx=%d '%s' rx=%d: %s\n", wn, (*at) ? at : "AT", total, clean);
         return;
     }
     if (!strcmp(cmd, "mapdbg")) {
@@ -645,6 +740,7 @@ static void dispatch(char *cmd) {
 static void dispatch(char *cmd);
 
 static void handle(char *line) {
+    snprintf(s_raw_line, sizeof s_raw_line, "%s", line);
     char *cmd = strtok(line, " \t");
     if (!cmd) return;
     char cmdbuf[24];
@@ -654,11 +750,17 @@ static void handle(char *line) {
 }
 
 void dbgcon_init(void) {
-    /* 读 UART0 需要驱动；如果控制台已经装了驱动就忽略错误 */
-    uart_driver_install(UART_NUM_0, 1024, 0, 0, NULL, 0);
-    /* 抓帧/基准用：把控制台提到 921600（默认 sdkconfig 是 115200） */
-    uart_set_baudrate(UART_NUM_0, DBG_BAUD);
-    printf("\n[dbgcon] ready baud=%d — type 'help'\n", DBG_BAUD);
+    /* USB Serial/JTAG driver for console input + shot output. If the IDF
+     * console already installed it, just switch the VFS to driver mode. */
+    usb_serial_jtag_driver_config_t cfg = {
+        .tx_buffer_size = 1024,
+        .rx_buffer_size = 256,
+    };
+    esp_err_t e = usb_serial_jtag_driver_install(&cfg);
+    if (e == ESP_OK || usb_serial_jtag_is_driver_installed()) {
+        usb_serial_jtag_vfs_use_driver();
+    }
+    printf("\n[dbgcon] ready (USB Serial/JTAG) — type 'help'\n");
 }
 
 void dbgcon_poll(void) {
@@ -667,16 +769,20 @@ void dbgcon_poll(void) {
         input_release((btn_id_t)s_hold_btn);
         s_hold_btn = -1;
     }
-    uint8_t c;
-    while (uart_read_bytes(UART_NUM_0, &c, 1, 0) == 1) {
-        if (c == '\r' || c == '\n') {
-            if (s_len) { s_line[s_len] = 0; s_len = 0; handle(s_line); }
-        } else if (c == 0x08 || c == 0x7F) {
-            if (s_len) s_len--;
-        } else if (s_len < DBG_LINE - 1) {
-            s_line[s_len++] = (char)c;
-        } else {
-            s_len = 0;
+    uint8_t buf[64];
+    int r;
+    while ((r = usb_serial_jtag_read_bytes(buf, sizeof buf, 0)) > 0) {
+        for (int i = 0; i < r; i++) {
+            char c = (char)buf[i];
+            if (c == '\r' || c == '\n') {
+                if (s_len) { s_line[s_len] = 0; s_len = 0; handle(s_line); }
+            } else if (c == 0x08 || c == 0x7F) {
+                if (s_len) s_len--;
+            } else if (s_len < DBG_LINE - 1) {
+                s_line[s_len++] = c;
+            } else {
+                s_len = 0;
+            }
         }
     }
 }

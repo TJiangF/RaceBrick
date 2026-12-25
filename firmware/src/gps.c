@@ -480,8 +480,8 @@ void gps_begin_uart_pins(int rx, int tx) {
 }
 
 void gps_begin(void) {
-    /* board labels are from the ESP view: GPS-tx=ESP TX(11), GPS-rx=ESP RX(12) */
-    gps_begin_uart_pins(PIN_GPS_RX, PIN_GPS_TX);   /* ESP RX=12, ESP TX=11 */
+    /* 6.0: ESP TX=IO9 (PIN_GPS_TX), ESP RX=IO10 (PIN_GPS_RX); 1PPS IO18 */
+    gps_begin_uart_pins(PIN_GPS_RX, PIN_GPS_TX);
 }
 
 void gps_scan_i2c(void) {

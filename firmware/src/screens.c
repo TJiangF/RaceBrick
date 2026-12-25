@@ -18,6 +18,7 @@
 #include "gps.h"
 #include "ws2812.h"
 #include "buzzer.h"
+#include "rf_switch.h"
 #include "mpu6050.h"
 #include "geo.h"
 #include "tstore.h"
@@ -1040,8 +1041,9 @@ static void render_track_edit(void) {
 }
 
 /* ================= SETTINGS ================= */
+#define SETTINGS_COUNT 19
 static const char *settings_key(int i) {
-    static const char *k[18] = {"BRIGHTNESS", "LED COLOR", "LED BRIGHT", "THEME", "WIFI SETUP", "BLUETOOTH", "SOUND", "GPS RATE", "LAUNCH G", "IMU DEBUG", "GPS DEBUG", "CHINA MAP", "UI STYLE", "BTN DEBUG", "FLASH MAP", "COVER TEST", "MEDIA COLOR", "LANGUAGE"};
+    static const char *k[SETTINGS_COUNT] = {"BRIGHTNESS", "LED COLOR", "LED BRIGHT", "THEME", "WIFI SETUP", "BLUETOOTH", "SOUND", "GPS RATE", "LAUNCH G", "IMU DEBUG", "GPS DEBUG", "CHINA MAP", "UI STYLE", "BTN DEBUG", "FLASH MAP", "COVER TEST", "MEDIA COLOR", "LANGUAGE", "RF ANTENNA"};
     return k[i];
 }
 static void settings_val(int i, char *out) {
@@ -1055,6 +1057,7 @@ static void settings_val(int i, char *out) {
     case 8: snprintf(out, 16, "0.%02dG", g.perf_trig_g100); break;
     case 12: strcpy(out, g.ui_style ? "FORMULA 1" : "PIXEL"); break;
     case 17: strcpy(out, g.set_lang ? "中文" : "ENGLISH"); break;
+    case 18: strcpy(out, g.set_rfant ? "EXT ANT" : "INT ANT"); break;
     case 13: strcpy(out, ">"); break;
     default: strcpy(out, ">"); break;
     }
@@ -1065,7 +1068,7 @@ static void render_settings(void) {
     const int K = 6, y0 = 20;
     const int h = (HINT_Y - 4 - y0) / K;
     int start, end;
-    windowed(18, g.sel, K, &start, &end);
+    windowed(SETTINGS_COUNT, g.sel, K, &start, &end);
     int y = y0;
     for (int i = start; i < end; i++) {
         bool on = g.entered && i == g.sel;
@@ -1079,7 +1082,7 @@ static void render_settings(void) {
     }
     /* scroll indicators */
     if (start > 0) gfx_text(CW - 10, 4, "^", PAL.dim, 1);
-    if (end < 18) gfx_text(CW - 10, y0 + K * h - 14, "v", PAL.dim, 1);
+    if (end < SETTINGS_COUNT) gfx_text(CW - 10, y0 + K * h - 14, "v", PAL.dim, 1);
     hint_c("UP/DN SELECT - L/R ADJUST - PUSH ACTION", HINT_Y);
 }
 
@@ -2718,8 +2721,6 @@ static void render_phone(void) {
 /* ================= MEDIA (phone Bluetooth playback control) ================= */
 static int s_media_hit = -1;
 static int64_t s_media_hit_us = 0;
-static int s_vol_pending_steps;
-static int64_t s_vol_last_enc_us;
 
 static bool media_pressed(int idx) {
     return s_media_hit == idx && (esp_timer_get_time() - s_media_hit_us) < 220000;
@@ -3108,82 +3109,39 @@ static void render_media(void) {
     if (s_lyr_menu) media_lyric_menu();
 }
 
-/* ================= BUTTON DEBUG (V4 RKJXM1015004) ================= */
-static const char *btn_dir_name(const btn_debug_t *b) {
-    int n = (b->up ? 1 : 0) + (b->down ? 1 : 0) + (b->left ? 1 : 0) + (b->right ? 1 : 0);
-    if (n > 1) return "MULTI";
-    if (b->up) return "UP";
-    if (b->down) return "DOWN";
-    if (b->left) return "LEFT";
-    if (b->right) return "RIGHT";
-    if (b->push) return "CENTER";
-    return "RELEASED";
-}
-
-static void btn_arrow_box(int cx, int cy, int w, int h, int dir, bool active) {
+/* ================= BUTTON DEBUG (6.0 HOME/PUSH/BACK + ROTA/ROTB) ======= */
+static void btn_key_box(int cx, int cy, int w, int h, const char *label, bool active) {
     uint16_t edge = active ? PAL.cyan : PAL.line;
     uint16_t fill = active ? PAL.seltint : PAL.surface;
     gfx_fill(cx - w / 2, cy - h / 2, w, h, fill);
     gfx_rect(cx - w / 2, cy - h / 2, w, h, edge);
     if (active) gfx_rect(cx - w / 2 + 2, cy - h / 2 + 2, w - 4, h - 4, PAL.cyan);
-    int ax[3], ay[3];
-    int tip = 8, wide = 10, base = 7;
-    if (dir == 0) {          /* up */
-        ax[0] = cx; ay[0] = cy - tip;
-        ax[1] = cx - wide; ay[1] = cy + base;
-        ax[2] = cx + wide; ay[2] = cy + base;
-    } else if (dir == 1) {   /* down */
-        ax[0] = cx; ay[0] = cy + tip;
-        ax[1] = cx - wide; ay[1] = cy - base;
-        ax[2] = cx + wide; ay[2] = cy - base;
-    } else if (dir == 2) {   /* left */
-        ax[0] = cx - tip - 2; ay[0] = cy;
-        ax[1] = cx + base; ay[1] = cy - wide;
-        ax[2] = cx + base; ay[2] = cy + wide;
-    } else {                 /* right */
-        ax[0] = cx + tip + 2; ay[0] = cy;
-        ax[1] = cx - base; ay[1] = cy - wide;
-        ax[2] = cx - base; ay[2] = cy + wide;
-    }
-    gfx_poly_fill(ax, ay, 3, active ? PAL.cyan : PAL.glyphoff);
-    if (active) {
-        gfx_line(ax[0], ay[0], ax[1], ay[1], PAL.white);
-        gfx_line(ax[0], ay[0], ax[2], ay[2], PAL.white);
-    }
+    gfx_text_center(cx, cy - 4, label, active ? PAL.white : PAL.dim, 1);
 }
 
 static void render_btn_debug(void) {
     btn_debug_t b;
-    char btxt[32];
+    char btxt[48];
     input_debug(&b);
     gfx_fill(0, 0, CW, CH, PAL.stage);
     title_c("BUTTON DEBUG", 5);
-    gfx_text(6, 22, "RKJXM1015004 / NEW PCB", PAL.dim, 1);
-    snprintf(btxt, sizeof btxt, "ENC A%d B%d", b.enc_a ? 1 : 0, b.enc_b ? 1 : 0);
+    gfx_text(6, 22, "6.0 HOME/PUSH/BACK + ENC", PAL.dim, 1);
+    snprintf(btxt, sizeof btxt, "ROTA %d ROTB %d", b.enc_a ? 1 : 0, b.enc_b ? 1 : 0);
     gfx_text_right(CW - 6, 22, btxt, (b.enc_a || b.enc_b) ? PAL.cyan : PAL.dim, 1);
 
-    bool dir = b.up || b.down || b.left || b.right;
-    int cx = CW / 2, cy = CH / 2 - 6;
-    btn_arrow_box(cx, cy - 58, 46, 30, 0, b.up);
-    btn_arrow_box(cx, cy + 58, 46, 30, 1, b.down);
-    btn_arrow_box(cx - 96, cy, 46, 30, 2, b.left);
-    btn_arrow_box(cx + 96, cy, 46, 30, 3, b.right);
+    const int cx = CW / 2;
+    const int ky = 78;
+    const int bw = 76, bh = 42, gap = 10;
+    int x0 = (CW - (bw * 3 + gap * 2)) / 2 + bw / 2;
+    btn_key_box(x0, ky, bw, bh, "HOME", b.home);
+    btn_key_box(x0 + bw + gap, ky, bw, bh, "PUSH", b.push);
+    btn_key_box(x0 + 2 * (bw + gap), ky, bw, bh, "BACK", b.back);
 
-    bool center = b.push && !dir;
-    uint16_t cfill = center ? PAL.cyan : PAL.surface;
-    uint16_t cedge = center ? PAL.white : (b.push ? PAL.yellow : PAL.line);
-    gfx_disc(cx, cy, 28, cfill);
-    gfx_circle(cx, cy, 28, cedge);
-    gfx_circle(cx, cy, 22, cedge);
-    gfx_text_center(cx, cy - 5, "PUSH", center ? PAL.white : PAL.dim, 1);
-
-    const char *ds = btn_dir_name(&b);
-    uint16_t dc = !strcmp(ds, "RELEASED") ? PAL.dim : PAL.cyan;
-    gfx_text_center(cx, CH - 58, ds, dc, 2);
-    gfx_text(6, CH - 28, b.push ? "COMMON LOW" : "COMMON HIGH",
-             b.push ? PAL.yellow : PAL.dim, 0);
-    gfx_text_right(CW - 6, CH - 28, b.back ? "BACK LOW" : "BACK HIGH",
-                   b.back ? PAL.cyan : PAL.dim, 0);
+    int ey = 136;
+    btn_key_box(cx - 120, ey, 64, 30, "ROTA", b.enc_a);
+    btn_key_box(cx + 120, ey, 64, 30, "ROTB", b.enc_b);
+    snprintf(btxt, sizeof btxt, "ENC %+d", b.enc_count);
+    gfx_text_center(cx, ey - 5, btxt, PAL.text, 1);
 
     /* Encoder rotation direction: latch the last movement so it remains
      * visible long enough to identify the encoder/detent type. */
@@ -3193,18 +3151,22 @@ static void render_btn_debug(void) {
     int enc_delta = b.enc_count - last_enc_count;
     if (enc_delta) {
         last_enc_count = b.enc_count;
-        last_enc_dir = enc_delta < 0 ? 1 : -1;
+        last_enc_dir = input_enc_dir_from_edges(enc_delta);
         last_enc_us = esp_timer_get_time();
     }
     if (last_enc_dir != 0 && esp_timer_get_time() - last_enc_us > 500000LL)
         last_enc_dir = 0;
-    btn_arrow_box(30, CH - 10, 26, 16, 2, last_enc_dir < 0);
-    btn_arrow_box(CW - 30, CH - 10, 26, 16, 3, last_enc_dir > 0);
-    snprintf(btxt, sizeof btxt, "ENC %+d", b.enc_count);
-    gfx_text_center(cx, 224, btxt, PAL.dim, 0);
+    const char *ds = "RELEASED";
+    if (last_enc_dir) {
+        if (b.home) ds = last_enc_dir > 0 ? "HOME+ROT RIGHT" : "HOME+ROT LEFT";
+        else        ds = last_enc_dir > 0 ? "ROT DOWN" : "ROT UP";
+    }
+    gfx_text_center(cx, ey + 42, ds, last_enc_dir ? PAL.cyan : PAL.dim, 1);
+    gfx_text_center(cx, ey + 62, "ROT=UP/DN  HOME+ROT=L/R", PAL.dim, 0);
+
     int led_test = (int)(g.now / 500.0f) % LED_COUNT;
-    snprintf(btxt, sizeof btxt, "LED CHASE %d   BACK EXIT", led_test);
-    gfx_text_center(cx, 232, btxt, PAL.dim, 0);
+    snprintf(btxt, sizeof btxt, "LED CHASE %d/%d   BACK EXIT", led_test, LED_COUNT);
+    gfx_text_center(cx, CH - 16, btxt, PAL.dim, 0);
 }
 
 /* ================= CHINA MAP (flat map + GPS) ================= */
@@ -3704,43 +3666,12 @@ void screens_enter(scid_t id) {
 /* ================= update ================= */
 void screens_update(float dt) {
     engine_t *e = &g.engine;
-    /* Coalesce rapid encoder detents into one relative volume command. */
-    if (s_vol_pending_steps != 0 &&
-        esp_timer_get_time() - s_vol_last_enc_us >= 500000LL) {
-        int delta = s_vol_pending_steps * 5;
-        s_vol_pending_steps = 0;
-        if (btmap_subscribed()) {
-            char c[24], msg[24];
-            snprintf(c, sizeof c, "VOLSTEP,%d", delta);
-            snprintf(msg, sizeof msg, "VOL %+d", delta);
-            btmap_media_cmd(c);
-            app_toast(msg);
-        } else {
-            app_toast("NO BT LINK");
-        }
-        g.toastT = 0.45f;
-    }
     if (g.cur == SC_SPORTS_MENU || g.cur == SC_ROWING_MENU || g.cur == SC_ROWING_TRAIN ||
         g.cur == SC_ROWING_RECORDS || g.cur == SC_ROWING_RECORD_DETAIL) {
         row_ui_update(dt);
         return;
     }
     switch (g.cur) {
-    case SC_MEDIA: {
-        int enc = input_take_encoder_delta();
-        if (!g.entered || s_lyr_menu) enc = 0;
-        if (g.entered && !s_lyr_menu && enc) {
-            static int enc_acc;
-            enc_acc += enc;
-            int det = enc_acc / 2;   /* this encoder emits two edges per detent */
-            enc_acc -= det * 2;
-            if (det) {
-                s_vol_pending_steps -= det;  /* UI direction */
-                s_vol_last_enc_us = esp_timer_get_time();
-            }
-        }
-        break;
-    }
     case SC_IMU_CALIB: {
         if (g.imu_phase == 0) {
             imu6_t s;
@@ -4641,7 +4572,7 @@ void screens_handle(const event_t *ev) {
                 g.settings_sel = g.sel;
                 return;
             }
-            if (d) { g.sel = (g.sel + d + 18) % 18; g.settings_sel = g.sel; return; }
+            if (d) { g.sel = (g.sel + d + SETTINGS_COUNT) % SETTINGS_COUNT; g.settings_sel = g.sel; return; }
             if (ev->type != EV_PRESS) return;
             if (ev->button == BTN_PUSH) {
                 g.settings_sel = g.sel;
@@ -4682,7 +4613,12 @@ void screens_handle(const event_t *ev) {
                     i18n_set_lang(g.set_lang);
                     app_toast(g.set_lang ? "中文界面" : "ENGLISH UI");
                 }
-                if (g.sel <= 5 || g.sel == 7 || g.sel == 12 || g.sel == 17) app_save_settings();
+                else if (g.sel == 18) {
+                    g.set_rfant = !g.set_rfant;
+                    rf_switch_set(g.set_rfant ? 1 : 0);
+                    app_toast(g.set_rfant ? "EXT ANTENNA" : "INT ANTENNA");
+                }
+                if (g.sel <= 5 || g.sel == 7 || g.sel == 12 || g.sel == 17 || g.sel == 18) app_save_settings();
             } else if (ev->button == BTN_BACK) app_back();
         }
         break;

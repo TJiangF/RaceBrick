@@ -3,27 +3,42 @@
 基于 **ESP-IDF / PlatformIO** 的实机固件，UI 与交互移植自仓库根目录的 Web 原型。
 代码在本 `firmware/` 子目录；Web 原型见根目录 `README.md`。
 
-## 构建 / 烧录
+## 构建 / 烧录（USB Serial/JTAG）
+
+6.0 单板通过 ESP32-S3 原生 **USB Serial/JTAG**（`/dev/cu.usbmodem*`，端口重新枚举时编号会变）烧录与输出控制台日志；**UART0（IO43/IO44）专供 ML307C 4G 模块**，不再用于烧录/日志。`platformio.ini` 的 `upload_port`/`monitor_port` 留空自动探测，也可用 `/dev/cu.usbmodem*` 通配或实际端口。
 
 ```bash
 cd firmware
-pio run                                   # 构建
-pio run -t upload --upload-port /dev/cu.wchusbserial1140   # 端口以实际为准
-pio device monitor -b 115200              # 串口日志
+pio run                                                   # 构建（5 个 env 见 platformio.ini）
+pio run -e esp32-s3-devkitm-1-st7796                      # 正式版构建
+pio run -e esp32-s3-devkitm-1-st7796 -t upload            # 自动探测 USB 端口烧录
+pio run -e esp32-s3-devkitm-1-st7796 -t upload --upload-port /dev/cu.usbmodem*  # 端口按实际
+pio device monitor -p /dev/cu.usbmodem* -b 115200         # USB 控制台日志（USB 不受波特率影响）
 ```
 
-## 硬件（生产板 V4.0）
+- 调试 / 台架构建：`-e esp32-s3-devkitm-1-debug` 或 `-e esp32-s3-devkitm-1-st7796-dbg`（带 `-DROW_DEBUG`），首次用 `SDKCONFIG_DEFAULTS=sdkconfig.debug.defaults pio run -e ...` 生成带日志的 sdkconfig（控制台同样走 USB Serial/JTAG，bootloader 日志静音）。
+- 台架命令台 `dbgcon` 与 `shot` 帧缓冲全部走 USB Serial/JTAG；抓帧脚本 `tools/dbgsnap.py` 默认自动探测 `/dev/cu.usbmodem*`（`--port` 可指定），例如 `python tools/dbgsnap.py --cmd "shot"`。
+
+## 硬件（生产板 V6.0）
 
 | 功能 | 引脚 |
 |---|---|
 | LCD ST7789 CS / SCK / MOSI / DC / BL | 11 / 12 / 13 / 14 / 21（MISO 未接） |
-| 五向开关 UP / DOWN / LEFT / RIGHT / PUSH / BACK | 15 / 18 / 17 / 8 / 16 / 5（低电平有效） |
-| I2C SCL / SDA（MPU6050 @0x68） | 7 / 6 |
-| MPU6050 INT | 4 |
-| GNSS NEO-M9N：ESP TX / ESP RX / TP | 19 / 20 / 9（`NEO-RX`=ESP TX，`NEO-TX`=ESP RX） |
-| 蜂鸣器 BEE / WS2812 DI | 42 / 48 |
-| VBAT 检测使能 / ADC | 47 / 1（使能拉高采样，读数 ×2） |
-| 外置 Flash CS / MISO / SCK / MOSI | 41 / 40 / 39 / 38（W25Q128，SPI3，JEDEC EF 40 18） |
+| 按键 HOME / PUSH / BACK | 17 / 16 / 4（低电平有效，内部上拉） |
+| 编码器 ROTA / ROTB（旋转） | 7 / 15（正交，内部上拉，低有效） |
+| I2C SCL / SDA（MPU6050 @0x68） | 6 / 5 |
+| MPU6050 INT | 未接（`PIN_MPU_INT=-1`） |
+| GNSS NEO-M9N：ESP TX / ESP RX / TP(1PPS) | 9 / 10 / 18（`NEO-RX`=ESP TX，`NEO-TX`=ESP RX） |
+| RF 天线开关 U7 XAPE4259-S63 CTRL | 8（`RF_SWITCH`，0=内置天线，1=外接天线；默认 `RF_SWITCH_DEFAULT=0`） |
+| ML307C 4G 模块（UART0） | TX=43 / RX=44（115200 8N1） |
+| 蜂鸣器 / NS8002 SOUND | 42（`PIN_BEE`；6.0 无 MCU mute，`PIN_MUTE=-1`） |
+| WS2812 LED_DI | 48（**14 颗** LED） |
+| VBAT 检测使能 / ADC | 47 / 2（使能拉高采样，ADC1_CH1，读数 ×2） |
+| MIC_ADC | 1（ADC1_CH0，与电池共用 ADC1 unit） |
+| 外置 SD NAND CS / MISO / SCK / MOSI | 40 / 39 / 41 / 38（SPI3） |
+| USB D- / D+ | 19 / 20（USB Serial/JTAG，禁止再作 GPIO） |
+
+> 6.0 与 4.0 的变化：释放 GPIO19/20 给 USB；GPIO1 改为 MIC_ADC、GPIO2 改为 VBAT_ADC；GPIO42 从 LED 改为 SOUND；GPIO48 改为 LED_DI；五向开关改为 HOME/PUSH/BACK + ROTA/ROTB 编码器；NS8002 SD 直接接 GND（功放常开，无 GPIO mute，空闲 40 kHz/50% PWM 保持静音）。
 
 ## 已实现
 
@@ -31,7 +46,7 @@ pio device monitor -b 115200              # 串口日志
 - ST7789（40 MHz）、WS2812（RMT）灯效、蜂鸣器（无源 PWM 旋律，默认静音）。
 - NEO-M9N：UART（自动扫描波特率找到模块），UBX 配置 1/5/10/25 Hz（Settings → GPS RATE）。
 - **按页自动节能**：只有需要实时 GNSS 的页面（导航/性能/定位/比赛/录制/GPS 调试）使用设定速率，其余页面自动降到 **1 Hz**（进页即切换，切换仅发 CFG-RATE/CFG-MSG，不做波特率扫描）。
-- **1PPS 时间脉冲**：CFG-TP5 配置 1 Hz/100 ms 脉冲，Rev.C 的 NEO TP 接 **GPIO9**，上升沿 ISR（IRAM，`esp_timer_get_time`）测周期；调试页/导航页显示 `PPS` 状态。
+- **1PPS 时间脉冲**：CFG-TP5 配置 1 Hz/100 ms 脉冲，6.0 的 NEO TP 接 **GPIO18**（`PIN_GPS_TP`），上升沿 ISR（IRAM，`esp_timer_get_time`）测周期；调试页/导航页显示 `PPS` 状态。
 - MPU6050：I2C 真实读数；**开机姿态 = 零点**（扣除重力/安装角），采样重力方向建立水平面基座，并把真实加速度投影为车辆前后/左右/上下分量；无磁力计，无法确定绝对航向。启动校准页使用真实 MPU 样本。
 - 设置持久化（NVS）：主题/亮度/LED/声音/GPS 速率等。
 - Debug 页：GPS 实时页（2 页，LEFT/RIGHT 切换，第 2 页按 SNR 排序卫星）、IMU DEBUG。
@@ -73,10 +88,20 @@ pio device monitor -b 115200              # 串口日志
   - 配网成功后写入 NVS；之后**开机自动连接**（同时保留 SoftAP 作为备用）。
   - 同一 WiFi 下的手机可用 `http://<STA_IP>/api/status`、`/api/tracks`、`/api/scan`、`POST /api/control`。
 
+## 6.0 新增外设（最小驱动）
+
+- **ML307C 4G（`src/ml307.c/.h`）**：独占 `UART_NUM_0`，TX=IO43 / RX=IO44（GPIO 矩阵），8N1，默认 115200。`main.c` 的 `app_main()` 调用 `ml307_init()` 并打印 UART0 引脚/波特率日志。API：`ml307_init`、`ml307_write`（带超时）、`ml307_read`（0 = 非阻塞）、`ml307_flush_input`、`ml307_set_baudrate`（预留 921600）。驱动内不做阻塞式 AT 流程；台架可用 `dbgcon` 的 `ml307 [at命令]` 确认模块响应（最多等 250 ms）。
+- **MIC_ADC（`src/mic.c/.h`）**：IO1 / ADC1_CH0，提供 `mic_init()`、`mic_read_raw(n)`、`mic_read_mv(n)`；`dbgcon` 的 `mic [samples]` 可打印原始值与 mV。
+- **ADC1 共享（`src/adc1.c/.h`）**：电池（IO2 / ADC1_CH1）与麦克风（IO1 / ADC1_CH0）共用同一个 `adc_oneshot_new_unit(ADC_UNIT_1)` handle，避免重复初始化失败；校准按衰减档缓存。
+- **电池（`battery.c/.h`）**：`PIN_VBAT_EN=47` 高电平接通分压采样、低空闲，`PIN_VBAT_ADC=2`（ADC1_CH1），10k/10k 分压 1:2，读数 ×2。
+- **RF 天线开关（`src/rf_switch.c/.h`）**：IO8 推挽输出驱动 U7 XAPE4259-S63 的 CTRL，**低电平(0)=内置天线，高电平(1)=外接天线**；开机输出 `RF_SWITCH_DEFAULT=0`（内置）。`SETTINGS > RF ANTENNA` 可切换 `INT ANT` / `EXT ANT`，NVS 持久化（key `rfant`），切换时立即 `rf_switch_set()`；启动时 `app_init()` 在加载设置后应用持久化值。台架命令 `rfsw` / `rfsw 0|1` 仍可查询/翻转 GPIO8。
+- **功放/蜂鸣器**：`PIN_BEE=42`，6.0 NS8002 SD 直接接 GND，`PIN_MUTE=-1`；`buzzer.c` 在 `PIN_MUTE < 0` 时跳过 SD GPIO，`buzzer_set_mute_idle`/`buzzer_mute_idle` 保留逻辑值；`dbgcon` 的 `mute/voice/song/beep/amp` 打印 `mute=n/a(6.0)` 而不是访问非法 GPIO。
+
 ### 内存 / Flash
 - 320×240 RGB565 帧缓冲（150 KB）放在 **8 MB Octal PSRAM（40 MHz）**，内部 DRAM 留给 WiFi（当前 RAM 46%）。
 - app 分区 **3 MB** + `storage` 2 MB（`partitions.csv` + `board_build.partitions`），Flash 约 32%。
 - PSRAM 相关的坑已处理：UART/ADC/I2C/SPI/RMT 的 ISR 放进 IRAM，否则会在 PSRAM 存取时卡死 WDT。
+- **BLE 控制器内部 RAM**：内部 SRAM 被 app BSS / WiFi 占满时，BLE controller 初始化请求 4 KiB DMA 块会失败（`BLE_INIT: Malloc failed` / `emi.c assert 0x1000`）导致重启。固件用 `CONFIG_BT_CTRL_RUN_IN_FLASH_ONLY=y`（控制器代码放 flash，释放 >20 KiB 内部 RAM）+ `CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=65536`（64 KiB 内部/DMA 池）解决；调试/台架构建 Flash 约 93%（app 分区 3 MB）。
 
 ## 计时精度
 - MCU 侧：`esp_timer` **1 µs** 分辨率、单调递增，时间戳足够精确。
@@ -84,13 +109,19 @@ pio device monitor -b 115200              # 串口日志
 - 完成判定：受 **GPS 速度更新率**限制（10/25 Hz → 40–100 ms）与速度精度（~0.1 m/s）。
 - 结论：计时器本身很准，实际误差主要来自 GPS 速度采样率；**25 Hz 下 0-100 典型误差约 ±40–60 ms**。
 
-## 按钮调试（V4.0）
+## 按钮调试（V6.0）
 
-- V4.0 使用 RKJXM1015004 五向开关：方向被按下时，PUSH 公共端和对应方向脚同时拉低；只有 PUSH 单独为低才是中心按下。
-- 固件只在 `PUSH 低 + 方向全高` 时产生 PUSH 事件，方向事件由方向脚产生，避免方向操作误触发中心键。
-- V4.0 已有硬件电容防抖，固件移除了软件防抖延时，只保留 1 kHz 边沿扫描。
-- `SETTINGS > BTN DEBUG` 可查看 PUSH/UP/DOWN/LEFT/RIGHT/BACK 的实时电平和当前方向，便于核对焊接/方向映射。
-- BACK 仍沿用 GPIO5；如果 V4.0 主板取消了独立 BACK，需要再确认映射。
+- 6.0 只有三个按键 **HOME(IO17) / PUSH(IO16) / BACK(IO4)**（低有效，内部上拉）和一个正交编码器 **ROTA(IO7) / ROTB(IO15)**。
+- 输入层（`input.c`）把 6.0 硬件映射为原有逻辑按键事件，UI 代码无需区分硬件：
+  - 旋转编码器（每档 2 个边沿 `ENC_EDGES_PER_DETENT=2`）→ `BTN_UP` / `BTN_DOWN` 的 `EV_PRESS`（列表滚动、音量等）；
+  - **按住 HOME + 旋转** → `BTN_LEFT` / `BTN_RIGHT` 的 `EV_PRESS`（Settings 数值调整、MEDIA 上一首/下一首、CONFIRM 选择、GPS DEBUG 翻页、PERF 模式、Track 起点编辑等）；
+  - PUSH → `BTN_PUSH`（单击/长按/双击语义保留）；BACK → `BTN_BACK`；
+  - HOME 单独短按（按住期间未旋转）→ 新增 `BTN_HOME`：overlay 打开时等同取消/否；比赛/录制页面（RACING / RACING_RECORDED / NEW TRACK / SECTION / REC PREVIEW / ROWING TRAIN）忽略；其他页面回到主页根并清空 back 栈。HOME 作为旋转修饰键时抬手不会额外回主页。
+  - 旋转方向不对时把 `config.h` 的 `ENC_DIR` 改为 `-1`。
+- 仍有硬件 RC 防抖，固件只做 1 kHz 边沿扫描。
+- `SETTINGS > BTN DEBUG` 显示 HOME/PUSH/BACK 实时状态、ROTA/ROTB 原始电平、编码器计数与最近旋转方向（`ROT UP/DOWN` 或 `HOME+ROT LEFT/RIGHT`），并逐颗点亮 14 颗 LED 做追逐测试（`LED CHASE n/14`）。
+- `dbgcon` 的 `key`/`hold` 命令支持 `up/down/left/right/push/back/home`。
+- MEDIA 页不再直接读取编码器 delta 调音量：旋转（UP/DOWN）=音量、HOME+旋转（LEFT/RIGHT）=上一首/下一首、PUSH=播放/暂停、长按 PUSH=歌词菜单。
 
 ## 外置 Flash 赛道/比赛存储（V4.0）
 
@@ -200,7 +231,7 @@ lat/lon ──geo_meters()──▶ 局部米制 (x=东, y=北)
 
 - 轨迹点改为 PSRAM 动态扩容，不再受固定 400 点限制；初始 4096 点，按需翻倍。
 - 记录地图以当前车辆位置为中心，显示导航箭头；轨迹范围扩大时自动缩放，始终保留整条已记录轨迹。
-- 自动识别下一圈时，10 颗 WS2812 全部短暂绿色闪烁。
+- 自动识别下一圈时，全部 14 颗 WS2812 短暂绿色闪烁。
 - 完成记录按 PUSH 先弹出 `FINISH NEW TRACK?` 确认；确认后进入车辆选择/命名流程，BACK 返回上一级。
 
 ## NEW TRACK 多圈融合

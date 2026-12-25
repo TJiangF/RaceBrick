@@ -1,6 +1,10 @@
 /* RaceBrick firmware configuration.
  * Pins, panel geometry and input timing. Timings must match the web demo
  * (https://github.com/TJiangF/RaceBrick, js/config.js).
+ *
+ * Hardware revision: RaceBrick 6.0 single board (ESP32-S3).
+ * USB Serial/JTAG (GPIO19/GPIO20) is the flash + debug console; UART0
+ * (GPIO43/GPIO44) is dedicated to the ML307C 4G module.
  */
 #pragma once
 
@@ -54,8 +58,8 @@
 /* boot backlight level, 0..100 (0 = backlight off) */
 #define START_BRIGHTNESS 60
 
-/* WS2812 LED strip: DI on GPIO42 (new PCB), first LED = leftmost. 10 LEDs. */
-#define LED_GPIO 42
+/* WS2812 LED strip: DI on GPIO48 (6.0 LED_DI), first LED = leftmost. 14 LEDs. */
+#define LED_GPIO 48
 #define START_LED_BRIGHT 60   /* global LED brightness 0..100 */
 
 /* buzzer (PIN_BEE) global volume 0..100 at boot */
@@ -64,21 +68,24 @@
 
 #define START_SOUND_VOL 0
 
-/* ---------------- speaker amp NS8002 (new PCB) ----------------
- * io47 = PWM into the amp input, io48 = SD pin (HIGH = shutdown, LOW = on). */
-#define PIN_BEE   47
-#define PIN_MUTE  48
-#define MUTE_LEVEL_ON  0     /* NS8002 SD: low = amplifier enabled */
+/* ---------------- speaker amp NS8002 (6.0) ----------------
+ * io42 = SOUND, PWM into the amp input. On 6.0 the NS8002 SD pin is tied to
+ * GND (amplifier always enabled), so there is no MCU mute line (PIN_MUTE -1).
+ * Keep the idle ultrasonic 50 % PWM so the speaker stays silent. */
+#define PIN_BEE   42
+#define PIN_MUTE  (-1)       /* NS8002 SD tied to GND on 6.0: no GPIO mute */
+#define MUTE_LEVEL_ON  0     /* NS8002 SD: low = amplifier enabled (legacy) */
 
 /* ---------------- panel mounting / rotation ---------------- */
 #if defined(LCD_PANEL_ST7796)
 /* 好钜润's ESP32 example runs this panel with BGR order and inversion on.
- * Landscape = swap axes; flip MIRROR_X / MIRROR_Y if the self-test quadrants
- * come out mirrored, and LCD_COLOR_ORDER_BGR if red and blue are swapped. */
+ * Landscape = swap axes; 6.0 board mounting is rotated 180 deg relative to
+ * the 4.0 panel, so both MIRROR_X and MIRROR_Y are flipped to 1.
+ * LCD_COLOR_ORDER_BGR fixes red/blue swap if needed. */
 #define LCD_COLOR_ORDER_BGR 1
 #define LCD_SWAP_XY  1
-#define LCD_MIRROR_X 0
-#define LCD_MIRROR_Y 0
+#define LCD_MIRROR_X 1
+#define LCD_MIRROR_Y 1
 #define LCD_INVERT   1
 #define LCD_GAP_X    0
 #define LCD_GAP_Y    0
@@ -100,22 +107,27 @@
 #define BT_FRAME_W 320
 #define BT_FRAME_H 240
 
-/* ---------------- input: RKJXM1015004 5-way + back, V4.0 ----------------
- * Up-io15  Down-io18  Left-io17  Right-io8  Push-io16  Back-io5
- * The stick common pulls PUSH low for every direction. Direction events are
- * decoded from the direction pins; PUSH is emitted only when no direction is
- * active (true center press). Hardware RC debounce is fitted on V4.0, so the
- * firmware performs edge detection only, with no software debounce delay. */
+/* ---------------- input: 6.0 HOME / PUSH / BACK + ROTA/ROTB encoder -------
+ * PUSH-io16  BACK-io4  HOME-io17 (all active-low buttons, internal pull-ups)
+ * Encoder ROTA-io7 / ROTB-io15 (quadrature, internal pull-ups, active low).
+ * The 4.0 RKJXM1015004 5-way switch is gone. input.c maps the 6.0 hardware to
+ * the existing logical button events:
+ *   rotate          -> BTN_UP / BTN_DOWN EV_PRESS
+ *   HOME + rotate   -> BTN_LEFT / BTN_RIGHT EV_PRESS
+ *   PUSH / BACK tap -> BTN_PUSH / BTN_BACK
+ *   HOME tap        -> BTN_HOME (global: home root / cancel overlay)
+ * Hardware RC debounce is fitted; the scanner does edge detection at 1 kHz.
+ * ENC_EDGES_PER_DETENT: quadrature edges per mechanical detent.
+ * ENC_DIR: set to -1 if the encoder reads backwards on the 6.0 board. */
 #define BTN_ENABLE   1
-#define PIN_BTN_UP    16
-#define PIN_BTN_DOWN 17
-#define PIN_BTN_LEFT 7
-#define PIN_BTN_RIGHT 18
-#define PIN_BTN_PUSH 15
+#define PIN_BTN_PUSH 16
 #define PIN_BTN_BACK  4
+#define PIN_HOME     17
 #define BTN_ACTIVE_LOW 1
-#define PIN_ENC_A     8
-#define PIN_ENC_B    19
+#define PIN_ENC_A     7
+#define PIN_ENC_B     15
+#define ENC_EDGES_PER_DETENT 2
+#define ENC_DIR       1
 
 /* Keep the RaceBrick-XXXX SoftAP available even without saved home WiFi, so
  * the phone can connect directly for track/session sync. */
@@ -134,23 +146,34 @@
 #define EXT_FLASH_HZ    (20 * 1000 * 1000)   /* SD SPI: 25 MHz max */
 #define EXT_FLASH_TEST  1     /* boot probe: card init + CID, non-destructive */
 
-/* ---------------- other on-board peripherals (new PCB) --------------------
- * I2C (MPU6050) Scl-io6  Sda-io5   (MPU INT not wired)
- * GNSS NEO-M9N  ESP TX-io9  ESP RX-io10  TP-io20
- * Buzzer BEE-io21  WS2812 DI-io48
- * VBAT sense switch/check io47 (drive HIGH to sample)  adc-io1
- * Encoder A-io8  B-io19  (quadrature, raw state exposed in BUTTON DEBUG)
+/* ---------------- other on-board peripherals (6.0 board) ----------------
+ * I2C (MPU6050) SCL-io6  SDA-io5   (MPU INT not wired)
+ * GNSS NEO-M9N  ESP TX-io9  ESP RX-io10  TP(1PPS)-io18
+ *   RF path through U7 XAPE4259-S63 switch, CTRL on RF_SWITCH io8
+ * ML307C 4G     UART0 ESP TX-io43 -> module RX, ESP RX-io44 <- module TX
+ * SOUND (NS8002 PWM) io42, WS2812 LED_DI io48 (14 LEDs)
+ * VBAT sense: CHECK_TOGGLE io47 (drive HIGH to sample, low idle),
+ *   VBAT_ADC io2 = ADC1_CH1 (divider 1:2, reading x2)
+ * MIC_ADC io1 = ADC1_CH0 (microphone, shares ADC1 unit with battery)
  */
 #define PIN_I2C_SCL 6
 #define PIN_I2C_SDA 5
 #define PIN_MPU_INT (-1)  /* not wired on the new PCB */
 #define PIN_GPS_TX  9    /* ESP TX -> NEO-RX (module RX) */
 #define PIN_GPS_RX  10   /* ESP RX <- NEO-TX (module TX) */
-#define PIN_GPS_TP  20
-#define PIN_BEE     47
-#define PIN_WS2812  42
-#define PIN_VBAT_EN 2    /* CHECK_TOGGLE (new PCB) */
-#define PIN_VBAT_ADC 1
+#define PIN_GPS_TP  18   /* NEO-M9N time pulse (1PPS) */
+#define PIN_WS2812  48
+#define PIN_VBAT_EN 47   /* CHECK_TOGGLE: HIGH = divider connected */
+#define PIN_VBAT_ADC 2   /* VBAT_CHECK (ADC1_CH1) */
+#define PIN_MIC_ADC 1    /* MIC_ADC (ADC1_CH0) */
+#define PIN_RF_SWITCH 8  /* U7 XAPE4259-S63 CTRL (RF antenna select) */
+#define RF_SWITCH_DEFAULT 0   /* 0 = internal antenna, 1 = external antenna */
+#define PIN_ML307_TX 43  /* UART0 TX -> ML307C RX */
+#define PIN_ML307_RX 44  /* UART0 RX <- ML307C TX */
+#define PIN_ML307_BAUD 115200
+
+/* GPIO19/20 are the ESP32-S3 native USB D-/D+ (USB Serial/JTAG console and
+ * flashing); never configure them as GPIO. */
 
 /* ---------------- MPU6050 axis correction ----------------
  * The PCB is mounted vertically and the chip silkscreen is reversed (head
@@ -187,7 +210,7 @@
 #define TRK_N           480       /* resampled geometry points per track */
 #define TRK_N_LEGACY    360       /* old on-flash track layout */
 #define SIM_SPEED       1.0f      /* time multiplier */
-#define LED_COUNT       10
+#define LED_COUNT       14
 #define DIFF_PER_LED    0.5f
 #define MAX_LED         5
 #define LED_DELTA_WINDOW_M 30.0f

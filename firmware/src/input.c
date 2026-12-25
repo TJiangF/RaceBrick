@@ -4,6 +4,13 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
+#ifndef ENC_EDGES_PER_DETENT
+#define ENC_EDGES_PER_DETENT 2
+#endif
+#ifndef ENC_DIR
+#define ENC_DIR 1
+#endif
+
 typedef struct {
     bool  down;
     float t0;
@@ -22,10 +29,12 @@ static int s_head = 0, s_tail = 0;
 static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
 static bool s_raw[BTN_COUNT];
 static bool s_logical[BTN_COUNT];
-static bool s_center_blocked;
+static bool s_home_down;
+static bool s_home_mod;     /* HOME used with encoder: no BTN_HOME on release */
 static int  s_enc_prev;
 static int  s_enc_count;
 static int  s_enc_pending;
+static int  s_enc_acc;      /* quadrature edges not yet turned into a detent */
 static bool s_enc_a, s_enc_b;
 
 #if BTN_ENABLE
@@ -37,7 +46,7 @@ static bool repeatable(btn_id_t b) {
     return b == BTN_UP || b == BTN_DOWN || b == BTN_LEFT || b == BTN_RIGHT;
 }
 
-static void emit(ev_type_t type, btn_id_t b) {
+static void emit_locked(ev_type_t type, btn_id_t b) {
     int nx = (s_tail + 1) % QN;
     if (nx == s_head) return; /* drop when full */
     s_q[s_tail].type = type;
@@ -54,14 +63,18 @@ void input_init(void) {
         s_btn[i].nextRepeat = 0;
         s_btn[i].dblPending = false;
         s_btn[i].dblDeadline = 0;
+        s_raw[i] = false;
+        s_logical[i] = false;
     }
     s_head = s_tail = 0;
     s_clock = 0;
+    s_home_down = false;
+    s_home_mod = false;
+    s_enc_acc = 0;
 
 #if BTN_ENABLE
-    const int pins[BTN_COUNT] = {PIN_BTN_UP, PIN_BTN_DOWN, PIN_BTN_LEFT,
-                                 PIN_BTN_RIGHT, PIN_BTN_PUSH, PIN_BTN_BACK};
-    for (int i = 0; i < BTN_COUNT; i++) {
+    const int pins[3] = {PIN_BTN_PUSH, PIN_BTN_BACK, PIN_HOME};
+    for (int i = 0; i < 3; i++) {
         gpio_config_t cfg = {
             .pin_bit_mask = 1ULL << pins[i],
             .mode = GPIO_MODE_INPUT,
@@ -70,10 +83,17 @@ void input_init(void) {
             .intr_type = GPIO_INTR_DISABLE,
         };
         gpio_config(&cfg);
-        int raw = gpio_get_level((gpio_num_t)pins[i]);
-        s_raw[i] = BTN_ACTIVE_LOW ? !raw : !!raw;
-        s_logical[i] = s_raw[i];
     }
+    int lv_push = gpio_get_level((gpio_num_t)PIN_BTN_PUSH);
+    int lv_back = gpio_get_level((gpio_num_t)PIN_BTN_BACK);
+    int lv_home = gpio_get_level((gpio_num_t)PIN_HOME);
+    s_raw[BTN_PUSH] = BTN_ACTIVE_LOW ? !lv_push : !!lv_push;
+    s_raw[BTN_BACK] = BTN_ACTIVE_LOW ? !lv_back : !!lv_back;
+    s_raw[BTN_HOME] = BTN_ACTIVE_LOW ? !lv_home : !!lv_home;
+    s_logical[BTN_PUSH] = s_raw[BTN_PUSH];
+    s_logical[BTN_BACK] = s_raw[BTN_BACK];
+    s_home_down = s_raw[BTN_HOME];
+
     const int enc_pins[2] = {PIN_ENC_A, PIN_ENC_B};
     for (int i = 0; i < 2; i++) {
         gpio_config_t cfg = {
@@ -90,6 +110,7 @@ void input_init(void) {
     s_enc_prev = (s_enc_a << 1) | s_enc_b;
     s_enc_count = 0;
     s_enc_pending = 0;
+    s_enc_acc = 0;
     xTaskCreate(button_task, "buttons", 3072, NULL, 5, NULL);
 #endif
 }
@@ -117,17 +138,17 @@ void input_release(btn_id_t b) {
                 /* defer the single press briefly so a quick 2nd press = EV_DOUBLE */
                 if (s->dblPending && s_clock < s->dblDeadline) {
                     s->dblPending = false;
-                    emit(EV_DOUBLE, b);
+                    emit_locked(EV_DOUBLE, b);
                 } else {
                     s->dblPending = true;
                     s->dblDeadline = s_clock + DOUBLE_MS;
                 }
             } else {
-                emit(EV_PRESS, b);
+                emit_locked(EV_PRESS, b);
             }
         }
         s->down = false;
-        emit(EV_RELEASED, b);
+        emit_locked(EV_RELEASED, b);
     }
     portEXIT_CRITICAL(&s_lock);
 }
@@ -139,18 +160,18 @@ void input_tick(float dt_ms) {
         bstate_t *s = &s_btn[i];
         if (s->dblPending && !s->down && s_clock >= s->dblDeadline) {
             s->dblPending = false;
-            emit(EV_PRESS, (btn_id_t)i);   /* no 2nd press -> plain single */
+            emit_locked(EV_PRESS, (btn_id_t)i);   /* no 2nd press -> plain single */
         }
         if (!s->down) continue;
         float held = s_clock - s->t0;
         if (!s->longFired && held >= LONG_PRESS_MS) {
             s->longFired = true;
-            emit(EV_LONG, (btn_id_t)i);
+            emit_locked(EV_LONG, (btn_id_t)i);
             if (repeatable((btn_id_t)i)) s->nextRepeat = s_clock + REPEAT_MS;
         } else if (s->longFired && repeatable((btn_id_t)i)) {
             if (s_clock >= s->nextRepeat) {
                 s->nextRepeat += REPEAT_MS;
-                emit(EV_REPEAT, (btn_id_t)i);
+                emit_locked(EV_REPEAT, (btn_id_t)i);
             }
         }
     }
@@ -185,6 +206,12 @@ float input_held_ms(btn_id_t b) {
     return held;
 }
 
+int input_enc_dir_from_edges(int edges) {
+    if (!edges) return 0;
+    int step = edges > 0 ? 1 : -1;
+    return step * (ENC_DIR < 0 ? -1 : 1);
+}
+
 int input_take_encoder_delta(void) {
     portENTER_CRITICAL(&s_lock);
     int v = s_enc_pending;
@@ -196,6 +223,7 @@ int input_take_encoder_delta(void) {
 void input_reset_encoder(void) {
     portENTER_CRITICAL(&s_lock);
     s_enc_pending = 0;
+    s_enc_acc = 0;
     portEXIT_CRITICAL(&s_lock);
 }
 
@@ -203,11 +231,8 @@ void input_debug(btn_debug_t *out) {
     if (!out) return;
     portENTER_CRITICAL(&s_lock);
     out->push = s_raw[BTN_PUSH];
-    out->up = s_raw[BTN_UP];
-    out->down = s_raw[BTN_DOWN];
-    out->left = s_raw[BTN_LEFT];
-    out->right = s_raw[BTN_RIGHT];
     out->back = s_raw[BTN_BACK];
+    out->home = s_raw[BTN_HOME];
     out->enc_a = s_enc_a;
     out->enc_b = s_enc_b;
     out->enc_count = s_enc_count;
@@ -216,28 +241,12 @@ void input_debug(btn_debug_t *out) {
 
 #if BTN_ENABLE
 static void input_scan_once(void) {
-    const int pins[BTN_COUNT] = {PIN_BTN_UP, PIN_BTN_DOWN, PIN_BTN_LEFT,
-                                 PIN_BTN_RIGHT, PIN_BTN_PUSH, PIN_BTN_BACK};
-    bool raw[BTN_COUNT];
-    for (int i = 0; i < BTN_COUNT; i++) {
-        int level = gpio_get_level((gpio_num_t)pins[i]);
-        raw[i] = BTN_ACTIVE_LOW ? !level : !!level;
-    }
-    /* RKJXM1015004: PUSH is the common line and is low for center + every
-     * direction. Only a PUSH with no direction is a real center press. */
-    bool dir = raw[BTN_UP] || raw[BTN_DOWN] || raw[BTN_LEFT] || raw[BTN_RIGHT];
-    /* A direction pulls the common PUSH line low too. Do not let the release
-     * sequence generate a phantom center press: center must be re-armed by
-     * fully releasing PUSH after a direction. */
-    if (dir) s_center_blocked = true;
-    if (!raw[BTN_PUSH]) s_center_blocked = false;
-    bool logical[BTN_COUNT];
-    logical[BTN_UP] = raw[BTN_UP];
-    logical[BTN_DOWN] = raw[BTN_DOWN];
-    logical[BTN_LEFT] = raw[BTN_LEFT];
-    logical[BTN_RIGHT] = raw[BTN_RIGHT];
-    logical[BTN_PUSH] = raw[BTN_PUSH] && !dir && !s_center_blocked;
-    logical[BTN_BACK] = raw[BTN_BACK];
+    int lv_push = gpio_get_level((gpio_num_t)PIN_BTN_PUSH);
+    int lv_back = gpio_get_level((gpio_num_t)PIN_BTN_BACK);
+    int lv_home = gpio_get_level((gpio_num_t)PIN_HOME);
+    bool push = BTN_ACTIVE_LOW ? !lv_push : !!lv_push;
+    bool back = BTN_ACTIVE_LOW ? !lv_back : !!lv_back;
+    bool home = BTN_ACTIVE_LOW ? !lv_home : !!lv_home;
 
     bool ea = !gpio_get_level((gpio_num_t)PIN_ENC_A);
     bool eb = !gpio_get_level((gpio_num_t)PIN_ENC_B);
@@ -249,21 +258,58 @@ static void input_scan_once(void) {
          0,  1, -1,  0,
     };
 
+    int push_next = -1, back_next = -1;   /* -1 none, 0 release, 1 press */
+
     portENTER_CRITICAL(&s_lock);
-    for (int i = 0; i < BTN_COUNT; i++) s_raw[i] = raw[i];
+    s_raw[BTN_PUSH] = push;
+    s_raw[BTN_BACK] = back;
+    s_raw[BTN_HOME] = home;
     s_enc_a = ea; s_enc_b = eb;
+
     int eq = qdec[(s_enc_prev << 2) | estate];
+    s_enc_prev = estate;
     s_enc_count += eq;
     s_enc_pending += eq;
-    s_enc_prev = estate;
+    s_enc_acc += eq;
+
+    if (home && !s_home_down) s_home_mod = false;
+
+    /* One detent = ENC_EDGES_PER_DETENT quadrature edges. Each detent emits
+     * a logical EV_PRESS; rotation is not a held button (no LONG/REPEAT). */
+    while (s_enc_acc >= ENC_EDGES_PER_DETENT || s_enc_acc <= -ENC_EDGES_PER_DETENT) {
+        int step = s_enc_acc > 0 ? 1 : -1;
+        s_enc_acc -= step * ENC_EDGES_PER_DETENT;
+        int dir = step * (ENC_DIR < 0 ? -1 : 1);
+        if (home) {
+            s_home_mod = true;
+            emit_locked(EV_PRESS, dir > 0 ? BTN_RIGHT : BTN_LEFT);
+        } else {
+            emit_locked(EV_PRESS, dir > 0 ? BTN_DOWN : BTN_UP);
+        }
+    }
+
+    /* Plain HOME tap (released without rotating) -> BTN_HOME. */
+    if (s_home_down && !home) {
+        if (!s_home_mod) emit_locked(EV_PRESS, BTN_HOME);
+        s_home_mod = false;
+    }
+    if (!home) s_home_mod = false;
+    s_home_down = home;
+
+    if (push != s_logical[BTN_PUSH]) {
+        s_logical[BTN_PUSH] = push;
+        push_next = push ? 1 : 0;
+    }
+    if (back != s_logical[BTN_BACK]) {
+        s_logical[BTN_BACK] = back;
+        back_next = back ? 1 : 0;
+    }
     portEXIT_CRITICAL(&s_lock);
 
-    for (int i = 0; i < BTN_COUNT; i++) {
-        if (logical[i] == s_logical[i]) continue;
-        s_logical[i] = logical[i];
-        if (logical[i]) input_press((btn_id_t)i);
-        else input_release((btn_id_t)i);
-    }
+    if (push_next == 1) input_press(BTN_PUSH);
+    else if (push_next == 0) input_release(BTN_PUSH);
+    if (back_next == 1) input_press(BTN_BACK);
+    else if (back_next == 0) input_release(BTN_BACK);
 }
 
 static void button_task(void *arg) {

@@ -11,6 +11,9 @@
 #include "race_store.h"
 #include "gps.h"
 #include "battery.h"
+#include "mic.h"
+#include "ml307.h"
+#include "rf_switch.h"
 #include "esp_system.h"
 #include "buzzer.h"
 #include "netcfg.h"
@@ -24,6 +27,7 @@
 #include "dbgcon.h"
 #endif
 #include "esp_timer.h"
+#include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_log.h"
@@ -91,16 +95,25 @@ void app_main(void) {
                  ok ? "OK" : "FAIL", id[0], id[1], id[2]);
     }
 #endif
-    /* GPS bring-up over UART (ESP RX=20, TX=19 @ 38400) */
+    /* GPS bring-up over UART1 (6.0: ESP RX=IO10, TX=IO9 @ 38400, 1PPS IO18) */
     gps_begin();
     for (int i = 0; i < 5; i++) { gps_poll(); vTaskDelay(pdMS_TO_TICKS(20)); }
 
     battery_init();
+    mic_init();
+    rf_switch_init();
+    ml307_init();   /* UART0 (IO43 TX / IO44 RX) is exclusive to the ML307C */
     input_init();
     buzzer_init();
+    int64_t t_init = esp_timer_get_time();
     app_init();
+    int64_t t_appinit = esp_timer_get_time();
     app_migrate_records_once();
     app_recover_logs_once();
+    int64_t t_netcfg = esp_timer_get_time();
+    ESP_LOGI("main", "boot timing: app_init=%lld ms migrate+recover=%lld ms",
+             (long long)((t_appinit - t_init) / 1000),
+             (long long)((t_netcfg - t_appinit) / 1000));
     {
         int raw_n = race_store_count();
         ESP_LOGI("hist", "history records=%d raw sessions=%d", g.nlog, raw_n);
@@ -130,6 +143,13 @@ void app_main(void) {
 #else
     if (netcfg_has_creds()) netcfg_start_ap();   /* auto-connect on later boots */
 #endif
+    ESP_LOGI("main", "hist+netcfg took %lld ms; heap before BLE: int_free=%u int_min=%u dma_free=%u dma_min=%u psram_free=%u",
+             (long long)((esp_timer_get_time() - t_netcfg) / 1000),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA),
+             (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
     btmap_set_enabled(g.set_bt != 0);             /* after WiFi reserves its memory */
     cloud_sync_init();
     discovery_start();

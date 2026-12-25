@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Bench console client for the RaceBrick debug firmware.
 
-Sends console commands over the UART and captures every framebuffer dump the
+Sends console commands over the ESP32-S3 USB Serial/JTAG port (/dev/cu.usbmodem*,
+auto-detected when --port is omitted) and captures every framebuffer dump the
 firmware emits ("SHOT <label> BEGIN <w> <h>" + raw RGB565 + "SHOT END") as PNG.
+UART0 belongs to the ML307C module and is not used for the console.
 
 Examples:
   dbgsnap.py --out /tmp/shots --cmd "shot"
@@ -10,6 +12,7 @@ Examples:
   dbgsnap.py --out /tmp/bench --cmd "benchall 1500"
 """
 import argparse
+import glob
 import os
 import sys
 import time
@@ -92,10 +95,20 @@ class Parser:
                 self.pos = nl + 1
 
 
+def detect_port():
+    """Find the ESP32-S3 USB Serial/JTAG CDC port (number changes on re-enumeration)."""
+    candidates = sorted(glob.glob("/dev/cu.usbmodem*"))
+    if not candidates:
+        candidates = sorted(glob.glob("/dev/ttyACM*"))
+    return candidates[0] if candidates else None
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--port", default="/dev/cu.wchusbserial10")
-    ap.add_argument("--baud", type=int, default=921600)
+    ap.add_argument("--port", default=None,
+                    help="serial port (default: auto-detect /dev/cu.usbmodem*)")
+    ap.add_argument("--baud", type=int, default=115200,
+                    help="placeholder baud (USB Serial/JTAG ignores it)")
     ap.add_argument("--out", default="/tmp/rb-shots")
     ap.add_argument("--idle", type=float, default=2.0,
                     help="seconds of silence that ends a command")
@@ -110,8 +123,15 @@ def main():
     ap.add_argument("--cmd", action="append", default=[])
     args = ap.parse_args()
 
+    port = args.port or detect_port()
+    if not port:
+        print("ERROR: no /dev/cu.usbmodem* port found; pass --port", file=sys.stderr)
+        return 1
+    if not args.port:
+        print("port: %s (auto)" % port, flush=True)
+
     os.makedirs(args.out, exist_ok=True)
-    ser = serial.Serial(args.port, args.baud, timeout=0.2)
+    ser = serial.Serial(port, args.baud, timeout=0.2)
     ser.dtr = False
     ser.rts = False
     parser = Parser(args.out, args.quiet)

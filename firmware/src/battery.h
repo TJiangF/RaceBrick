@@ -1,7 +1,8 @@
-/* Battery voltage sense.
+/* Battery voltage sense (RaceBrick 6.0).
  * VBAT_EN (GPIO47) is normally LOW; pulse HIGH to connect the divider, then
- * read VBAT_ADC (GPIO1, ADC1_CH0). The pin voltage is half the battery, so the
- * real battery voltage = measured * 2.
+ * read VBAT_ADC (GPIO2, ADC1_CH1, shared ADC1 unit via adc1.c). The pin
+ * voltage is half the battery (10k/10k divider), so the real battery voltage
+ * = measured * 2.
  */
 #pragma once
 

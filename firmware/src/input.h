@@ -4,14 +4,22 @@
  *   REPEAT  continuous repeat for Up/Down after LONG
  *   RELEASED physical release
  * Sources: real GPIO (BTN_ENABLE=1) or an external injector (autoplay demo).
+ *
+ * RaceBrick 6.0 hardware: HOME / PUSH / BACK buttons + ROTA/ROTB encoder.
+ * The input layer keeps the logical UP/DOWN/LEFT/RIGHT/PUSH/BACK events used
+ * by the UI and adds BTN_HOME for a plain HOME tap:
+ *   rotate          -> UP / DOWN EV_PRESS
+ *   HOME + rotate   -> LEFT / RIGHT EV_PRESS
+ *   PUSH / BACK     -> PUSH / BACK
+ *   HOME (no rotate)-> BTN_HOME EV_PRESS
  */
 #pragma once
 #include <stdbool.h>
 
 typedef enum {
-    BTN_UP = 0, BTN_DOWN, BTN_LEFT, BTN_RIGHT, BTN_PUSH, BTN_BACK,
+    BTN_UP = 0, BTN_DOWN, BTN_LEFT, BTN_RIGHT, BTN_PUSH, BTN_BACK, BTN_HOME,
     BTN_OK = BTN_PUSH,                 /* legacy alias used by the web demo */
-    BTN_COUNT = 6
+    BTN_COUNT = 7
 } btn_id_t;
 typedef enum { EV_PRESS, EV_LONG, EV_REPEAT, EV_RELEASED, EV_DOUBLE } ev_type_t;
 
@@ -21,11 +29,12 @@ typedef struct {
     float     t;
 } event_t;
 
-/* Raw joystick/encoder state for the settings debug page. PUSH is the common
- * contact and is low for center + every direction. Encoder A/B are active-low
- * contact states; enc_count is the accumulated quadrature count. */
+/* Raw button/encoder state for the settings BTN DEBUG page (6.0 layout).
+ * All button flags are true when pressed (active-low contact pulled low).
+ * enc_a/enc_b are active-low encoder contact states; enc_count is the
+ * accumulated quadrature edge count. */
 typedef struct {
-    bool push, up, down, left, right, back;
+    bool push, back, home;
     bool enc_a, enc_b;
     int  enc_count;
 } btn_debug_t;
@@ -39,5 +48,7 @@ bool input_pop(event_t *out);
 bool input_is_down(btn_id_t b);
 float input_held_ms(btn_id_t b);
 void input_debug(btn_debug_t *out);
-int input_take_encoder_delta(void);
+/* Encoder edges -> logical step: +1 = DOWN/RIGHT, -1 = UP/LEFT, 0 = none. */
+int  input_enc_dir_from_edges(int edges);
+int  input_take_encoder_delta(void);
 void input_reset_encoder(void);

@@ -1,5 +1,11 @@
+# Console goes to the ESP32-S3 native USB Serial/JTAG (GPIO19/20); UART0
+# (GPIO43/44) belongs to the ML307C 4G module. No UART console / secondary.
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+# CONFIG_ESP_CONSOLE_UART_DEFAULT is not set
+CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
+
 # Production: keep the serial console quiet so logging (including GPS/BLE and
-# other high-rate paths) does not consume CPU/UART time. Panics and backtraces
+# other high-rate paths) does not consume CPU/USB time. Panics and backtraces
 # still use the panic handler.
 CONFIG_LOG_DEFAULT_LEVEL_NONE=y
 CONFIG_LOG_MAXIMUM_EQUALS_DEFAULT=y
@@ -31,6 +37,11 @@ CONFIG_UART_ISR_IN_IRAM=y
 CONFIG_ADC_ONESHOT_CTRL_FUNC_IN_IRAM=y
 # Keep small heap allocations in internal RAM (peripheral driver state).
 CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=4096
+# Enlarge the dedicated internal/DMA pool (default 32 KiB) so WiFi, drivers and
+# the BLE controller (4 KiB DMA blocks at init) do not compete with normal
+# mallocs. Used together with BT_CTRL_RUN_IN_FLASH_ONLY; without it the BLE
+# controller hits "BLE_INIT: Malloc failed" (emi.c assert 0x1000) and reboots.
+CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=65536
 # Driver ISRs in IRAM: with octal PSRAM the flash cache is sometimes off, and
 # flash-resident ISRs then hang/reset.
 CONFIG_I2C_ISR_IRAM_SAFE=y
@@ -59,6 +70,11 @@ CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU=517
 CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE=4096
 CONFIG_BT_CTRL_BLE_MAX_ACT=2
 CONFIG_BT_CTRL_BLE_MAX_ACT_EFF=2
+# Internal SRAM is tight (app BSS + WiFi + PSRAM framebuffer support). Keep the
+# BLE controller code in flash instead of ROM/IRAM; this frees >20 KiB of
+# internal RAM so the controller's runtime DMA allocations at init succeed
+# (otherwise: "BLE_INIT: Malloc failed", emi.c assert 0x1000, reboot loop).
+CONFIG_BT_CTRL_RUN_IN_FLASH_ONLY=y
 
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
 

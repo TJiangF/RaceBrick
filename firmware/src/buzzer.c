@@ -15,27 +15,33 @@
 #define BEE_IDLE_HZ 40000
 #define BEE_DUTY_50 512
 
-/* NS8002 SD pin: high = shutdown, low = amplifier on. Keep it off whenever
- * no tone is playing so the speaker stays silent and the amp draws ~1 uA.
- * s_mute_idle_level is flippable from the bench console in case the board
- * inverts the line. */
+/* NS8002 SD pin (legacy 4.0): high = shutdown, low = amplifier on. On the
+ * 6.0 board SD is tied to GND (amp always enabled) and PIN_MUTE is -1, so the
+ * mute GPIO is skipped; the idle ultrasonic PWM keeps the speaker silent.
+ * s_mute_idle_level is still kept as a logical value for the bench console. */
 static int s_mute_idle_level = 1;
 
 static void amp_enable(bool on) {
+#if PIN_MUTE >= 0
     int idle = s_mute_idle_level;
     int active = idle ? 0 : 1;
     gpio_set_level(PIN_MUTE, on ? active : idle);
+#else
+    (void)on;
+#endif
 }
 
 void buzzer_set_mute_idle(int level) { s_mute_idle_level = level ? 1 : 0; }
 int  buzzer_mute_idle(void) { return s_mute_idle_level; }
 
 void buzzer_init(void) {
+#if PIN_MUTE >= 0
     gpio_config_t io = {
         .pin_bit_mask = 1ULL << PIN_MUTE,
         .mode = GPIO_MODE_INPUT_OUTPUT,   /* input buffer on: level can be read back */
     };
     gpio_config(&io);
+#endif
     amp_enable(false);
 
     ledc_timer_config_t t = {

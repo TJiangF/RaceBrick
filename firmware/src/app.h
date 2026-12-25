@@ -100,6 +100,7 @@ typedef struct {
     /* ---- per-screen scratch ---- */
     int sel, cursor, entered;
     int set_brightness, set_ledcolor, set_ledbright; bool set_wifi, set_bt;
+    int set_rfant;             /* RF antenna: 0 = internal, 1 = external (NVS rfant) */
     bool set_edit; int set_edit_old;   /* Settings value editing (left/right) */
     int set_sound_vol; bool set_snd_confirm, set_snd_calib, set_snd_fix;
     int gps_rate_hz;           /* GPS output rate: 1 / 5 / 10 / 25 Hz */

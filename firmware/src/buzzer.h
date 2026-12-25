@@ -1,4 +1,6 @@
-/* Passive buzzer on GPIO21 (PIN_BEE) on the new PCB. PWM frequency = pitch, duty = loudness.
+/* Passive buzzer / NS8002 amp input on GPIO42 (PIN_BEE, 6.0 SOUND net).
+ * PWM frequency = pitch, 50 % duty carrier (gain is fixed by hardware).
+ * On 6.0 the NS8002 SD pin is tied to GND (no MCU mute, PIN_MUTE = -1).
  * A tiny non-blocking sequencer plays short melodies; call buzzer_update()
  * every iteration of the main loop. */
 #pragma once
