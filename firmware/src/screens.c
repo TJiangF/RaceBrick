@@ -3286,10 +3286,27 @@ static bool imu_win_is_stable(void) {
             if (fabsf(dg) > pg) pg = fabsf(dg);
         }
     }
-    /* The replacement MPU6050 is healthy again, so require gravity near 1 g
-     * as well as low variance. app_apply_imu_reference still normalizes it. */
+    /* 6.0 board reports a rest gravity magnitude of ~1.242 g (sensor offset /
+     * scale differs from nominal 1.0 g), so compare against the boot reference
+     * magnitude recorded in app_init (g.i_ox/i_oy/i_oz) instead of a fixed 1 g.
+     * Low variance / peak / gyro checks still reject real motion. */
     float amag = sqrtf(ma[0] * ma[0] + ma[1] * ma[1] + ma[2] * ma[2]);
-    if (fabsf(amag - 1.0f) > IMU_STABLE_GRAVITY) return false;
+    float ref_mag = sqrtf(g.i_ox * g.i_ox + g.i_oy * g.i_oy + g.i_oz * g.i_oz);
+    float expect = ref_mag;
+    float tol = IMU_STABLE_GRAVITY;
+    if (!(ref_mag > 0.5f && ref_mag < 3.0f)) {   /* no valid boot reference */
+        expect = 1.0f;
+        tol = 0.30f;
+    }
+    if (fabsf(amag - expect) > tol) {
+        static int64_t last_grav_warn;
+        int64_t now = esp_timer_get_time();
+        if (now - last_grav_warn > 2000000) {
+            last_grav_warn = now;
+            ESP_LOGW("imu", "not still: |a|=%.3f ref=%.3f tol=%.2f", amag, expect, tol);
+        }
+        return false;
+    }
     if (pa > IMU_STABLE_PEAK_A || pg > IMU_STABLE_PEAK_G) return false;
     for (int k = 0; k < 3; k++) {
         if (sqrtf(va[k] / (float)s_imu_win_n) > IMU_STABLE_TILT) return false;

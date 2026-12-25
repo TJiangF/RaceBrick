@@ -63,17 +63,33 @@ bool mpu6050_init(void) {
 
 bool mpu6050_present(void) { return s_ok; }
 
-bool mpu6050_read(float *ax, float *ay, float *az, float *gx, float *gy, float *gz, float *temp_c) {
+bool mpu6050_read_raw_counts(int16_t *rax, int16_t *ray, int16_t *raz,
+                             int16_t *rgx, int16_t *rgy, int16_t *rgz,
+                             int16_t *rtemp) {
     if (!s_ok) return false;
     uint8_t b[14];
     if (!rd(0x3B, b, 14)) return false;
-    int16_t rax = (int16_t)((b[0] << 8) | b[1]);
-    int16_t ray = (int16_t)((b[2] << 8) | b[3]);
-    int16_t raz = (int16_t)((b[4] << 8) | b[5]);
-    int16_t rt  = (int16_t)((b[6] << 8) | b[7]);
-    int16_t rgx = (int16_t)((b[8] << 8) | b[9]);
-    int16_t rgy = (int16_t)((b[10] << 8) | b[11]);
-    int16_t rgz = (int16_t)((b[12] << 8) | b[13]);
+    if (rax) *rax = (int16_t)((b[0] << 8) | b[1]);
+    if (ray) *ray = (int16_t)((b[2] << 8) | b[3]);
+    if (raz) *raz = (int16_t)((b[4] << 8) | b[5]);
+    if (rtemp) *rtemp = (int16_t)((b[6] << 8) | b[7]);
+    if (rgx) *rgx = (int16_t)((b[8] << 8) | b[9]);
+    if (rgy) *rgy = (int16_t)((b[10] << 8) | b[11]);
+    if (rgz) *rgz = (int16_t)((b[12] << 8) | b[13]);
+    return true;
+}
+
+bool mpu6050_get_accel_config(uint8_t *val) {
+    return val && s_ok && rd(0x1C, val, 1);
+}
+
+bool mpu6050_get_gyro_config(uint8_t *val) {
+    return val && s_ok && rd(0x1B, val, 1);
+}
+
+bool mpu6050_read(float *ax, float *ay, float *az, float *gx, float *gy, float *gz, float *temp_c) {
+    int16_t rax, ray, raz, rt, rgx, rgy, rgz;
+    if (!mpu6050_read_raw_counts(&rax, &ray, &raz, &rgx, &rgy, &rgz, &rt)) return false;
     float axf = rax / 16384.0f, ayf = ray / 16384.0f, azf = raz / 16384.0f;
     float gxf = rgx / 131.0f,   gyf = rgy / 131.0f,   gzf = rgz / 131.0f;
 #if IMU_SWAP_XY

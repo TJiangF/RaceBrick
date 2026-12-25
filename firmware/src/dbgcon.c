@@ -14,6 +14,7 @@ typedef int dbgcon_unused_t;
 #include "rowsim.h"
 #include "input.h"
 #include "gps.h"
+#include "mpu6050.h"
 #include "race_store.h"
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
@@ -39,6 +40,7 @@ typedef int dbgcon_unused_t;
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 
 #define DBG_LINE 160
 
@@ -71,7 +73,7 @@ static const struct { const char *name; scid_t id; } SCREENS[] = {
 static void cmd_help(void) {
     printf("cmds (USB Serial/JTAG): help | key <up|down|left|right|push|back|home> | hold <btn> <ms>\n"
            "      goto <home|sports|rowing|train|records|detail|race|mode|newtrack|settings|gps|imu|flash|perf|history>\n"
-           "      row | store | recdump <idx> | heap | sys | shot | theme <0|1>\n"
+           "      row | store | recdump <idx> | heap | sys | imu | shot | theme <0|1>\n"
            "      tour [dwell_ms] | bench <screen> [ms] | benchall [ms] | perf | fake [laps]\n"
            "      laplog | savelog | logdump | logdel <idx>\n"
            "      sdretry | sdprobe | nandprobe | sdtest | beep [hz] [ms] | song | voice [gain] | amp | mute <0|1>\n"
@@ -375,8 +377,54 @@ static void cmd_sys(void) {
     printf("    gps fix=%d sats=%d hdop=%.1f speed=%.1f lat=%.6f lon=%.6f seq=%u\n",
            gp->fix_type, gp->sats_used, (double)gp->hdop, (double)gp->speed_kmh,
            gp->lat, gp->lon, (unsigned)gp->fix_seq);
-    printf("    imu_ok=%d frame_ok=%d boot_ref=(%.3f,%.3f,%.3f)\n",
-           g.imu_ok, g.i_frame_ok, (double)g.i_ox, (double)g.i_oy, (double)g.i_oz);
+    float ref_mag = sqrtf(g.i_ox * g.i_ox + g.i_oy * g.i_oy + g.i_oz * g.i_oz);
+    printf("    imu_ok=%d frame_ok=%d boot_ref=(%.3f,%.3f,%.3f) ref_mag=%.3f\n",
+           g.imu_ok, g.i_frame_ok, (double)g.i_ox, (double)g.i_oy, (double)g.i_oz,
+           (double)ref_mag);
+    printf("    imu_phase=%d stable=%d progress=%.0f/%.0f ns=%d\n",
+           g.imu_phase, g.imu_stable, (double)g.imu_progress, (double)IMU_CALIB_MS,
+           g.imu_ns);
+}
+
+static void cmd_imu(void) {
+    if (!mpu6050_present()) { printf("IMU not present\n"); return; }
+    float sax = 0, say = 0, saz = 0, sgx = 0, sgy = 0, sgz = 0, tp = 0;
+    int n = 0;
+    for (int i = 0; i < 8; i++) {
+        float ax, ay, az, gx, gy, gz, t;
+        if (mpu6050_read(&ax, &ay, &az, &gx, &gy, &gz, &t)) {
+            sax += ax; say += ay; saz += az;
+            sgx += gx; sgy += gy; sgz += gz; tp = t; n++;
+        }
+    }
+    int16_t rax = 0, ray = 0, raz = 0, rgx = 0, rgy = 0, rgz = 0, rt = 0;
+    mpu6050_read_raw_counts(&rax, &ray, &raz, &rgx, &rgy, &rgz, &rt);
+    uint8_t acfg = 0, gcfg = 0;
+    bool aok = mpu6050_get_accel_config(&acfg);
+    bool gok = mpu6050_get_gyro_config(&gcfg);
+    if (!n) { printf("IMU read failed\n"); return; }
+    float ax = sax / n, ay = say / n, az = saz / n;
+    float gx = sgx / n, gy = sgy / n, gz = sgz / n;
+    float amag = sqrtf(ax * ax + ay * ay + az * az);
+    float gmag = sqrtf(gx * gx + gy * gy + gz * gz);
+    static const int arange[] = {2, 4, 8, 16};
+    static const int grange[] = {250, 500, 1000, 2000};
+    int afs = (acfg >> 3) & 3, gfs = (gcfg >> 3) & 3;
+    float ref_mag = sqrtf(g.i_ox * g.i_ox + g.i_oy * g.i_oy + g.i_oz * g.i_oz);
+    printf("IMU present=1 ok=%d frame_ok=%d phase=%d stable=%d progress=%.0f/%.0f ns=%d\n",
+           g.imu_ok, g.i_frame_ok, g.imu_phase, g.imu_stable,
+           (double)g.imu_progress, (double)IMU_CALIB_MS, g.imu_ns);
+    printf("    raw a=(%d,%d,%d) g=(%d,%d,%d) temp=%.2fC\n",
+           rax, ray, raz, rgx, rgy, rgz, (double)tp);
+    printf("    avg%d accel=(%.3f,%.3f,%.3f)g |a|=%.3f gyro=(%.1f,%.1f,%.1f)dps |g|=%.2f\n",
+           n, (double)ax, (double)ay, (double)az, (double)amag,
+           (double)gx, (double)gy, (double)gz, (double)gmag);
+    printf("    cfg accel=0x%02X (%s +/-%dg) gyro=0x%02X (%s +/-%ddps)\n",
+           acfg, aok ? "ok" : "ERR", arange[afs],
+           gcfg, gok ? "ok" : "ERR", grange[gfs]);
+    printf("    boot_ref=(%.3f,%.3f,%.3f) ref_mag=%.3f i_ax=%.3f i_gmax=%.3f\n",
+           (double)g.i_ox, (double)g.i_oy, (double)g.i_oz, (double)ref_mag,
+           (double)g.i_ax, (double)g.i_gmax);
 }
 
 static void dispatch(char *cmd) {
@@ -701,6 +749,7 @@ static void dispatch(char *cmd) {
         return;
     }
     if (!strcmp(cmd, "sys")) { cmd_sys(); return; }
+    if (!strcmp(cmd, "imu")) { cmd_imu(); return; }
     if (!strcmp(cmd, "simrow")) {
         char *a = strtok(NULL, " \t");
         if (a && !strcmp(a, "off")) { rowing_sim_enable(false, 0, 0, 0); printf("simrow off\n"); return; }
