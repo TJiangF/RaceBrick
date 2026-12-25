@@ -329,12 +329,13 @@ void app_update(float dt) {
  * The LED effects live on the real WS2812 strip (ledfx_update), and the
  * per-page status is a compact overlay for screens that need it. */
 static void render_status_overlay(void) {
-    if (!g.status[0] || g.cur == SC_NAV || g.cur == SC_PHONE || g.cur == SC_MEDIA) return;
+    if (!g.status[0] || g.cur == SC_NAV || g.cur == SC_PHONE || g.cur == SC_MEDIA ||
+        g.cur == SC_ROWING_TRAIN) return;
     int w = gfx_text_w(g.status, 0) + 10;
-    if (w > LCD_W - 8) w = LCD_W - 8;
-    int x = 4, y = LCD_H - 14;
-    gfx_pxbox(x, y, w, 13, PAL.line, 1, PAL.statusbg);
-    gfx_text(x + 5, y + 3, g.status, g.statusColor, 0);
+    if (w > UI_W - 8) w = UI_W - 8;
+    int x = 4, y = UI_H - 18;
+    gfx_pxbox(x, y, w, 17, PAL.line, 1, PAL.statusbg);
+    gfx_text(x + 5, y + 2, g.status, g.statusColor, 0);
 }
 
 static void draw_multiline_center(int cx, int y, const char *s, uint16_t c, int scale, int lineH) {
@@ -648,9 +649,9 @@ static void render_battery(void) {
     if (mv <= 0) {
         const char *s = "WIFI";
         int w = gfx_text_w(s, 0) + 6;
-        int x = LCD_W - 4 - w;
-        gfx_pxbox(x, y, w, 12, PAL.line, 1, PAL.panel);
-        gfx_text(x + 3, y + 3, s, wc, 0);
+        int x = UI_W - 4 - w;
+        gfx_pxbox(x, y, w, 16, PAL.line, 1, PAL.panel);
+        gfx_text(x + 3, y + 2, s, wc, 0);
         return;
     }
 
@@ -661,44 +662,45 @@ static void render_battery(void) {
     if (pct > 100) pct = 100;
     snprintf(s, sizeof s, "%sV %d%%", v, pct);
     int tw = gfx_text_w(s, 0);
-    int w = tw + 14;
-    int x = LCD_W - 4 - w;
-    gfx_pxbox(x, y, w, 12, PAL.line, 1, PAL.panel);
-    gfx_vline(x + 4, y + 7, 3, wc);
-    gfx_vline(x + 6, y + 5, 5, wc);
-    gfx_vline(x + 8, y + 3, 7, wc);
+    int w = tw + 16;
+    int x = UI_W - 4 - w;
+    gfx_pxbox(x, y, w, 16, PAL.line, 1, PAL.panel);
+    gfx_vline(x + 4, y + 10, 4, wc);
+    gfx_vline(x + 7, y + 8, 6, wc);
+    gfx_vline(x + 10, y + 6, 8, wc);
     uint16_t c = mv < 3400 ? PAL.red : (mv < 3600 ? PAL.orange : PAL.green);
-    gfx_text(x + 11, y + 3, s, c, 0);
+    gfx_text(x + 14, y + 2, s, c, 0);
 }
 
 int app_perf_clear_ms, app_perf_screens_ms, app_perf_chrome_ms;
 
 static void render_toast(void) {
     if (g.toastT <= 0 || !g.toastMsg[0]) return;
-    int w = gfx_text_w(g.toastMsg, 1) + 16;
-    if (w > LCD_W - 20) w = LCD_W - 20;
-    int x = (LCD_W - w) / 2;
-    int h = 18, y = LCD_H - h - 24;
+    int w = gfx_text_w(g.toastMsg, 1) + 18;
+    if (w > UI_W - 20) w = UI_W - 20;
+    int x = (UI_W - w) / 2;
+    /* Temporarily replaces the bottom status pill area so it never covers
+     * list rows, confirm buttons or page hints. */
+    int h = 16, y = UI_H - 18;
     gfx_pxbox(x, y, w, h, PAL.cyan, 1, PAL.surface);
-    gfx_text_center(LCD_W / 2, y + 6, g.toastMsg, PAL.white, 1);
+    gfx_text_center(UI_W / 2, y + 2, g.toastMsg, PAL.white, 1);
 }
 
 static void render_overlay(void) {
-    gfx_reset_view();
-    gfx_dim(0, CONTENT_Y, LCD_W, CONTENT_H, PAL.devicebg);
-    int w = 300, h = 128;
-    int x = (LCD_W - w) / 2, y = CONTENT_Y + (CONTENT_H - h) / 2;
+    gfx_dim(0, CONTENT_Y, UI_W, CONTENT_H, PAL.devicebg);
+    int w = UI_W - 40, h = 140;
+    int x = (UI_W - w) / 2, y = CONTENT_Y + (CONTENT_H - h) / 2;
     gfx_pxbox(x, y, w, h, PAL.cyan, 1, PAL.panel);
-    draw_multiline_center(LCD_W / 2, y + 20, g.confirm_text, PAL.white, 1, 14);
-    int bw = 110, bh = 30, by = y + h - bh - 14;
-    int bx1 = LCD_W / 2 - bw - 8, bx2 = LCD_W / 2 + 8;
+    draw_multiline_center(UI_W / 2, y + 18, g.confirm_text, PAL.white, 1, 16);
+    int bw = 110, bh = 30, by = y + h - bh - 22;
+    int bx1 = UI_W / 2 - bw - 8, bx2 = UI_W / 2 + 8;
     uint16_t b1 = (g.confirm_sel == 0) ? PAL.cyan : PAL.line;
     uint16_t b2 = (g.confirm_sel == 1) ? PAL.cyan : PAL.line;
     gfx_pxbox(bx1, by, bw, bh, b1, 1, (g.confirm_sel == 0) ? PAL.seltint : PAL.panel);
     gfx_pxbox(bx2, by, bw, bh, b2, 1, (g.confirm_sel == 1) ? PAL.seltint : PAL.panel);
-    gfx_text_center(bx1 + bw / 2, by + (bh - 7) / 2, g.confirm_yes, (g.confirm_sel == 0) ? PAL.cyan : PAL.dim, 1);
-    gfx_text_center(bx2 + bw / 2, by + (bh - 7) / 2, g.confirm_no, (g.confirm_sel == 1) ? PAL.cyan : PAL.dim, 1);
-    gfx_text_center(LCD_W / 2, y + h - 9, "ROTATE SELECT - PUSH OK - BACK NO", PAL.dim, 0);
+    gfx_text_center(bx1 + bw / 2, by + (bh - 11) / 2, g.confirm_yes, (g.confirm_sel == 0) ? PAL.cyan : PAL.dim, 1);
+    gfx_text_center(bx2 + bw / 2, by + (bh - 11) / 2, g.confirm_no, (g.confirm_sel == 1) ? PAL.cyan : PAL.dim, 1);
+    gfx_text_center(UI_W / 2, y + h - 14, "ROTATE SELECT - PUSH OK - BACK NO", PAL.dim, 0);
 }
 
 void app_render(void) {
@@ -713,8 +715,8 @@ void app_render(void) {
 
         int64_t t1 = esp_timer_get_time();
         gfx_set_offset(0, CONTENT_Y);
-        gfx_set_scale(1.0f);
-        gfx_set_clip(0, CONTENT_Y, LCD_W, CONTENT_H);
+        gfx_set_scale(UI_SCALE);
+        gfx_set_clip(0, CONTENT_Y, UI_W, CONTENT_H);
         screens_render();
 
         if (g.overlay_active) render_overlay();
@@ -724,16 +726,22 @@ void app_render(void) {
         app_perf_screens_ms = 0;
         if (g.overlay_active) {
             gfx_reset_view();
+            gfx_set_scale(UI_SCALE);
+            gfx_set_offset(0, CONTENT_Y);
+            gfx_set_clip(0, CONTENT_Y, UI_W, CONTENT_H);
             render_overlay();
         }
     }
 
     int64_t t2 = esp_timer_get_time();
     gfx_reset_view();
+    gfx_set_scale(UI_SCALE);
+    gfx_set_offset(0, CONTENT_Y);
+    gfx_set_clip(0, CONTENT_Y, UI_W, CONTENT_H);
     screens_chrome();
     if (netcfg_transfer_active()) {
         const int bw = 220, bh = 46;
-        int bx = (LCD_W - bw) / 2, by = (LCD_H - bh) / 2;
+        int bx = (UI_W - bw) / 2, by = (UI_H - bh) / 2;
         gfx_pxbox(bx, by, bw, bh, PAL.yellow, 1, PAL.statusbg);
         gfx_text_center(bx + bw / 2, by + 10, "PHONE TRANSFER", PAL.yellow, 1);
         gfx_text_center(bx + bw / 2, by + 24, "PLEASE WAIT", PAL.white, 1);
@@ -744,6 +752,7 @@ void app_render(void) {
         render_battery();
     }
     render_toast();
+    gfx_reset_view();
     ledfx_update();
     app_perf_chrome_ms = (int)((esp_timer_get_time() - t2) / 1000);
     last_screen = g.cur;

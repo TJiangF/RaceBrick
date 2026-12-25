@@ -17,6 +17,13 @@ void gfx_pixel(int x, int y, uint16_t c);
 /* Copy a raw RGB565 image into the framebuffer (scale must be 1). */
 void gfx_blit(int x, int y, const uint16_t *src, int w, int h, int stride);
 void gfx_blit_indexed(int x, int y, const uint8_t *idx, const uint16_t *pal, int w, int h, int stride);
+/* Draw a sw x sh indexed image scaled into a logical dw x dh box (then through
+ * the active UI view transform), nearest-neighbour. Keeps logos crisp. */
+void gfx_blit_indexed_rect(int x, int y, const uint8_t *idx, const uint16_t *pal,
+                           int sw, int sh, int stride, int dw, int dh);
+/* Draw a RGB565 image scaled into a logical dw x dh box. */
+void gfx_blit_rect(int x, int y, const uint16_t *src, int sw, int sh, int stride,
+                   int dw, int dh);
 void gfx_fill(int x, int y, int w, int h, uint16_t c);
 void gfx_rect(int x, int y, int w, int h, uint16_t c);      /* 1px outline */
 void gfx_rect2(int x, int y, int w, int h, int t, uint16_t c);

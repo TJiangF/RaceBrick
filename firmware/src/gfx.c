@@ -22,6 +22,15 @@ static float s_scale = 1.0f;
 static int s_f1 = 0;
 static bool s_in_i18n = false;
 
+/* On the 480x320 panel the logical canvas is 360x240: bump the smallest
+ * (scale 0) fine-print one step so it stays readable after scaling. */
+static inline int eff_font_scale(int scale) {
+#if UI_W > 320
+    if (scale <= 0) return 1;
+#endif
+    return scale;
+}
+
 static bool has_utf8(const char *s) {
     if (!s) return false;
     for (; *s; s++) if ((unsigned char)*s >= 0x80) return true;
@@ -101,11 +110,15 @@ void gfx_reset_view(void) {
 }
 void gfx_set_offset(int dx, int dy) { s_dx = dx; s_dy = dy; }
 void gfx_set_scale(float s) { s_scale = s > 0.01f ? s : 1.0f; }
+static inline int vx(int x) { return (int)lroundf((float)x * s_scale) + s_dx; }
+static inline int vy(int y) { return (int)lroundf((float)y * s_scale) + s_dy; }
+/* clip rect is specified in the active logical coordinate space */
 void gfx_set_clip(int x, int y, int w, int h) {
-    s_cx0 = x < 0 ? 0 : x;
-    s_cy0 = y < 0 ? 0 : y;
-    s_cx1 = x + w; if (s_cx1 > LCD_W) s_cx1 = LCD_W;
-    s_cy1 = y + h; if (s_cy1 > LCD_H) s_cy1 = LCD_H;
+    int x0 = vx(x), y0 = vy(y), x1 = vx(x + w), y1 = vy(y + h);
+    s_cx0 = x0 < 0 ? 0 : x0;
+    s_cy0 = y0 < 0 ? 0 : y0;
+    s_cx1 = x1 > LCD_W ? LCD_W : x1;
+    s_cy1 = y1 > LCD_H ? LCD_H : y1;
 }
 
 static bool     s_clear_pending;
@@ -146,6 +159,27 @@ static void gfx_dbg_watch(const char *fn, int x, int y, int w, int h, uint16_t c
 #define gfx_dbg_watch(fn, x, y, w, h, c) ((void)0)
 #endif
 
+/* One logical pixel covers the physical block whose edges are ceil(x*scale):
+ * contiguous, no skipped columns (unlike rounding each pixel independently),
+ * so scaled bitmap fonts keep unbroken strokes. */
+static inline void blit_logical_px(int x, int y, uint16_t c) {
+    int x0 = (int)ceilf((float)x * s_scale) + s_dx;
+    int y0 = (int)ceilf((float)y * s_scale) + s_dy;
+    int x1 = (int)ceilf((float)(x + 1) * s_scale) + s_dx;
+    int y1 = (int)ceilf((float)(y + 1) * s_scale) + s_dy;
+    if (x1 <= x0) x1 = x0 + 1;
+    if (y1 <= y0) y1 = y0 + 1;
+    if (x0 < s_cx0) x0 = s_cx0;
+    if (y0 < s_cy0) y0 = s_cy0;
+    if (x1 > s_cx1) x1 = s_cx1;
+    if (y1 > s_cy1) y1 = s_cy1;
+    if (x1 <= x0 || y1 <= y0) return;
+    for (int yy = y0; yy < y1; yy++) {
+        uint16_t *row = &s_fb[(size_t)yy * LCD_W];
+        for (int xx = x0; xx < x1; xx++) row[xx] = c;
+    }
+}
+
 void gfx_pixel(int x, int y, uint16_t c) {
     flush_clear();
 #if defined(ROW_DEBUG)
@@ -155,65 +189,128 @@ void gfx_pixel(int x, int y, uint16_t c) {
             ESP_LOGW("gfxwatch", "pixel x=%d y=%d caller=%p", x, y, __builtin_return_address(0));
     }
 #endif
-    x = (int)lroundf(x * s_scale) + s_dx;
-    y = (int)lroundf((y + s_dy) * s_scale);
-    if (x < s_cx0 || x >= s_cx1 || y < s_cy0 || y >= s_cy1) return;
-    s_fb[y * LCD_W + x] = c;
+    blit_logical_px(x, y, c);
 }
 
-/* Chinese glyphs are already sized per style (16px for F1 titles/lyrics,
- * 12px otherwise); do not apply the numeric UI scale or text overlaps its
- * neighbour and appears clipped/hollow. */
+/* Chinese glyph pixels follow the same view transform as all other UI. */
 static void gfx_pixel_raw(int x, int y, uint16_t c) {
     flush_clear();
-    if (x < s_cx0 || x >= s_cx1 || y < s_cy0 || y >= s_cy1) return;
-    s_fb[y * LCD_W + x] = c;
+    blit_logical_px(x, y, c);
+}
+
+/* Scaled blit: source sw x sh into logical destination box (dw x dh), then
+ * through the active view transform to the physical framebuffer. */
+void gfx_blit_rect(int x, int y, const uint16_t *src, int sw, int sh, int stride,
+                   int dw, int dh) {
+    if (!src || sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return;
+    flush_clear();
+#if defined(ROW_DEBUG)
+    if ((int64_t)sw * sh > 2000)
+        ESP_LOGW("gfxwatch", "blit x=%d y=%d w=%d h=%d stride=%d src=%p c0=%04x caller=%p",
+                 x, y, dw, dh, stride, (const void *)src, src[0],
+                 __builtin_return_address(0));
+#endif
+    if (s_scale == 1.0f && sw == dw && sh == dh) {
+        for (int r = 0; r < sh; r++) {
+            int dy = vy(y + r);
+            if (dy < s_cy0 || dy >= s_cy1) continue;
+            int sx = vx(x);
+            int x0 = sx, x1 = sx + sw;
+            if (x0 < s_cx0) x0 = s_cx0;
+            if (x1 > s_cx1) x1 = s_cx1;
+            if (x1 <= x0) continue;
+            const uint16_t *s = src + (size_t)r * stride + (x0 - sx);
+            memcpy(&s_fb[(size_t)dy * LCD_W + x0], s, (size_t)(x1 - x0) * sizeof(uint16_t));
+        }
+        return;
+    }
+    int dx0 = vx(x), dy0 = vy(y);
+    int dx1 = vx(x + dw), dy1 = vy(y + dh);
+    int pw = dx1 - dx0, ph = dy1 - dy0;
+    if (pw <= 0 || ph <= 0) return;
+    int cx0 = dx0 < s_cx0 ? s_cx0 : dx0;
+    int cy0 = dy0 < s_cy0 ? s_cy0 : dy0;
+    int cx1 = dx1 > s_cx1 ? s_cx1 : dx1;
+    int cy1 = dy1 > s_cy1 ? s_cy1 : dy1;
+    if (cx1 <= cx0 || cy1 <= cy0) return;
+    int sx_base = (cx0 - dx0) * sw / pw;
+    for (int yy = cy0; yy < cy1; yy++) {
+        int sy = (yy - dy0) * sh / ph;
+        if (sy >= sh) sy = sh - 1;
+        const uint16_t *srow = src + (size_t)sy * stride;
+        uint16_t *drow = s_fb + (size_t)yy * LCD_W;
+        int rel = cx0 - dx0;
+        int sx = rel * sw / pw;
+        int acc = rel * sw - sx * pw;
+        for (int xx = cx0; xx < cx1; xx++) {
+            drow[xx] = srow[sx];
+            acc += sw;
+            while (acc >= pw && sx < sw - 1) { acc -= pw; sx++; }
+        }
+    }
+    (void)sx_base;
 }
 
 void gfx_blit(int x, int y, const uint16_t *src, int w, int h, int stride) {
+    gfx_blit_rect(x, y, src, w, h, stride, w, h);
+}
+
+void gfx_blit_indexed_rect(int x, int y, const uint8_t *idx, const uint16_t *pal,
+                           int sw, int sh, int stride, int dw, int dh) {
+    if (!idx || !pal || sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return;
     flush_clear();
 #if defined(ROW_DEBUG)
-    if ((int64_t)w * h > 2000)
-        ESP_LOGW("gfxwatch", "blit x=%d y=%d w=%d h=%d stride=%d src=%p c0=%04x caller=%p",
-                 x, y, w, h, stride, (const void *)src, src ? src[0] : 0,
-                 __builtin_return_address(0));
+    if ((int64_t)sw * sh > 2000)
+        ESP_LOGW("gfxwatch", "blitidx x=%d y=%d w=%d h=%d stride=%d src=%p caller=%p",
+                 x, y, dw, dh, stride, (const void *)idx, __builtin_return_address(0));
 #endif
-    for (int r = 0; r < h; r++) {
-        int dy = y + r + s_dy;
-        if (dy < s_cy0 || dy >= s_cy1) continue;
-        int sx = x + s_dx;
-        int x0 = sx, x1 = sx + w;
-        if (x0 < s_cx0) x0 = s_cx0;
-        if (x1 > s_cx1) x1 = s_cx1;
-        if (x1 <= x0) continue;
-        const uint16_t *s = src + (size_t)r * stride + (x0 - sx);
-        memcpy(&s_fb[(size_t)dy * LCD_W + x0], s, (size_t)(x1 - x0) * sizeof(uint16_t));
+    if (s_scale == 1.0f && sw == dw && sh == dh) {
+        for (int r = 0; r < sh; r++) {
+            int dy = vy(y + r);
+            if (dy < s_cy0 || dy >= s_cy1) continue;
+            const uint8_t *src = idx + (size_t)r * stride;
+            int sx = vx(x);
+            int x0 = sx, x1 = sx + sw;
+            if (x0 < s_cx0) x0 = s_cx0;
+            if (x1 > s_cx1) x1 = s_cx1;
+            if (x1 <= x0) continue;
+            uint16_t *dst = s_fb + (size_t)dy * LCD_W + x0;
+            for (int xx = x0; xx < x1; xx++) {
+                uint8_t v = src[xx - sx];
+                if (v) dst[xx - x0] = pal[v];
+            }
+        }
+        return;
+    }
+    int dx0 = vx(x), dy0 = vy(y);
+    int dx1 = vx(x + dw), dy1 = vy(y + dh);
+    int pw = dx1 - dx0, ph = dy1 - dy0;
+    if (pw <= 0 || ph <= 0) return;
+    int cx0 = dx0 < s_cx0 ? s_cx0 : dx0;
+    int cy0 = dy0 < s_cy0 ? s_cy0 : dy0;
+    int cx1 = dx1 > s_cx1 ? s_cx1 : dx1;
+    int cy1 = dy1 > s_cy1 ? s_cy1 : dy1;
+    if (cx1 <= cx0 || cy1 <= cy0) return;
+    for (int yy = cy0; yy < cy1; yy++) {
+        int sy = (yy - dy0) * sh / ph;
+        if (sy >= sh) sy = sh - 1;
+        const uint8_t *srow = idx + (size_t)sy * stride;
+        uint16_t *drow = s_fb + (size_t)yy * LCD_W;
+        int rel = cx0 - dx0;
+        int sx = rel * sw / pw;
+        int acc = rel * sw - sx * pw;
+        for (int xx = cx0; xx < cx1; xx++) {
+            uint8_t v = srow[sx];
+            if (v) drow[xx] = pal[v];
+            acc += sw;
+            while (acc >= pw && sx < sw - 1) { acc -= pw; sx++; }
+        }
     }
 }
 
 void gfx_blit_indexed(int x, int y, const uint8_t *idx, const uint16_t *pal,
                       int w, int h, int stride) {
-    flush_clear();
-#if defined(ROW_DEBUG)
-    if ((int64_t)w * h > 2000)
-        ESP_LOGW("gfxwatch", "blitidx x=%d y=%d w=%d h=%d stride=%d src=%p caller=%p",
-                 x, y, w, h, stride, (const void *)idx, __builtin_return_address(0));
-#endif
-    for (int r = 0; r < h; r++) {
-        int dy = y + r + s_dy;
-        if (dy < s_cy0 || dy >= s_cy1) continue;
-        const uint8_t *src = idx + (size_t)r * stride;
-        int sx = x + s_dx;
-        int x0 = sx, x1 = sx + w;
-        if (x0 < s_cx0) x0 = s_cx0;
-        if (x1 > s_cx1) x1 = s_cx1;
-        if (x1 <= x0) continue;
-        uint16_t *dst = s_fb + (size_t)dy * LCD_W + x0;
-        for (int xx = x0; xx < x1; xx++) {
-            uint8_t v = src[xx - sx];
-            if (v) dst[xx - x0] = pal[v];
-        }
-    }
+    gfx_blit_indexed_rect(x, y, idx, pal, w, h, stride, w, h);
 }
 
 void gfx_fill(int x, int y, int w, int h, uint16_t c) {
@@ -379,6 +476,7 @@ static void glyph_metrics(int scale, int *W, int *H, int *adv) {
 }
 
 void gfx_text(int x, int y, const char *s, uint16_t c, int scale) {
+    scale = eff_font_scale(scale);
     if (!s_in_i18n) {
         const char *tr = i18n_tr(s);
         if (tr != s || has_utf8(s)) {
@@ -446,6 +544,7 @@ static int ext_px(int v, int from, int to) {
 }
 
 void gfx_text_ext(int x, int y, const char *s, uint16_t c, int scale, int extra_h) {
+    scale = eff_font_scale(scale);
     if (extra_h < 0) extra_h = 0;
     if (!s_in_i18n) {
         const char *tr = i18n_tr(s);
@@ -513,6 +612,7 @@ void gfx_text_ext(int x, int y, const char *s, uint16_t c, int scale, int extra_
 }
 
 int gfx_text_ext_w(const char *s, int scale, int extra_h) {
+    scale = eff_font_scale(scale);
     if (extra_h < 0) extra_h = 0;
     if (!s_in_i18n) {
         const char *tr = i18n_tr(s);
@@ -550,6 +650,7 @@ void gfx_text_ext_right(int rx, int y, const char *s, uint16_t c, int scale, int
 }
 
 int gfx_text_w(const char *s, int scale) {
+    scale = eff_font_scale(scale);
     if (!s_in_i18n) {
         const char *tr = i18n_tr(s);
         if (tr != s || has_utf8(s)) return gfx_text_i18n_w(tr != s ? tr : s, scale);
@@ -635,6 +736,7 @@ static cn_font_t cn_font_for(int scale) {
 }
 
 int gfx_text_i18n_w(const char *s, int scale) {
+    scale = eff_font_scale(scale);
     bool prev = s_in_i18n;
     s_in_i18n = true;
     int w = 0;
@@ -662,6 +764,7 @@ int gfx_text_i18n_w(const char *s, int scale) {
 }
 
 void gfx_text_i18n(int x, int y, const char *s, uint16_t c, int scale) {
+    scale = eff_font_scale(scale);
     bool prev = s_in_i18n;
     s_in_i18n = true;
     int cx = x;

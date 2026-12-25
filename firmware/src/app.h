@@ -303,6 +303,7 @@ void row_dbg_gps_fix(int fix);
 #endif
 /* 主页图标：0 = SPORTS（奖杯），1..3 = 现有 NAV / MEDIA / SET */
 void row_ui_draw_home_icon(int x, int y, int idx);
+void row_ui_draw_home_icon_rect(int x, int y, int idx, int dw, int dh);
 
 void screens_enter(scid_t id);
 void screens_handle(const event_t *ev);

@@ -33,9 +33,11 @@
 #include <math.h>
 #include <time.h>
 
-#define CW LCD_W
-#define CH CONTENT_H
+#define CW UI_W
+#define CH UI_H
 #define HINT_Y (CH - 30)
+/* Right edge for top-row text, clear of the app's battery/WiFi pill. */
+#define TOP_R (CW - (UI_W > 320 ? 108 : 76))
 #define ROW_HOLD_MS       1000.0f
 #define ROW_SAMPLE_US     100000LL      /* 10 Hz 落盘 */
 #define ROW_TRACK_MIN_M   2.0f          /* 轨迹点最小间距 */
@@ -46,8 +48,34 @@ static const char *TAG = "rowui";
 
 /* ---------- 本地 UI 基础件（与 screens.c 的同名件保持一致） ---------- */
 static bool f1_ui(void) { return g.ui_style != 0; }
-static void title_c(const char *s, int y) { gfx_text_center(CW / 2, y, s, PAL.white, 1); }
+static void title_c(const char *s, int y) {
+    gfx_text_center(CW / 2, y, s, PAL.white, UI_W > 320 ? 2 : 1);
+}
 static void hint_c(const char *s, int y) { gfx_text_center(CW / 2, y, s, PAL.dim, 1); }
+static void fit_text_width(char *out, int cap, const char *src, int max_w, int scale) {
+    if (!out || cap <= 0) return;
+    out[0] = 0;
+    if (!src) return;
+    int n = 0;
+    const char *p = src;
+    while (*p) {
+        int cl = 1;
+        unsigned char c = (unsigned char)*p;
+        if (c >= 0xF0) cl = 4;
+        else if (c >= 0xE0) cl = 3;
+        else if (c >= 0xC0) cl = 2;
+        if (n + cl >= cap) break;
+        char tmp[48];
+        memcpy(tmp, out, (size_t)n);
+        memcpy(tmp + n, p, (size_t)cl);
+        tmp[n + cl] = 0;
+        if (gfx_text_w(tmp, scale) > max_w) break;
+        memcpy(out + n, p, (size_t)cl);
+        n += cl;
+        out[n] = 0;
+        p += cl;
+    }
+}
 static void panel_box(int x, int y, int w, int h, bool sel) {
     gfx_pxbox(x, y, w, h, sel ? PAL.cyan : PAL.line, 1, sel ? PAL.seltint : PAL.panel);
 }
@@ -97,6 +125,8 @@ static void f1_panel(int x, int y, int w, int h, bool on, uint16_t accent) {
 }
 
 static void draw_sport_icon(int x, int y, int which);
+static void draw_sport_icon_rect(int x, int y, int which, int dw, int dh);
+static void draw_racing_icon_rect(int x, int y, int dw, int dh);
 
 /* 条目下方小字：浅色主题下 PAL.dim 几乎看不见，改成黑色；深色主题用高对比白 */
 static uint16_t row_sub_color(bool on) {
@@ -105,7 +135,21 @@ static uint16_t row_sub_color(bool on) {
 }
 
 /* 主页/菜单图标统一在这里绘制：数据只在本编译单元出现一次，
- * 避免 home_logos.h / f1_home_logos.h / sport_logos.h 被多个 .c 重复包含。 */
+ * 避免 home_logos.h / f1_home_logos.h / sport_logos.h 被多个 .c 重复包含。
+ * 保持原像素/矢量图稿，按目标逻辑尺寸最近邻缩放（480x320 再整体放大）。 */
+void row_ui_draw_home_icon_rect(int x, int y, int idx, int dw, int dh) {
+    if (idx < 0 || idx > 3) return;
+    if (idx == 0) { draw_sport_icon_rect(x, y, 0, dw, dh); return; }
+    if (f1_ui()) {
+        const f1_logo_t *l = &F1_HOME_LOGOS[idx];
+        gfx_blit_indexed_rect(x, y, l->idx, l->pal,
+                              F1_LOGO_SIZE, F1_LOGO_SIZE, F1_LOGO_SIZE, dw, dh);
+    } else {
+        const home_logo_t *l = &HOME_LOGOS[idx];
+        gfx_blit_indexed_rect(x, y, l->idx, l->pal, 64, 64, 64, dw, dh);
+    }
+}
+
 void row_ui_draw_home_icon(int x, int y, int idx) {
     if (idx < 0 || idx > 3) return;
     if (idx == 0) { draw_sport_icon(x, y, 0); return; }
@@ -119,6 +163,18 @@ void row_ui_draw_home_icon(int x, int y, int idx) {
 }
 
 /* 图标：0 = SPORTS, 1 = ROWING；Racing 沿用现有赛旗 */
+static void draw_sport_icon_rect(int x, int y, int which, int dw, int dh) {
+    if (dw <= 0 || dh <= 0) return;
+    if (f1_ui()) {
+        const sport_logo_t *l = &SPORT_F1_LOGOS[which];
+        gfx_blit_indexed_rect(x, y, l->idx, l->pal,
+                              SPORT_F1_SIZE, SPORT_F1_SIZE, SPORT_F1_SIZE, dw, dh);
+    } else {
+        const sport_logo_t *l = &SPORT_PX_LOGOS[which];
+        gfx_blit_indexed_rect(x, y, l->idx, l->pal,
+                              SPORT_PX_SIZE, SPORT_PX_SIZE, SPORT_PX_SIZE, dw, dh);
+    }
+}
 static void draw_sport_icon(int x, int y, int which) {
     if (f1_ui()) {
         const sport_logo_t *l = &SPORT_F1_LOGOS[which];
@@ -128,14 +184,19 @@ static void draw_sport_icon(int x, int y, int which) {
         gfx_blit_indexed(x, y, l->idx, l->pal, SPORT_PX_SIZE, SPORT_PX_SIZE, SPORT_PX_SIZE);
     }
 }
-static void draw_racing_icon(int x, int y) {
+static void draw_racing_icon_rect(int x, int y, int dw, int dh) {
+    if (dw <= 0 || dh <= 0) return;
     if (f1_ui()) {
         const f1_logo_t *l = &F1_HOME_LOGOS[0];
-        gfx_blit_indexed(x, y, l->idx, l->pal, F1_LOGO_SIZE, F1_LOGO_SIZE, F1_LOGO_SIZE);
+        gfx_blit_indexed_rect(x, y, l->idx, l->pal,
+                              F1_LOGO_SIZE, F1_LOGO_SIZE, F1_LOGO_SIZE, dw, dh);
     } else {
         const home_logo_t *l = &HOME_LOGOS[0];
-        gfx_blit_indexed(x, y, l->idx, l->pal, 64, 64, 64);
+        gfx_blit_indexed_rect(x, y, l->idx, l->pal, 64, 64, 64, dw, dh);
     }
+}
+static void draw_racing_icon(int x, int y) {
+    draw_racing_icon_rect(x, y, f1_ui() ? F1_LOGO_SIZE : 64, f1_ui() ? F1_LOGO_SIZE : 64);
 }
 
 /* ================= Sports 菜单 ================= */
@@ -159,26 +220,26 @@ static void render_sports_menu(void) {
         int x = margin, y = top + i * (h + gap);
         int ph = h - 4;
         bool on = (g.sel == i);
-        int isz = f1_ui() ? SPORT_F1_SIZE : SPORT_PX_SIZE;
-        if (isz > ph - 8) isz = ph - 8;
+        int isz = ph - 12;
+        if (isz < 28) isz = 28;
         if (f1_ui()) {
             f1_panel(x, y, w, ph, on, acc[i]);
-            if (i == 0) draw_sport_icon(x + 14, y + (ph - isz) / 2, 1);
-            else draw_racing_icon(x + 14, y + (ph - isz) / 2);
-            gfx_text(x + 14 + isz + 16, y + ph / 2 - 18, items[i],
+            if (i == 0) draw_sport_icon_rect(x + 12, y + (ph - isz) / 2, 1, isz, isz);
+            else draw_racing_icon_rect(x + 12, y + (ph - isz) / 2, isz, isz);
+            gfx_text(x + 12 + isz + 16, y + ph / 2 - 18, items[i],
                      on ? PAL.white : PAL.text, 2);
-            gfx_text(x + 14 + isz + 16, y + ph / 2 + 4, subs[i], row_sub_color(on), 0);
+            gfx_text(x + 12 + isz + 16, y + ph / 2 + 4, subs[i], row_sub_color(on), 0);
         } else {
             panel_box(x, y, w, ph, on);
             if (on) {
                 gfx_fill(x + 3, y + 3, 4, ph - 6, PAL.cyan);
                 gfx_fill(x + 3, y + 3, w - 6, 3, PAL.cyan);
             }
-            if (i == 0) draw_sport_icon(x + 14, y + (ph - isz) / 2, 1);
-            else draw_racing_icon(x + 14, y + (ph - isz) / 2);
-            gfx_text(x + 14 + isz + 16, y + ph / 2 - 18, items[i],
+            if (i == 0) draw_sport_icon_rect(x + 12, y + (ph - isz) / 2, 1, isz, isz);
+            else draw_racing_icon_rect(x + 12, y + (ph - isz) / 2, isz, isz);
+            gfx_text(x + 12 + isz + 16, y + ph / 2 - 18, items[i],
                      on ? PAL.cyan : PAL.white, 2);
-            gfx_text(x + 14 + isz + 16, y + ph / 2 + 4, subs[i], row_sub_color(on), 0);
+            gfx_text(x + 12 + isz + 16, y + ph / 2 + 4, subs[i], row_sub_color(on), 0);
         }
     }
     hint_c("ROTATE SELECT - PUSH OPEN - BACK", HINT_Y);
@@ -501,7 +562,7 @@ static void row_fmt_clock(char *out, int cap, float t) {
  * 偏差 ×3 放大；POV 下 30° 会把桨甩出画面，所以封顶 20°。 */
 #define POV_CX     (CW / 2)
 #define POV_HZ     (CH * 31 / 100)
-#define POV_BOT    (CH - 40)      /* bottom of the first-person viewport */
+#define POV_BOT    (CH - 78)      /* bottom of the first-person viewport */
 #define POV_FOC    105.0f
 #define POV_CAMX  (-0.55f)
 #define POV_DECK  (-0.72f)
@@ -640,7 +701,7 @@ static void row_panel_direction(void) {
     char b[32];
     gfx_text(6, 4, "DIRECTION", PAL.dim, 1);
     snprintf(b, sizeof b, "%.1f M/S", (double)g.row_speed);
-    gfx_text_right(CW - 80, 4, b, PAL.white, 1);   /* 右上角留给电池/WiFi 图标 */
+    gfx_text_right(TOP_R, 4, b, PAL.white, 1);
 
     float dev = g.row_dev_ok ? g.row_dev_s : 0.0f;
     float yaw = -dev * POV_GAIN;
@@ -675,7 +736,7 @@ static void row_panel_track(void) {
     gfx_text(spx, 2, b, g.row_spm > 0.5f ? PAL.cyan : PAL.dim, 3);
     gfx_text(spx + sw + 5, 12, "SPM", PAL.dim, 1);
     /* 轨迹：北朝上、当前点居中、自动缩放 */
-    int mx = 4, my = 32, mw = CW - 8, mh = CH - 32 - 22;
+    int mx = 4, my = 32, mw = CW - 8, mh = CH - 32 - 44;
     gfx_fill(mx, my, mw, mh, PAL.mapbg);
     gfx_rect(mx, my, mw, mh, PAL.mapborder);
     if (g.row_n > 1 && g.row_pts) {
@@ -736,28 +797,28 @@ static void row_panel_data(void) {
     gfx_text_center(CW / 2, 2, b, g.row_spm > 0.5f ? PAL.cyan : PAL.dim, 6);
     gfx_text_center(CW / 2, 54, "SPM", PAL.dim, 1);
 
-    /* 2 列 × 3 行，标签 scale 1 / 数值 scale 3 */
-    const int y0 = 72, rh = (CH - 72 - 40) / 4;
+    /* 2 列 × 3 行，标签 (12px) / 数值 (24px)，每行 42px 避免重叠 */
+    const int y0 = 70, rh = 42;
     row_fmt_clock(b, sizeof b, g.row_time);
     gfx_text(8, y0, "TIME", PAL.dim, 1);
-    gfx_text(8, y0 + 13, b, PAL.white, 3);
+    gfx_text(8, y0 + 12, b, PAL.white, 3);
     snprintf(b, sizeof b, "%.0f M", (double)g.row_dist);
     gfx_text_right(CW - 8, y0, "DIST", PAL.dim, 1);
-    gfx_text_right(CW - 8, y0 + 13, b, PAL.white, 3);
+    gfx_text_right(CW - 8, y0 + 12, b, PAL.white, 3);
 
     snprintf(b, sizeof b, "%.1f", (double)g.row_avg_spm);
     gfx_text(8, y0 + rh, "AVG SPM", PAL.dim, 1);
-    gfx_text(8, y0 + rh + 13, b, PAL.text, 3);
+    gfx_text(8, y0 + rh + 12, b, PAL.text, 3);
     snprintf(b, sizeof b, "%.1f", (double)g.row_max_spm);
     gfx_text_right(CW - 8, y0 + rh, "MAX SPM", PAL.dim, 1);
-    gfx_text_right(CW - 8, y0 + rh + 13, b, PAL.text, 3);
+    gfx_text_right(CW - 8, y0 + rh + 12, b, PAL.text, 3);
 
     snprintf(b, sizeof b, "%.2f", (double)g.row_speed);
     gfx_text(8, y0 + 2 * rh, "SPEED M/S", PAL.dim, 1);
-    gfx_text(8, y0 + 2 * rh + 13, b, PAL.white, 3);
+    gfx_text(8, y0 + 2 * rh + 12, b, PAL.white, 3);
     snprintf(b, sizeof b, "%.2f", (double)g.row_max_speed);
     gfx_text_right(CW - 8, y0 + 2 * rh, "MAX M/S", PAL.dim, 1);
-    gfx_text_right(CW - 8, y0 + 2 * rh + 13, b, PAL.white, 3);
+    gfx_text_right(CW - 8, y0 + 2 * rh + 12, b, PAL.white, 3);
 
     /* 500m 配速 */
     row_fmt_pace(p, sizeof p, g.row_speed);
@@ -771,7 +832,7 @@ static void row_panel_force(void) {
     char b[32];
     gfx_text(6, 3, "FORCE", PAL.dim, 1);
     snprintf(b, sizeof b, "%d%%", (int)(g.row_force_pct + 0.5f));
-    gfx_text_right(CW - 6, 3, b, PAL.cyan, 1);
+    gfx_text_right(TOP_R, 3, b, PAL.cyan, 1);
     /* 上一桨出力曲线 */
     int gx0 = 8, gy0 = 24, gw = CW - 16, gh = CH - 24 - 96;
     gfx_fill(gx0, gy0, gw, gh, PAL.mapbg);
@@ -826,14 +887,14 @@ static void render_rowing_train(void) {
     if (g.row_state == 0) {
         if (gp->fix_type >= 2) snprintf(b, sizeof b, "3D FIX - PUSH START");
         else snprintf(b, sizeof b, "NO 3D FIX - PUSH START");
-        gfx_text_center(CW / 2, CH - 20, b, gp->fix_type >= 2 ? PAL.cyan : PAL.orange, 1);
-        gfx_text_center(CW / 2, CH - 10, "ROTATE PAGE - BACK EXIT", PAL.dim, 0);
+        gfx_text_center(CW / 2, CH - 32, b, gp->fix_type >= 2 ? PAL.cyan : PAL.orange, 1);
+        gfx_text_center(CW / 2, CH - 18, "ROTATE PAGE - BACK EXIT", PAL.dim, 0);
     } else {
         snprintf(b, sizeof b, "REC %s  %d/4",
                  g.row_gps ? (gp->fix_type >= 2 ? "3D" : "NO FIX") : "NOGPS",
                  g.row_panel + 1);
-        gfx_text_center(CW / 2, CH - 20, b, PAL.yellow, 0);
-        gfx_text_center(CW / 2, CH - 10, "ROTATE PAGE - HOLD PUSH END", PAL.dim, 0);
+        gfx_text_center(CW / 2, CH - 32, b, PAL.yellow, 0);
+        gfx_text_center(CW / 2, CH - 18, "ROTATE PAGE - HOLD PUSH END", PAL.dim, 0);
     }
 }
 
@@ -861,12 +922,16 @@ static void render_rowing_records(void) {
             row_fmt_clock(t, sizeof t, (float)h.duration_ms / 1000.0f);
             snprintf(b, sizeof b, "%s", h.name[0] ? h.name : "ROW");
             int ty = y + (ph - 26) / 2;
-            gfx_text(18, ty, b, on ? PAL.cyan : PAL.white, 1);
+            char spd[16];
+            snprintf(spd, sizeof spd, "%.1f M/S", (double)h.max_speed_ms);
+            char nm[40];
+            int maxw = CW - 18 - gfx_text_w(spd, 0) - 18 - 16;
+            fit_text_width(nm, sizeof nm, b, maxw, 1);
+            gfx_text(18, ty, nm, on ? PAL.cyan : PAL.white, 1);
             snprintf(b, sizeof b, "%.0f M  %s  %.1f SPM",
                      (double)h.distance_m, t, (double)h.avg_spm);
             gfx_text(18, ty + 16, b, PAL.text, 1);
-            snprintf(b, sizeof b, "%.1f M/S", (double)h.max_speed_ms);
-            gfx_text_right(CW - 18, ty, b, PAL.dim, 0);
+            gfx_text_right(CW - 18, ty, spd, PAL.dim, 0);
             snprintf(b, sizeof b, "%s", h.has_gps ? "GPS" : "NO GPS");
             gfx_text_right(CW - 18, ty + 16, b, h.has_gps ? PAL.green : PAL.orange, 0);
         }
@@ -939,7 +1004,7 @@ static void row_rec_load(void) {
 
 static void row_rec_draw_series(const uint16_t *v, int n, uint16_t color,
                                 int vmax, const char *unit, bool pace) {
-    int gx0 = 8, gy0 = 60, gw = CW - 16, gh = CH - 60 - 34;
+    int gx0 = 8, gy0 = 60, gw = CW - 16, gh = CH - 60 - 44;
     gfx_fill(gx0, gy0, gw, gh, PAL.mapbg);
     gfx_rect(gx0, gy0, gw, gh, PAL.mapborder);
     for (int i = 1; i < 4; i++) gfx_hline(gx0 + 1, gy0 + gh * i / 4, gw - 2, PAL.mapgrid);
@@ -970,18 +1035,26 @@ static void render_rowing_record_detail(void) {
     row_hdr_t *h = &g.row_rec_hdr;
     char b[48], t[16];
     row_fmt_clock(t, sizeof t, (float)h->duration_ms / 1000.0f);
-    snprintf(b, sizeof b, "%s  %s  %.0f M", h->name[0] ? h->name : "ROW", t, (double)h->distance_m);
-    gfx_text(6, 3, b, PAL.white, 1);
+    char nameb[40];
+    snprintf(nameb, sizeof nameb, "%s  %s  %.0f M", h->name[0] ? h->name : "ROW", t,
+             (double)h->distance_m);
+    snprintf(b, sizeof b, "%.1f M/S", (double)h->max_speed_ms);
+    {
+        int maxw = TOP_R - 6 - gfx_text_w(b, 1) - 8;
+        char trimmed[40];
+        fit_text_width(trimmed, sizeof trimmed, nameb, maxw, 1);
+        gfx_text(6, 3, trimmed, PAL.white, 1);
+    }
     snprintf(b, sizeof b, "AVG %.1f  MAX %.1f SPM", (double)h->avg_spm, (double)h->max_spm);
     gfx_text(6, 16, b, PAL.text, 0);
     snprintf(b, sizeof b, "%.1f M/S", (double)h->max_speed_ms);
-    gfx_text_right(CW - 6, 3, b, PAL.cyan, 1);
+    gfx_text_right(TOP_R, 3, b, PAL.cyan, 1);
     static const char *pages[4] = {"TRACK", "STROKE RATE", "SPEED", "FORCE"};
     snprintf(b, sizeof b, "%s %d/4", pages[g.row_rec_page & 3], (g.row_rec_page & 3) + 1);
-    gfx_text_right(CW - 6, 16, b, PAL.dim, 0);
+    gfx_text_right(TOP_R, 16, b, PAL.dim, 0);
 
     if (g.row_rec_page == 0) {
-        int mx = 8, my = 30, mw = CW - 16, mh = CH - 30 - 30;
+        int mx = 8, my = 30, mw = CW - 16, mh = CH - 30 - 44;
         gfx_fill(mx, my, mw, mh, PAL.mapbg);
         gfx_rect(mx, my, mw, mh, PAL.mapborder);
         if (g.row_view_n > 1) {
@@ -1021,7 +1094,7 @@ static void render_rowing_record_detail(void) {
         for (int i = 0; i < g.row_view_n2; i++) if (g.row_view_spd[i] > vmax) vmax = g.row_view_spd[i];
         row_rec_draw_series(g.row_view_spd, g.row_view_n2, PAL.gold, vmax, "CM/S", false);
     } else {
-        int gx0 = 8, gy0 = 60, gw = CW - 16, gh = CH - 60 - 34;
+        int gx0 = 8, gy0 = 60, gw = CW - 16, gh = CH - 60 - 44;
         gfx_fill(gx0, gy0, gw, gh, PAL.mapbg);
         gfx_rect(gx0, gy0, gw, gh, PAL.mapborder);
         for (int i = 1; i < 4; i++) gfx_hline(gx0 + 1, gy0 + gh * i / 4, gw - 2, PAL.mapgrid);

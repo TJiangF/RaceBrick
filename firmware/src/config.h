@@ -48,9 +48,21 @@
 #define LCD_W   320
 #define LCD_H   240
 #endif
+/* ---------------- UI logical canvas + scale ----------------
+ * Pages are laid out in a logical UI coordinate system matching the original
+ * 320x240 / 3:2 design proportions; the 480x320 ST7796 panel uses a 360x240
+ * logical canvas rendered at uniform 4/3 scale so text, margins, icons and
+ * charts all grow proportionally. The 320x240 panel stays 1:1. */
+#if LCD_W > 320
+#define UI_W 360
+#else
+#define UI_W 320
+#endif
+#define UI_H 240
+#define UI_SCALE ((float)LCD_W / (float)UI_W)
 /* no top/bottom chrome any more: pages own the full panel */
 #define CONTENT_Y 0
-#define CONTENT_H LCD_H
+#define CONTENT_H UI_H
 
 /* 1 = boot into the daylight theme (Settings > THEME toggles at runtime) */
 #define START_THEME_LIGHT 0

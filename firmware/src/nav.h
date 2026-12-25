@@ -6,11 +6,13 @@
 #include <stdbool.h>
 #include "config.h"
 
-#define NAV_IMG_SIZE LCD_H    /* normal in-column square size, px */
-#define NAV_FULL_W   LCD_W    /* fullscreen map (logical landscape panel) */
-#define NAV_FULL_H   LCD_H
-#define NAV_IMG_MAX_W LCD_W   /* largest decoded frame (fullscreen) */
-#define NAV_IMG_MAX_H LCD_H
+/* Logical UI pixels (the renderer scales the 360x240 logical canvas to
+ * 480x320 on ST7796; the 320x240 panel is 1:1). */
+#define NAV_IMG_SIZE UI_H     /* normal in-column square size, logical px */
+#define NAV_FULL_W   UI_W     /* fullscreen map (logical landscape canvas) */
+#define NAV_FULL_H   UI_H
+#define NAV_IMG_MAX_W UI_W    /* largest decoded frame (fullscreen) */
+#define NAV_IMG_MAX_H UI_H
 
 /* Zoom levels: index 0 = 4x, index 2 = 1x (base), last level = country view. */
 #define NAV_ZOOM_DEFAULT 2

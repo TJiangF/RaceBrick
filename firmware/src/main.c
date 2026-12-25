@@ -31,6 +31,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_log.h"
+#include <math.h>
 
 #if LCD_SELFTEST
 #include <stdio.h>
@@ -63,18 +64,22 @@ static void selftest(void) {
 #endif
 
 static void boot_splash(void) {
+    gfx_reset_view();
+    gfx_set_offset(0, 0);
+    gfx_set_scale(UI_SCALE);
     gfx_clear(0);
-    int lx = (LCD_W - BOOT_LOGO_W) / 2;
-    int ly = LCD_H / 2 - 30 - BOOT_LOGO_H - 14;
+    int lx = (UI_W - BOOT_LOGO_W) / 2;
+    int ly = UI_H / 2 - 30 - BOOT_LOGO_H - 14;
     for (int y = 0; y < BOOT_LOGO_H; y++) {
         for (int x = 0; x < BOOT_LOGO_W; x++) {
             gfx_pixel(lx + x, ly + y, BOOT_LOGO_PX[y * BOOT_LOGO_W + x]);
         }
     }
-    int ty = LCD_H / 2 - 30;
-    gfx_text_center(LCD_W / 2, ty, "RACEBRICK", RGB565(0xf2, 0xf2, 0xf5), 2);
-    gfx_text_center(LCD_W / 2, ty + 28, "BOOTING", RGB565(0x76, 0x7b, 0x84), 1);
-    gfx_text_center(LCD_W / 2, ty + 52, "PLEASE WAIT", RGB565(0x66, 0xe0, 0xd2), 1);
+    int ty = UI_H / 2 - 30;
+    gfx_text_center(UI_W / 2, ty, "RACEBRICK", RGB565(0xf2, 0xf2, 0xf5), 2);
+    gfx_text_center(UI_W / 2, ty + 28, "BOOTING", RGB565(0x76, 0x7b, 0x84), 1);
+    gfx_text_center(UI_W / 2, ty + 52, "PLEASE WAIT", RGB565(0x66, 0xe0, 0xd2), 1);
+    gfx_reset_view();
     lcd_flush(gfx_fb());
     lcd_set_brightness(START_BRIGHTNESS);
 }
@@ -265,10 +270,18 @@ void app_main(void) {
                      * this panel, so keep those pixels untouched and refresh
                      * only the surrounding UI. */
                     int64_t f0 = esp_timer_get_time();
-                    lcd_flush_rect(gfx_fb(), 0, 0, LCD_W, 10);
-                    lcd_flush_rect(gfx_fb(), 0, 106, LCD_W, LCD_H - 106);
-                    lcd_flush_rect(gfx_fb(), 0, 10, 14, 96);
-                    lcd_flush_rect(gfx_fb(), 110, 10, LCD_W - 110, 96);
+                    /* Physical cover box follows the logical cover at (14,14)
+                     * size 96 logical -> scaled by UI_SCALE. */
+                    int pfx = (int)lroundf(14.0f * UI_SCALE);
+                    int pfy = (int)lroundf(14.0f * UI_SCALE);
+                    int pfx1 = (int)lroundf((14.0f + 96.0f + 14.0f) * UI_SCALE);
+                    int pfy1 = (int)lroundf((14.0f + 96.0f) * UI_SCALE);
+                    if (pfx1 > LCD_W) pfx1 = LCD_W;
+                    if (pfy1 > LCD_H) pfy1 = LCD_H;
+                    lcd_flush_rect(gfx_fb(), 0, 0, LCD_W, pfy);
+                    lcd_flush_rect(gfx_fb(), 0, pfy1, LCD_W, LCD_H - pfy1);
+                    lcd_flush_rect(gfx_fb(), 0, pfy, pfx, pfy1 - pfy);
+                    lcd_flush_rect(gfx_fb(), pfx1, pfy, LCD_W - pfx1, pfy1 - pfy);
                     flush_us = esp_timer_get_time() - f0;
                     flush_ms = (int)(flush_us / 1000);
                 }

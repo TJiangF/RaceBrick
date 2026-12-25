@@ -55,23 +55,25 @@ pio device monitor -p /dev/cu.usbmodem* -b 115200         # USB 控制台日志�
   - 没有防抖：单次采样超过阈值即触发（阈值可在 Settings → LAUNCH G 调整，如 0.10G）。
 - WiFi 配网（Settings → **WIFI SETUP**）：ESP32 开 SoftAP `RaceBrick-xxxx`（密码 `racebrick`），手机连上后浏览器打开 `http://192.168.4.1`。
 
-- **PHONE MAP**：BLE 接收 NavBridge 发来的 320×240 整帧并全屏显示；设备名 `RaceBrick`，服务 `6e400001...`，协议与 App 见仓库根 README。
+- **PHONE MAP**：BLE 接收 NavBridge 发来的 320×240 整帧并按物理屏幕全屏最近邻缩放显示；设备名 `RaceBrick`，服务 `6e400001...`，协议与 App 见仓库根 README。
 - **MEDIA**：三个圆形按钮（上一首 / 播放暂停 / 下一首），通过 BLE 的 `M,PREV` / `M,TOGGLE` / `M,NEXT` 控制手机当前媒体会话；`M,STATE,0/1` 回传播放状态。6.0 交互：旋转=音量、PUSH=播放/暂停、长按 PUSH 打开媒体菜单（歌词源 / 歌词偏移编辑 / 上一首 / 下一首）、BACK 退出；HOME+旋转 仍是上一首/下一首快捷。
 - **导航 LED 进度**：Phone/Location 导航页收到手机的 `#P,remain,total` 后，WS2812 以循环彩虹呼吸显示进度；越接近目的地亮起的 LED 越多，到达时全部点亮。
 - **LOCATION 实时地图页**（6.0 主页 NAV 项进入；**PUSH 进入**）：从 RaceBrick_Sat2Pixel 拉取当前位置的像素风路网图（`pal16`），heading-up 显示，自车箭头；速度右上角亮绿显示，GPS/地图状态右下角，WiFi 状态在电池胶囊内。
 
-### 页面布局（240px 全高）
-- 移除顶部时钟 + 10 颗模拟 LED、以及底部状态栏；320×240 全部给页面内容。
-- LED 效果全部由真实 WS2812 实现；底部状态改为**左下角小胶囊**，电量在右下角，Toast 浮层。
-- 列表随高度增加可见行数（Settings 6 行、Track List 4、History 4、History Detail 5、Track Edit 4），地图页地图高度 226。
-- 调试接口：`GET /api/fb[?f=1]` 导出 320×240 RGB565 帧缓冲（`f=1` 冻结渲染避免撕裂），`GET /api/goto?n=<scid>&e=1` 跳页。
+### 页面布局（240px 逻辑全高 / 480×320 显示适配）
+- 移除顶部时钟 + 10 颗模拟 LED、以及底部状态栏；页面占满全屏。
+- LED 效果全部由真实 WS2812 实现；底部状态改为**左下角小胶囊**，电量在右上角，Toast 浮层（临时占用底部状态胶囊区域，避免遮挡列表/按钮/提示）。
+- 列表随高度增加可见行数（Settings 6 行、Track List 4、History 4、History Detail 5、Track Edit 4）。
+- **480×320 ST7796 缩放（`-st7796` / `-st7796-dbg`）**：页面仍按 320×240 的设计比例绘制，但统一映射到 **360×240 逻辑画布**，再经 `UI_SCALE = LCD_W / UI_W`（480/360 = **4/3**）等比输出到 480×320 物理帧缓冲；320×240（ST7789 默认 env）保持逻辑 1:1。字号在 480 下整体上调一档（正文 scale 0→1、标题 1→2），像素/F1 主题共用同一套逻辑坐标，中文/F1 字体按逻辑像素块缩放（`gfx_pixel` 连续块覆盖，笔画不丢列），避免 4/3 采样断笔。`gfx_blit`/`gfx_blit_indexed` 支持最近邻缩放；Logo/图标（`HOME_LOGOS`/`F1_HOME_LOGOS`、`SPORT_*`、`VEH_LOGOS`、启动 `BOOT_LOGO`）全部保留原图稿，按行高/卡片尺寸等比放大显示。
+- 各页面已按逻辑画布重新排布：列表行高/边距/状态胶囊/确认弹窗/Toast、设置/声音/赛道/车辆/历史/性能记录与详情、GPS 调试含雷达与 NMEA 框、Rowing 训练 4 页与记录、Media 封面+歌词+底栏+8 项菜单、Phone Map 帧按物理全屏最近邻缩放、Media 封面局部刷新/覆盖层测试按 `UI_SCALE` 同步物理矩形；顶部右侧文字统一避让电池/WiFi 胶囊。
+- 调试接口：`GET /api/fb[?f=1]` 导出当前物理帧缓冲（320×240 或 480×320 RGB565；`f=1` 冻结渲染避免撕裂），`GET /api/goto?n=<scid>&e=1` 跳页。
 
 ### 实时导航（Navigation）
-- 接口：`POST http://47.100.182.210:2020/api/v1/nav`，通用参数 `format=pal16`、`coord=wgs84`、`size_m=400`、`zoom=0.5–4.0`、`heading=<平滑航向>`；普通模式 `240×240`，全屏模式 `320×240`。风格用 `mode` 选择：
+- 接口：`POST http://47.100.182.210:2020/api/v1/nav`，通用参数 `format=pal16`、`coord=wgs84`、`size_m=400`、`zoom=0.5–4.0`、`heading=<平滑航向>`；普通模式 `240×240` 逻辑像素，全屏模式 `360×240` 逻辑像素（ST7796 上由 UI 缩放到 480×320 物理全屏）。风格用 `mode` 选择：
   - `"mode":"road","theme":"gameboy"` → 像素风路网（palCnt=4，实测 877 B/帧）
   - `"mode":"satellite"` → 卫星原图（palCnt=16，240×240 实测约 37 KB/帧）
   - `"mode":"blend","sat_opacity":30|60|90` → 卫星按透明度叠在路网上（palCnt=16，约 37 KB/帧；100 = 纯卫星）
-- **PUSH 菜单**（进入 LOCATION 后）：`REFRESH` 立即刷新；`STYLE` → `ROAD PIXEL` / `SATELLITE` / `BLEND 30%` / `BLEND 60%` / `BLEND 90%`；`ZOOM IN` / `ZOOM OUT` 调整地面倍率（4×→约 6,553 km 宽，可缩到中国全图，写入 NVS；菜单保持打开便于连续缩放）；`FULLSCREEN` 切换全屏 320×240 地图（写入 NVS）。选择后立即重取。未进入时 PUSH 启动；进入后 PUSH 打开菜单，旋转选择菜单项、BACK 逐级返回。
+- **PUSH 菜单**（进入 LOCATION 后）：`REFRESH` 立即刷新；`STYLE` → `ROAD PIXEL` / `SATELLITE` / `BLEND 30%` / `BLEND 60%` / `BLEND 90%`；`ZOOM IN` / `ZOOM OUT` 调整地面倍率（4×→约 6,553 km 宽，可缩到中国全图，写入 NVS；菜单保持打开便于连续缩放）；`FULLSCREEN` 切换全屏逻辑 360×240（缩放至物理全屏）地图（写入 NVS）。选择后立即重取。未进入时 PUSH 启动；进入后 PUSH 打开菜单，旋转选择菜单项、BACK 逐级返回。
 - 航向：GPS COG 在 <1.5 km/h 时无效；运动时 ~0.35 s 低通平滑，静止保持上次航向，从未移动过则正北朝上（不转）。
 - 失败处理：保留上一帧；429/502/503 立即停止本次重试，失败后 5/10/20/30 s 指数退避；信息栏显示 `HTTP xxx`。road/blend 依赖天地图，若服务端 `TILE_FETCH_FAILED/302010`（tk 限流）会 502，可先用 SATELLITE。
 - 后台任务取图 + RLE 解码到 PSRAM 双缓冲，主循环叠加箭头与信息；移动 >12 m / 转向 >12° / 每 2.5 s 触发重取（失败重试 3 次，退避 1/2 s）。
@@ -98,7 +100,7 @@ pio device monitor -p /dev/cu.usbmodem* -b 115200         # USB 控制台日志�
 - **功放/蜂鸣器**：`PIN_BEE=42`，6.0 NS8002 SD 直接接 GND，`PIN_MUTE=-1`；`buzzer.c` 在 `PIN_MUTE < 0` 时跳过 SD GPIO，`buzzer_set_mute_idle`/`buzzer_mute_idle` 保留逻辑值；`dbgcon` 的 `mute/voice/song/beep/amp` 打印 `mute=n/a(6.0)` 而不是访问非法 GPIO。
 
 ### 内存 / Flash
-- 320×240 RGB565 帧缓冲（150 KB）放在 **8 MB Octal PSRAM（40 MHz）**，内部 DRAM 留给 WiFi（当前 RAM 46%）。
+- 物理 RGB565 帧缓冲（320×240 约 150 KB；ST7796 480×320 约 300 KB）放在 **8 MB Octal PSRAM（40 MHz）**，内部 DRAM 留给 WiFi（正常版 RAM 约 47%，调试版约 51%）。
 - app 分区 **3 MB** + `storage` 2 MB（`partitions.csv` + `board_build.partitions`），Flash 约 32%。
 - PSRAM 相关的坑已处理：UART/ADC/I2C/SPI/RMT 的 ISR 放进 IRAM，否则会在 PSRAM 存取时卡死 WDT。
 - **BLE 控制器内部 RAM**：内部 SRAM 被 app BSS / WiFi 占满时，BLE controller 初始化请求 4 KiB DMA 块会失败（`BLE_INIT: Malloc failed` / `emi.c assert 0x1000`）导致重启。固件用 `CONFIG_BT_CTRL_RUN_IN_FLASH_ONLY=y`（控制器代码放 flash，释放 >20 KiB 内部 RAM）+ `CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=65536`（64 KiB 内部/DMA 池）解决；调试/台架构建 Flash 约 93%（app 分区 3 MB）。
