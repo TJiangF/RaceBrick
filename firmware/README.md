@@ -50,15 +50,15 @@ pio device monitor -p /dev/cu.usbmodem* -b 115200         # USB 控制台日志�
 - MPU6050：I2C 真实读数；**开机姿态 = 零点**（扣除重力/安装角），采样重力方向建立水平面基座，并把真实加速度投影为车辆前后/左右/上下分量；无磁力计，无法确定绝对航向。启动校准页使用真实 MPU 样本。
 - 设置持久化（NVS）：主题/亮度/LED/声音/GPS 速率等。
 - Debug 页：GPS 实时页（2 页，LEFT/RIGHT 切换，第 2 页按 SNR 排序卫星）、IMU DEBUG。
-- 性能测试页（HOME 轮播页，**PUSH 进入**）：**0-100 km/h** 与 **100-0 km/h** 计时，水平加速度模值超过阈值触发开始，GPS 速度判定完成。无 GPS fix 时无法 arm，会提示并可直接跳到 GPS 调试页。
+- 性能测试页（RACE 菜单进入，旋转选择 0-100 / 100-0 / CUSTOM，PUSH 进入）：**0-100 km/h** 与 **100-0 km/h** 计时，水平加速度模值超过阈值触发开始，GPS 速度判定完成。无 GPS fix 时无法 arm，会提示并可直接跳到 GPS 调试页。
   - 触发不再依赖单一 Z 轴的正负号，而是排除重力轴后的水平加速度模值；PERF 页显示实时 `G x.xx / 阈值`。
   - 没有防抖：单次采样超过阈值即触发（阈值可在 Settings → LAUNCH G 调整，如 0.10G）。
 - WiFi 配网（Settings → **WIFI SETUP**）：ESP32 开 SoftAP `RaceBrick-xxxx`（密码 `racebrick`），手机连上后浏览器打开 `http://192.168.4.1`。
 
 - **PHONE MAP**：BLE 接收 NavBridge 发来的 320×240 整帧并全屏显示；设备名 `RaceBrick`，服务 `6e400001...`，协议与 App 见仓库根 README。
-- **MEDIA**：三个圆形按钮（上一首 / 播放暂停 / 下一首），通过 BLE 的 `M,PREV` / `M,TOGGLE` / `M,NEXT` 控制手机当前媒体会话；`M,STATE,0/1` 回传播放状态。
+- **MEDIA**：三个圆形按钮（上一首 / 播放暂停 / 下一首），通过 BLE 的 `M,PREV` / `M,TOGGLE` / `M,NEXT` 控制手机当前媒体会话；`M,STATE,0/1` 回传播放状态。6.0 交互：旋转=音量、PUSH=播放/暂停、长按 PUSH 打开媒体菜单（歌词源 / 歌词偏移编辑 / 上一首 / 下一首）、BACK 退出；HOME+旋转 仍是上一首/下一首快捷。
 - **导航 LED 进度**：Phone/Location 导航页收到手机的 `#P,remain,total` 后，WS2812 以循环彩虹呼吸显示进度；越接近目的地亮起的 LED 越多，到达时全部点亮。
-- **LOCATION 实时地图页**（HOME 轮播，与 Start Race 同级；**PUSH 进入**，未进入时 UP/DOWN 切换轮播页）：从 RaceBrick_Sat2Pixel 拉取当前位置的像素风路网图（`pal16`），heading-up 显示，自车箭头；速度右上角亮绿显示，GPS/地图状态右下角，WiFi 状态在电池胶囊内。
+- **LOCATION 实时地图页**（6.0 主页 NAV 项进入；**PUSH 进入**）：从 RaceBrick_Sat2Pixel 拉取当前位置的像素风路网图（`pal16`），heading-up 显示，自车箭头；速度右上角亮绿显示，GPS/地图状态右下角，WiFi 状态在电池胶囊内。
 
 ### 页面布局（240px 全高）
 - 移除顶部时钟 + 10 颗模拟 LED、以及底部状态栏；320×240 全部给页面内容。
@@ -71,7 +71,7 @@ pio device monitor -p /dev/cu.usbmodem* -b 115200         # USB 控制台日志�
   - `"mode":"road","theme":"gameboy"` → 像素风路网（palCnt=4，实测 877 B/帧）
   - `"mode":"satellite"` → 卫星原图（palCnt=16，240×240 实测约 37 KB/帧）
   - `"mode":"blend","sat_opacity":30|60|90` → 卫星按透明度叠在路网上（palCnt=16，约 37 KB/帧；100 = 纯卫星）
-- **PUSH 菜单**（进入 LOCATION 后）：`REFRESH` 立即刷新；`STYLE` → `ROAD PIXEL` / `SATELLITE` / `BLEND 30%` / `BLEND 60%` / `BLEND 90%`；`ZOOM IN` / `ZOOM OUT` 调整地面倍率（4×→约 6,553 km 宽，可缩到中国全图，写入 NVS；菜单保持打开便于连续缩放）；`FULLSCREEN` 切换全屏 320×240 地图（写入 NVS）。选择后立即重取。未进入时 PUSH 启动、UP/DOWN 切轮播页。
+- **PUSH 菜单**（进入 LOCATION 后）：`REFRESH` 立即刷新；`STYLE` → `ROAD PIXEL` / `SATELLITE` / `BLEND 30%` / `BLEND 60%` / `BLEND 90%`；`ZOOM IN` / `ZOOM OUT` 调整地面倍率（4×→约 6,553 km 宽，可缩到中国全图，写入 NVS；菜单保持打开便于连续缩放）；`FULLSCREEN` 切换全屏 320×240 地图（写入 NVS）。选择后立即重取。未进入时 PUSH 启动；进入后 PUSH 打开菜单，旋转选择菜单项、BACK 逐级返回。
 - 航向：GPS COG 在 <1.5 km/h 时无效；运动时 ~0.35 s 低通平滑，静止保持上次航向，从未移动过则正北朝上（不转）。
 - 失败处理：保留上一帧；429/502/503 立即停止本次重试，失败后 5/10/20/30 s 指数退避；信息栏显示 `HTTP xxx`。road/blend 依赖天地图，若服务端 `TILE_FETCH_FAILED/302010`（tk 限流）会 502，可先用 SATELLITE。
 - 后台任务取图 + RLE 解码到 PSRAM 双缓冲，主循环叠加箭头与信息；移动 >12 m / 转向 >12° / 每 2.5 s 触发重取（失败重试 3 次，退避 1/2 s）。
@@ -121,7 +121,18 @@ pio device monitor -p /dev/cu.usbmodem* -b 115200         # USB 控制台日志�
 - 仍有硬件 RC 防抖，固件只做 1 kHz 边沿扫描。
 - `SETTINGS > BTN DEBUG` 显示 HOME/PUSH/BACK 实时状态、ROTA/ROTB 原始电平、编码器计数与最近旋转方向（`ROT UP/DOWN` 或 `HOME+ROT LEFT/RIGHT`），并逐颗点亮 14 颗 LED 做追逐测试（`LED CHASE n/14`）。
 - `dbgcon` 的 `key`/`hold` 命令支持 `up/down/left/right/push/back/home`。
-- MEDIA 页不再直接读取编码器 delta 调音量：旋转（UP/DOWN）=音量、HOME+旋转（LEFT/RIGHT）=上一首/下一首、PUSH=播放/暂停、长按 PUSH=歌词菜单。
+- MEDIA 页不再直接读取编码器 delta 调音量：旋转（UP/DOWN）=音量、HOME+旋转（LEFT/RIGHT）=上一首/下一首、PUSH=播放/暂停、长按 PUSH=媒体菜单（歌词源、歌曲切换、歌词偏移：选中 `NE OFFSET` 后 PUSH 进入编辑，旋转 ±100ms，PUSH 保存返回）。
+
+## 6.0 旋转编码器交互（列表式 UI）
+
+- **通用操作**：旋转 = `BTN_UP`/`BTN_DOWN`（单列列表逐项移动/切换；编辑态调值：顺时针/`DOWN` 增大或下一项，`UP` 减小）；PUSH = 进入/确认/开始/结束；BACK = 返回/取消；HOME 短按 = 回主页根（overlay 中等同取消/否，比赛/录制中忽略）。`HOME+旋转` 的 `LEFT/RIGHT` 仅作兼容快捷，不再是唯一入口。
+- **编辑模式统一**：PUSH 进入编辑 → 旋转调值 → PUSH 保存退出 / BACK 取消（Color Tune 的 BACK 保存并返回；Sound/Track Start 可 BACK 取消）。
+- **单列列表/旋转直达**：主页 4 项（SPORTS / NAV / MEDIA / SET）单列；Sports 2 项单列；车辆选择 6 项单列滚动（图标+颜色保留）；Track List / Track Edit 单列赛道列表（缩略图+名称+GPS/LOCAL+长度，可滚动）；Performance 未进入时 3 项模式列表；Track Naming 旋转循环字母。
+- **可直接旋转调值**：Settings（Brightness / LED Bright / Launch G 编辑态旋转 ±10 / ±5，其他项 PUSH 切换；非编辑态 HOME+旋转 兼容）；Media Color（Black%/Near Blk ±5）；Sound（Volume 编辑态 ±10）；Track Start 5 项列表（START / WIDTH / OFFSET / DIR / SAVE，0..3 PUSH 进入编辑旋转调整，SAVE 提交）；Section Marking 旋转移动分段位置。
+- **子页/面板**：Racing 面板旋转切换 4 页（保持 HOME+旋转兼容）；Rowing 训练 4 页旋转切换；Rowing 记录详情旋转切上下一条记录、PUSH 翻 4 个子页；GPS Debug 旋转翻 2 个子页。
+- **PERF 记录**：Performance 页旋转下进入 `PERFORMANCE RECORDS`，旋转选择记录、PUSH 详情、BACK 返回；详情页旋转也可切换记录、BACK 返回。
+- **确认弹窗**：旋转选择 YES/NO（UP/LEFT / DOWN/RIGHT），PUSH 确认当前项，BACK 取消/否，HOME 取消。
+- **提示文案**：所有页面底部提示已改为 `ROTATE ... / PUSH ... / BACK ...`，并同步中英文 i18n 词条。
 
 ## 外置 Flash 赛道/比赛存储（V4.0）
 

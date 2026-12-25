@@ -61,7 +61,11 @@ static int   s_edit_field;
 static float s_edit_width;
 static float s_edit_offset;
 static bool  s_edit_reverse;
+static bool  s_start_edit;
 static bool  s_track_edit_from_menu;
+static bool  s_color_edit;
+static bool  s_sound_edit;
+static int   s_sound_old;
 
 static const char *RACE_PANELS[4] = {"TRACK MODE", "TIME MODE", "G FORCE MODE", "SECTION MODE"};
 
@@ -282,24 +286,20 @@ static void render_home_f1(void) {
     static const char *items[4] = {"SPORTS", "NAV", "MEDIA", "SET"};
     static const char *nums[4] = {"01", "02", "03", "04"};
     static const uint16_t accents[4] = {HOMEF1_RED, HOMEF1_TEAL, HOMEF1_ORANGE, HOMEF1_SILVER};
-    const int gap = UI_GAP, margin = UI_MX;
-    const int w = (CW - margin * 2 - gap) / 2;
+    const int margin = UI_MX, gap = 6;
     const int top = 44, bottom = CH - 20;
-    const int h = (bottom - top - gap) / 2;
-    const int ys[2] = {top, top + h + gap};
-    const int off = (h - 78) / 2;
+    const int h = (bottom - top - gap * 3) / 4;
     for (int i = 0; i < 4; i++) {
-        int col = i & 1, row = i >> 1;
-        int x = margin + col * (w + gap);
-        int y = ys[row];
+        int y = top + i * (h + gap);
         bool on = i == g.homeIndex;
-        f1_panel(x, y, w, h, on, accents[i]);
-        draw_f1_logo(x + 8, y + 12 + off, i);
-        gfx_text(x + 72, y + 10 + off, nums[i], accents[i], 2);
-        gfx_text(x + 72, y + 33 + off, items[i], on ? PAL.white : PAL.text, 2);
-        gfx_text(x + 72, y + 55 + off, on ? "SELECTED" : "STANDBY", on ? accents[i] : PAL.dim, 0);
+        f1_panel(margin, y, CW - margin * 2, h, on, accents[i]);
+        int ty = y + (h - 14) / 2;
+        gfx_text(margin + 14, ty, nums[i], accents[i], 2);
+        gfx_text(margin + 58, ty, items[i], on ? PAL.white : PAL.text, 2);
+        gfx_text_right(CW - margin - 12, ty, on ? "SELECTED" : "STANDBY",
+                       on ? accents[i] : PAL.dim, 1);
     }
-    gfx_text_center(CW / 2, CH - 14, "UP/DN/L/R SELECT   PUSH OPEN", PAL.dim, 0);
+    gfx_text_center(CW / 2, CH - 14, "ROTATE SELECT - PUSH OPEN", PAL.dim, 0);
 }
 
 static void render_home_draw(void) {
@@ -310,27 +310,23 @@ static void render_home_draw(void) {
     gfx_fill(114, 27, 18, 3, PAL.dim);
 
     static const char *items[4] = {"SPORTS", "NAV", "MEDIA", "SET"};
-    const int gap = UI_GAP;
-    const int margin = UI_MX;
-    const int w = (CW - margin * 2 - gap) / 2;
-    const int top = 38, bottom = CH - 26;
-    const int h = (bottom - top - gap) / 2;
-    const int ys[2] = {top, top + h + gap};
-    const int off = (h - 80) / 2;
+    static const char *nums[4] = {"01", "02", "03", "04"};
+    const int margin = UI_MX, gap = 6;
+    const int top = 38, bottom = HINT_Y - 4;
+    const int h = (bottom - top - gap * 3) / 4;
     for (int i = 0; i < 4; i++) {
-        int col = i & 1, row = i >> 1;
-        int x = margin + col * (w + gap);
-        int y = ys[row];
+        int y = top + i * (h + gap);
         bool on = i == g.homeIndex;
-        panel_box(x, y, w, h, on, false);
+        panel_box(margin + 8, y, CW - (margin + 8) * 2, h, on, false);
         if (on) {
-            gfx_fill(x + 3, y + 3, 4, h - 6, PAL.cyan);
-            gfx_fill(x + 3, y + 3, w - 6, 3, PAL.cyan);
+            gfx_fill(margin + 11, y + 3, 4, h - 6, PAL.cyan);
+            gfx_fill(margin + 11, y + 3, CW - (margin + 8) * 2 - 6, 3, PAL.cyan);
         }
-        draw_home_logo(x + 6, y + 8 + off, i);
-        gfx_text(x + 76, y + 33 + off, items[i], on ? PAL.cyan : PAL.white, 2);
+        int ty = y + (h - 14) / 2;
+        gfx_text(margin + 26, ty, nums[i], on ? PAL.cyan : PAL.dim, 1);
+        gfx_text(margin + 58, ty, items[i], on ? PAL.cyan : PAL.white, 2);
     }
-    gfx_text_center(CW / 2, CH - 26, "UP/DN/L/R SELECT   PUSH OPEN", PAL.dim, 0);
+    gfx_text_center(CW / 2, HINT_Y, "ROTATE SELECT - PUSH OPEN", PAL.dim, 0);
 }
 
 static uint16_t *s_home_cache;
@@ -378,7 +374,7 @@ static void render_race_menu(void) {
         gfx_text(30, ty + 18, subs[i], PAL.dim, 0);
         y += h;
     }
-    hint_c("UP/DOWN SELECT - PUSH OPEN - BACK", HINT_Y);
+    hint_c("ROTATE SELECT - PUSH OPEN - BACK", HINT_Y);
 }
 
 static void render_nav_menu(void) {
@@ -398,7 +394,7 @@ static void render_nav_menu(void) {
         gfx_text(30, ty + 19, subs[i], PAL.dim, 0);
         y += h;
     }
-    hint_c("UP/DOWN SELECT - PUSH OPEN - BACK", HINT_Y);
+    hint_c("ROTATE SELECT - PUSH OPEN - BACK", HINT_Y);
 }
 
 /* ================= PERFORMANCE (0-100 / 100-0) ================= */
@@ -501,7 +497,7 @@ static void render_perf_records(void) {
     char b[48], b2[32];
     gfx_fill(0, 0, CW, CH, PAL.stage);
     gfx_text(6, 2, "PERFORMANCE RECORDS", PAL.cyan, 1);
-    gfx_text_right(CW - 6, 2, g.perf_rec_n ? "UP/DN - BACK" : "BACK", PAL.dim, 0);
+    gfx_text_right(CW - 6, 2, g.perf_rec_n ? "ROTATE - BACK" : "BACK", PAL.dim, 0);
     if (g.perf_rec_n == 0) {
         gfx_text_center(CW / 2, 100, "NO RECORDS", PAL.dim, 2);
         gfx_text_center(CW / 2, 130, "COMPLETE A PERFORMANCE RUN", PAL.dim, 0);
@@ -525,11 +521,18 @@ static void render_perf_records(void) {
         gfx_text_right(CW - 12, y + 4, b, r->mode == 1 ? PAL.orange : PAL.cyan, 0);
         gfx_text(12, y + 20, i == 0 ? "LATEST" : "RECORD", PAL.dim, 0);
     }
-    gfx_text_center(CW / 2, HINT_Y, "UP/DN SELECT   PUSH DETAIL   BACK", PAL.dim, 0);
+    gfx_text_center(CW / 2, HINT_Y, "ROTATE SELECT   PUSH DETAIL   BACK", PAL.dim, 0);
 }
 
 static void render_perf_record_detail(void) {
-    if (g.sel < 0 || g.sel >= g.perf_rec_n) { app_back(); return; }
+    if (g.perf_rec_n <= 0) {
+        gfx_fill(0, 0, CW, CH, PAL.stage);
+        gfx_text_center(CW / 2, 100, "NO RECORDS", PAL.dim, 2);
+        gfx_text_center(CW / 2, HINT_Y, "BACK", PAL.dim, 0);
+        return;
+    }
+    if (g.sel < 0) g.sel = 0;
+    if (g.sel >= g.perf_rec_n) g.sel = g.perf_rec_n - 1;
     perf_record_t *r = &g.perf_records[g.sel];
     char b[48], b2[32];
     gfx_fill(0, 0, CW, CH, PAL.stage);
@@ -578,7 +581,7 @@ static void render_perf_record_detail(void) {
         snprintf(b, sizeof b, "MAX %d KM/H", (max_sp + 9) / 10);
         gfx_text_right(gx + gw, gy + 4, b, PAL.cyan, 0);
     }
-    gfx_text_center(CW / 2, HINT_Y, "BACK EXIT", PAL.dim, 0);
+    gfx_text_center(CW / 2, HINT_Y, "ROTATE RECORD - BACK", PAL.dim, 0);
 }
 
 static void render_perf_mode_boxes(void) {
@@ -623,7 +626,7 @@ static void render_perf_edit(void) {
     }
     if (a > 0.02f) gfx_text_center(CW / 2, oldY - 12, os, PAL.glyphoff, 4);
     gfx_text_center(CW / 2, newY - 12, vs, PAL.white, 5);
-    gfx_text_center(CW / 2, by + bh - 24, "UP/DN ADJUST", PAL.dim, 0);
+    gfx_text_center(CW / 2, by + bh - 24, "ROTATE ADJUST", PAL.dim, 0);
     gfx_text_center(CW / 2, by + bh - 12, "PUSH OK - BACK CANCEL", PAL.dim, 0);
 }
 
@@ -632,16 +635,23 @@ static void render_perf(void) {
     char b[32], b2[32];
     gfx_fill(0, 0, CW, CH, PAL.stage);
     gfx_text(6, 2, "PERFORMANCE", PAL.cyan, 1);
-    render_perf_mode_boxes();
 
     if (!g.entered) {
-        gfx_text_center(CW / 2, CH / 2 - 30, "SELECT MODE", PAL.text, 2);
-        gfx_text_center(CW / 2, CH / 2 + 2,
-                        g.perf_mode_sel == 0 ? "0-100" : g.perf_mode_sel == 1 ? "100-0" : "CUSTOM",
-                        PAL.cyan, 2);
-        gfx_text_center(CW / 2, HINT_Y, "L/R SELECT MODE - PUSH ENTER - BACK", PAL.dim, 0);
+        static const char *modes[3] = {"0-100", "100-0", "CUSTOM"};
+        const int top = 44, bottom = HINT_Y - 4, gap = 8;
+        const int h = (bottom - top - gap * 2) / 3;
+        for (int i = 0; i < 3; i++) {
+            int y = top + i * (h + gap);
+            bool on = g.perf_mode_sel == i;
+            panel_box(30, y, CW - 60, h, on, false);
+            if (on) gfx_rect(29, y - 1, CW - 58, h + 2, PAL.cyan);
+            gfx_text_center(CW / 2, y + (h - 14) / 2, modes[i],
+                            on ? PAL.cyan : PAL.white, 2);
+        }
+        gfx_text_center(CW / 2, HINT_Y, "ROTATE SELECT MODE - PUSH ENTER - BACK", PAL.dim, 0);
         return;
     }
+    render_perf_mode_boxes();
 
     if (g.perf_mode == 2 && g.perf_state == 0) {
         /* Custom setup: values + CONFIRM only, no speed/time. */
@@ -668,7 +678,7 @@ static void render_perf(void) {
         panel_box((CW - cw2) / 2, cy2, cw2, chh, fc, false);
         if (fc) gfx_rect((CW - cw2) / 2 - 1, cy2 - 1, cw2 + 2, chh + 2, PAL.cyan);
         gfx_text_center(CW / 2, cy2 + (chh - 14) / 2, "CONFIRM", fc ? PAL.cyan : PAL.text, 2);
-        gfx_text_center(CW / 2, HINT_Y, "L/R SELECT  PUSH EDIT  UP/DN FOCUS  UP@START MODE", PAL.dim, 0);
+        gfx_text_center(CW / 2, HINT_Y, "ROTATE FOCUS - PUSH EDIT/CONFIRM - BACK", PAL.dim, 0);
         if (g.perf_edit) render_perf_edit();
         return;
     }
@@ -702,7 +712,7 @@ static void render_perf(void) {
     gfx_text_center(CW / 2, HINT_Y - 24, st, sc, 1);
     if (!has_fix) gfx_text(6, HINT_Y, "PUSH: GPS DEBUG (ACQUIRE) - BACK", PAL.orange, 0);
     else if (g.perf_state == 0 || g.perf_state == 3)
-        gfx_text(6, HINT_Y, "PUSH ARM - DOWN RECORDS - UP MODE - BACK", PAL.dim, 0);
+        gfx_text(6, HINT_Y, "PUSH ARM - ROT DN RECORDS - ROT UP MODE - BACK", PAL.dim, 0);
     else
         gfx_text(6, HINT_Y, "PUSH CANCEL - BACK", PAL.dim, 0);
     if (g.perf_edit) render_perf_edit();
@@ -772,7 +782,7 @@ static void draw_nav_menu(void) {
         if (i == g.nav_sel) gfx_fill(bx + 4, y - 2, bw - 8, rh - 2, PAL.seltint);
         gfx_text(bx + 12, y, items[i], i == g.nav_sel ? PAL.yellow : PAL.text, 1);
     }
-    gfx_text(bx + 8, by + bh - 11, "UP/DN  PUSH OK", PAL.dim, 0);
+    gfx_text(bx + 8, by + bh - 11, "ROTATE  PUSH OK", PAL.dim, 0);
 }
 
 static void render_nav(void) {
@@ -923,7 +933,7 @@ static void render_wifi_scan_list(void) {
         gfx_text(16, y + 23, meta, saved ? PAL.green : PAL.dim, 0);
         y += rh;
     }
-    gfx_text(6, HINT_Y, "UP/DN SELECT - PUSH CONNECT - BACK", PAL.dim, 0);
+    gfx_text(6, HINT_Y, "ROTATE SELECT - PUSH CONNECT - BACK", PAL.dim, 0);
 }
 
 static void render_wifi_setup(void) {
@@ -959,37 +969,13 @@ static void render_wifi_setup(void) {
 
 static void track_grid_move(int *idx, int n, int d, int lr) {
     if (!idx || n <= 0) return;
-    int rows = (n + 1) / 2;
-    int row = *idx / 2;
-    int col = *idx % 2;
-    if (d) {
-        row += d;
-        if (row < 0) row = 0;
-        if (row >= rows) row = rows - 1;
-    }
-    if (lr) {
-        col += lr;
-        if (col < 0) col = 0;
-        if (col > 1) col = 1;
-    }
-    if (row == rows - 1 && (n & 1) && col > 0) col = 0;
-    int v = row * 2 + col;
-    if (v >= n) v = n - 1;
-    *idx = v;
+    int step = d ? d : lr;
+    if (!step) return;
+    *idx = ((*idx + step) % n + n) % n;
 }
 
-static void draw_track_card(int x, int y, const track_t *t, bool sel, const char *tag) {
-    gfx_pxbox(x, y, TRACK_CARD_W, TRACK_CARD_H,
-              sel ? PAL.cyan : PAL.line, 1, PAL.panel);
-    map_draw_thumb(x + 2, y + 2, TRACK_CARD_W - 4, TRACK_CARD_H - 26,
-                   t, sel ? PAL.yellow : PAL.curtrace);
-    gfx_fill(x + 2, y + TRACK_CARD_H - 22, TRACK_CARD_W - 4, 20, PAL.panel);
-    char name[24];
-    snprintf(name, sizeof name, "%s", t->name);
-    gfx_text(x + 5, y + TRACK_CARD_H - 17, name, sel ? PAL.white : PAL.text, 1);
-    if (tag && tag[0]) gfx_text_right(x + TRACK_CARD_W - 5, y + 5, tag, PAL.gold, 0);
-}
-
+/* Tracks / Track Edit are a single-column list on 6.0 so the rotary encoder
+ * can step through every track with UP/DOWN. */
 static void render_track_grid(const char *title, int sel, bool edit_mode,
                               const char *right_info) {
     gfx_fill(0, 0, CW, CH, PAL.stage);
@@ -1002,35 +988,37 @@ static void render_track_grid(const char *title, int sel, bool edit_mode,
     }
     if (sel < 0) sel = 0;
     if (sel >= g.ntracks) sel = g.ntracks - 1;
-    int row = sel / 2;
-    int start = row * 2;
-    int x0 = TRACK_GRID_X;
-    int x1 = TRACK_GRID_X + TRACK_CARD_W + TRACK_GRID_GAP;
-    if (start < g.ntracks)
-        draw_track_card(x0, TRACK_GRID_Y, &g.tracks[start], sel == start,
-                        g.tracks[start].geo ? "GPS" : NULL);
-    if (start + 1 < g.ntracks)
-        draw_track_card(x1, TRACK_GRID_Y, &g.tracks[start + 1], sel == start + 1,
-                        g.tracks[start + 1].geo ? "GPS" : NULL);
-    char page[32];
-    snprintf(page, sizeof page, "%d/%d", sel + 1, g.ntracks);
-    gfx_text(TRACK_GRID_X, TRACK_GRID_Y + TRACK_CARD_H + 6, page, PAL.cyan, 1);
-    bool blink = ((int)(g.now / 350)) % 2 == 0;
-    if (blink) {
-        int cx = TRACK_GRID_X + TRACK_CARD_W + TRACK_GRID_GAP / 2;
-        int rows = (g.ntracks + 1) / 2;
-        int base = TRACK_GRID_Y + TRACK_CARD_H;
-        if (row > 0) {
-            for (int k = 0; k < 6; k++)
-                gfx_hline(cx - k, base + 1 + k, 2 * k + 1, PAL.cyan);
-        }
-        if (row < rows - 1) {
-            for (int k = 0; k < 6; k++)
-                gfx_hline(cx - k, base + 13 - k, 2 * k + 1, PAL.cyan);
-        }
+    const int K = (CH >= 300) ? 5 : 4;
+    int start, end;
+    windowed(g.ntracks, sel, K, &start, &end);
+    const int top = 24, bottom = HINT_Y - 4;
+    const int rh = (bottom - top) / K;
+    for (int i = start; i < end; i++) {
+        track_t *t = &g.tracks[i];
+        int y = top + (i - start) * rh;
+        int ph = rh - 4;
+        bool on = i == sel;
+        panel_box(8, y, CW - 16, ph, on, false);
+        if (on) gfx_rect(7, y - 1, CW - 14, ph + 2, PAL.cyan);
+        int tw = 48, th = ph - 8;
+        if (th > 44) th = 44;
+        if (th < 12) th = 12;
+        map_draw_thumb(14, y + 4, tw, th, t, on ? PAL.yellow : PAL.curtrace);
+        int tx = 14 + tw + 10;
+        gfx_text(tx, y + 6, t->name, on ? PAL.white : PAL.text, 1);
+        char line[48];
+        snprintf(line, sizeof line, "%s  %.0fm%s", t->geo ? "GPS" : "LOCAL",
+                 (double)t->lengthM, t->reverse ? "  CCW" : "");
+        gfx_text(tx, y + ph - 15, line, PAL.dim, 0);
+        if (on) gfx_text_right(CW - 16, y + 6, ">", PAL.cyan, 1);
     }
-    hint_c(edit_mode ? "L/R SELECT - U/D PAGE - PUSH EDIT"
-                     : "L/R SELECT - U/D PAGE - PUSH ENTER", HINT_Y);
+    if (start > 0) gfx_text(CW - 12, top + 2, "^", PAL.cyan, 1);
+    if (end < g.ntracks) gfx_text(CW - 12, bottom - 13, "v", PAL.cyan, 1);
+    char page[16];
+    snprintf(page, sizeof page, "%d/%d", sel + 1, g.ntracks);
+    gfx_text_right(CW - 8, HINT_Y, page, PAL.cyan, 0);
+    hint_c(edit_mode ? "ROTATE SELECT - PUSH EDIT - BACK"
+                     : "ROTATE SELECT - PUSH OPEN - BACK", HINT_Y);
 }
 
 /* ================= TRACK EDIT ================= */
@@ -1083,7 +1071,8 @@ static void render_settings(void) {
     /* scroll indicators */
     if (start > 0) gfx_text(CW - 10, 4, "^", PAL.dim, 1);
     if (end < SETTINGS_COUNT) gfx_text(CW - 10, y0 + K * h - 14, "v", PAL.dim, 1);
-    hint_c("UP/DN SELECT - L/R ADJUST - PUSH ACTION", HINT_Y);
+    hint_c(g.set_edit ? "ROTATE ADJUST - PUSH SAVE - BACK CANCEL"
+                      : "ROTATE SELECT - PUSH OPEN - BACK", HINT_Y);
 }
 
 /* ================= FLASH MAP ================= */
@@ -1225,8 +1214,10 @@ static void render_sound(void) {
     int y = y0;
     for (int i = 0; i < 5; i++) {
         bool on = i == g.sel;
+        bool ed = on && s_sound_edit;
         int ph = h - 4;
         panel_box(10, y, CW - 20, ph, on, false);
+        if (ed) gfx_rect(9, y - 1, CW - 18, ph + 2, PAL.cyan);
         gfx_text(20, y + (ph - 14) / 2, keys[i], PAL.text, 2);
         char v[16];
         if (i == 0) snprintf(v, sizeof v, "%d%%", g.set_sound_vol);
@@ -1235,10 +1226,11 @@ static void render_sound(void) {
             bool b = i == 1 ? g.set_snd_confirm : (i == 2 ? g.set_snd_calib : g.set_snd_fix);
             strcpy(v, b ? "ON" : "OFF");
         }
-        gfx_text_right(CW - 18, y + (ph - 14) / 2, v, PAL.cyan, 2);
+        gfx_text_right(CW - 18, y + (ph - 14) / 2, v, ed ? PAL.yellow : PAL.cyan, 2);
         y += h;
     }
-    hint_c("UP/DN SELECT - L/R VOLUME - PUSH ACTION - BACK", HINT_Y);
+    hint_c(s_sound_edit ? "ROTATE VOLUME - PUSH SAVE - BACK CANCEL"
+                        : "ROTATE SELECT - PUSH OPEN/EDIT - BACK", HINT_Y);
 }
 
 /* ================= IMU DEBUG (real MPU6050) ================= */
@@ -1328,7 +1320,7 @@ static void render_mode_select(void) {
     const int bh = (HINT_Y - 4 - y0 - gap) / 2;
     mode_box(y0, bh, "NEW TRACK", "MAP + RACE MODE", g.sel == 0);
     mode_box(y0 + bh + gap, bh, "RECORDED TRACK", "KNOWN TRACK", g.sel == 1);
-    hint_c("UP/DOWN SELECT - PUSH ENTER - BACK", HINT_Y);
+    hint_c("ROTATE SELECT - PUSH ENTER - BACK", HINT_Y);
 }
 
 /* ================= MOUNT SELECT ================= */
@@ -1585,7 +1577,7 @@ static void render_rec_lap_select(void) {
     }
     char b[32]; snprintf(b, sizeof b, "%d LAPS SELECTED", rec_selected_count());
     gfx_text(6, CH - 24, b, PAL.dim, 0);
-    gfx_text_center(CW / 2, CH - 12, "UP/DN SELECT  PUSH TOGGLE/BUILD  BACK", PAL.dim, 0);
+    gfx_text_center(CW / 2, CH - 12, "ROTATE SELECT  PUSH TOGGLE/BUILD  BACK", PAL.dim, 0);
 }
 
 static void render_rec_preview(void) {
@@ -1793,8 +1785,9 @@ static void render_racing_panel(bool recorded, engine_t *e, float dt) {
         int sats_vis = real ? gp->sats_visible : g.gnss.visible;
         float hdop = real ? gp->hdop : g.gnss.hdop;
         int fix = real ? gp->fix_type : g.gnss.fix;
-        float alt = real ? gp->alt : engine_alt_m(e);
-        int hdg = real && gp->has_pos ? (int)lroundf(gp->course) : (int)lroundf(engine_heading_deg(e));
+        float alt = real ? gp->alt : (e->track ? engine_alt_m(e) : 0.0f);
+        int hdg = real && gp->has_pos ? (int)lroundf(gp->course) :
+                  (e->track ? (int)lroundf(engine_heading_deg(e)) : 0);
 
         /* large G-G plot on the left, with absolute FWD/RIGHT/LEFT/REV
          * component values in its four corners */
@@ -1819,12 +1812,12 @@ static void render_racing_panel(bool recorded, engine_t *e, float dt) {
         /* speed + distance, same information as before */
         const int cx2 = gx + gw + 40;
         const int rx2 = CW - 12;
-        int sx = (int)lroundf(engine_speed_kmh(e));
+        int sx = e->track ? (int)lroundf(engine_speed_kmh(e)) : 0;
         snprintf(b, sizeof b, "%d", sx);
         gfx_text(cx2, 20, "SPEED", PAL.dim, 0);
         gfx_text(cx2 - 4, 28, b, PAL.white, 6);
         gfx_text(cx2 + 2, 84, "KM/H", PAL.dim, 0);
-        snprintf(b, sizeof b, "%.0f M", engine_dist_m(e));
+        snprintf(b, sizeof b, "%.0f M", e->track ? engine_dist_m(e) : 0.0f);
         gfx_text(cx2 + 2, 102, "DIST", PAL.dim, 0);
         gfx_text(cx2 + 2, 114, b, PAL.cyan, 1);
 
@@ -1854,13 +1847,15 @@ static void render_racing_panel(bool recorded, engine_t *e, float dt) {
     } else {
         gfx_fill(0, 0, CW, CH, PAL.stage);
         title_c("SECTOR SPLITS", 6);
-        int n = (recorded && e->track) ? e->track->nsec : g.session_nsec;
+        int n = e->track ? ((recorded && e->track) ? e->track->nsec : g.session_nsec) : 0;
         const float *sections = (recorded && e->track) ? e->track->sections : g.sessionSections;
         float deltas[MAX_SECTIONS];
-        engine_section_deltas(e, deltas);
         int cur = -1;
-        float prog = engine_progress(e);
-        for (int i = 0; i < n; i++) if (prog <= sections[i]) { cur = i; break; }
+        if (n) {
+            engine_section_deltas(e, deltas);
+            float prog = engine_progress(e);
+            for (int i = 0; i < n; i++) if (prog <= sections[i]) { cur = i; break; }
+        }
         if (cur < 0) cur = n - 1;
         if (!n) {
             hint_c("NO SECTION DATA", 80);
@@ -1924,7 +1919,7 @@ static void render_lap_select(void) {
     for (int i = 0; i < g.engine.nLaps; i++) if (g.lapChecked[i]) nsel++;
     snprintf(b, sizeof b, "PICKED %d / MIN 2", nsel);
     gfx_text(lx, CH - 34, b, PAL.dim, 0);
-    gfx_text(lx, CH - 20, "PUSH CHECK - 2xPUSH GO", PAL.dim, 0);
+    gfx_text(lx, CH - 20, "ROTATE SELECT - PUSH CHECK - 2xPUSH GO", PAL.dim, 0);
 }
 
 /* ================= SECTION MARKING ================= */
@@ -1954,7 +1949,7 @@ static void render_section(void) {
         snprintf(b, sizeof b, "CAND %d%%", (int)(g.sec_cand * 100));
         gfx_text(rx, 78, b, PAL.yellow, 1);
     }
-    gfx_text(rx, CH - 70, "UP/DOWN MOVE", PAL.dim, 1);
+    gfx_text(rx, CH - 70, "ROTATE MOVE", PAL.dim, 1);
     gfx_text(rx, CH - 54, "PUSH MARK", PAL.dim, 1);
     gfx_text(rx, CH - 38, "2xPUSH FINISH", PAL.dim, 1);
     gfx_text(rx, CH - 22, "BACK EXIT", PAL.dim, 1);
@@ -1981,13 +1976,15 @@ static uint16_t vehicle_dark(int stored) {
 }
 
 static void vehicle_logo(int x, int y, int w, int h, int type, bool on) {
-    (void)w; (void)h; (void)on;
-    if (type < 0 || type >= VEH_COUNT) return;
+    (void)on;
+    if (type < 0 || type >= VEH_COUNT || w <= 0 || h <= 0) return;
     const uint16_t *px = VEH_LOGOS[type];
     const uint8_t *mask = VEH_LOGOS_MASK[type];
-    for (int row = 0; row < VEH_LOGO_H; row++) {
-        for (int col = 0; col < VEH_LOGO_W; col++) {
-            int i = row * VEH_LOGO_W + col;
+    for (int row = 0; row < h; row++) {
+        int sy = row * VEH_LOGO_H / h;
+        for (int col = 0; col < w; col++) {
+            int sx = col * VEH_LOGO_W / w;
+            int i = sy * VEH_LOGO_W + sx;
             if (!(mask[i >> 3] & (1u << (i & 7)))) continue;
             gfx_pixel(x + col, y + row, px[i]);
         }
@@ -1999,21 +1996,31 @@ static void render_vehicle(void) {
     title_c((s_vehicle_after == VEH_AFTER_SAVE_LOG ||
              s_vehicle_after == VEH_AFTER_SAVE_NEW) ?
             "SAVE RACE LOG - VEHICLE" : "SELECT VEHICLE", 3);
-    const int bx = 8, by = 20, gap = 8;
-    const int bw = (CW - bx * 2 - gap * 2) / 3;
-    const int bh = (HINT_Y - 6 - by - 5) / 2;
-    for (int i = 0; i < VEH_COUNT; i++) {
-        int col = i % 3, row = i / 3;
-        int x = bx + col * (bw + gap), y = by + row * (bh + 5);
+    const int K = (CH >= 300) ? 6 : 5;
+    int start, end;
+    windowed(VEH_COUNT, g.sel, K, &start, &end);
+    const int top = 24, bottom = HINT_Y - 4;
+    const int rh = (bottom - top) / K;
+    for (int i = start; i < end; i++) {
+        int y = top + (i - start) * rh;
+        int ph = rh - 4;
         bool on = i == g.sel;
-        gfx_pxbox(x, y, bw, bh, on ? PAL.cyan : PAL.line, 1,
-                  on ? PAL.seltint : PAL.panel);
-        int ly = y + (bh - VEH_LOGO_H - 14) / 2;
-        vehicle_logo(x + (bw - VEH_LOGO_W) / 2, ly, VEH_LOGO_W, VEH_LOGO_H, i, on);
-        gfx_text_center(x + bw / 2, ly + VEH_LOGO_H + 3, VEH_NAMES[i],
-                        on ? VEH_COLORS[i] : PAL.dim, 1);
+        panel_box(10, y, CW - 20, ph, on, false);
+        if (on) gfx_rect(9, y - 1, CW - 18, ph + 2, VEH_COLORS[i]);
+        gfx_fill(13, y + 3, 4, ph - 6, VEH_COLORS[i]);
+        int isz = ph - 8;
+        if (isz > 36) isz = 36;
+        if (isz < 16) isz = 16;
+        vehicle_logo(22, y + (ph - isz) / 2, isz, isz, i, on);
+        int tx = 22 + isz + 10;
+        gfx_text(tx, y + (ph - 14) / 2, VEH_FULL[i],
+                 on ? VEH_COLORS[i] : PAL.text, 2);
+        gfx_text_right(CW - 18, y + (ph - 8) / 2, VEH_NAMES[i],
+                       on ? PAL.white : PAL.dim, 1);
     }
-    hint_c("L/R U/D SELECT - PUSH CONFIRM", HINT_Y);
+    if (start > 0) gfx_text(CW - 12, top + 2, "^", PAL.cyan, 1);
+    if (end < VEH_COUNT) gfx_text(CW - 12, bottom - 13, "v", PAL.cyan, 1);
+    hint_c("ROTATE SELECT - PUSH CONFIRM - BACK", HINT_Y);
 }
 
 
@@ -2036,7 +2043,7 @@ static void render_naming(void) {
             gfx_text(x0 + i * step, row_y, ch, PAL.glyphoff, 0);
         }
     }
-    hint_c("LEFT/RIGHT LETTER - PUSH SAVE", HINT_Y);
+    hint_c("ROTATE LETTER - PUSH SAVE", HINT_Y);
 }
 
 /* ================= TRACK LIST ================= */
@@ -2143,28 +2150,39 @@ static void render_track_start(void) {
     map_start_line_arrow_m(&s_map, sp, st, s_edit_width,
                            s_edit_reverse ? PAL.orange : PAL.red);
 
-    const char *names[4] = {"START", "WIDTH", "OFFSET", "DIR"};
-    char vals[4][16];
+    const char *names[5] = {"START", "WIDTH", "OFFSET", "DIR", "SAVE"};
+    char vals[5][16];
     snprintf(vals[0], sizeof vals[0], "%.1f%%", g.start_f * 100.0f);
     snprintf(vals[1], sizeof vals[1], "%.1fm", (double)s_edit_width);
     snprintf(vals[2], sizeof vals[2], "%+.1fm", (double)s_edit_offset);
     snprintf(vals[3], sizeof vals[3], "%s", s_edit_reverse ? "CCW" : "CW");
+    snprintf(vals[4], sizeof vals[4], ">");
     int rx = mapw + 12;
-    const int frh = (CH - 30 - 100) / 4;
-    for (int i = 0; i < 4; i++) {
-        int y = 30 + i * frh;
+    const int list_top = 28, list_bottom = CH - 72;
+    const int frh = (list_bottom - list_top) / 5;
+    for (int i = 0; i < 5; i++) {
+        int y = list_top + i * frh;
         int ph = frh - 4;
         int ty = y + (ph - 11) / 2;
         bool on = i == s_edit_field;
+        bool ed = on && s_start_edit;
         panel_box(rx, y, CW - rx - 8, ph, on, false);
+        if (ed) gfx_rect(rx - 1, y - 1, CW - rx - 6, ph + 2, PAL.cyan);
         gfx_text(rx + 7, ty, names[i], on ? PAL.white : PAL.text, 1);
         gfx_text_right(CW - 16, ty, vals[i],
-                       i == 3 ? (s_edit_reverse ? PAL.orange : PAL.green) : PAL.cyan, 1);
+                       ed ? PAL.yellow :
+                       (i == 3 ? (s_edit_reverse ? PAL.orange : PAL.green) :
+                        (i == 4 ? PAL.green : PAL.cyan)), 1);
     }
-    gfx_text(rx, CH - 62, "UP/DN FIELD", PAL.dim, 0);
-    gfx_text(rx, CH - 48, "L/R ADJUST", PAL.dim, 0);
-    blink_box(rx, CH - 36, CW - rx - 8, 22, "CONFIRM", PAL.green);
-    gfx_text(rx, CH - 10, "BACK CANCEL", PAL.dim, 0);
+    if (s_start_edit) {
+        gfx_text(rx, CH - 62, "ROTATE ADJUST", PAL.dim, 0);
+        gfx_text(rx, CH - 48, "PUSH DONE", PAL.dim, 0);
+        gfx_text(rx, CH - 10, "BACK CANCEL", PAL.dim, 0);
+    } else {
+        gfx_text(rx, CH - 62, "ROTATE SELECT", PAL.dim, 0);
+        gfx_text(rx, CH - 48, "PUSH EDIT/SAVE", PAL.dim, 0);
+        gfx_text(rx, CH - 10, "BACK EXIT", PAL.dim, 0);
+    }
 }
 
 #define HIST_PREVIEW_PTS 96
@@ -2281,7 +2299,7 @@ static void render_history(void) {
         gfx_text(tx, y + (ph - 11) / 2, b, PAL.white, 1);
         gfx_text_right(CW - 8, y + (ph - 11) / 2, laps, PAL.cyan, 1);
     }
-    hint_c("UP/DN/L/R SELECT - PUSH OPEN - BACK", HINT_Y);
+    hint_c("ROTATE SELECT - PUSH OPEN - BACK", HINT_Y);
 }
 
 /* ================= HISTORY DETAIL ================= */
@@ -2539,7 +2557,7 @@ static void render_sat_page(void) {
     gfx_text(c_az, 38, "AZ", PAL.dim, 0);
     gfx_text(c_u, 38, "U", PAL.dim, 0);
 
-    const int srh = (CH - 50 - 16) / 8;
+    const int srh = (HINT_Y - 4 - 50) / 8;
     for (int r = 0; r < 8 && r < no; r++) {
         gps_sat_t *s = &gp->sats[order[r]];
         int y = 50 + r * srh;
@@ -2561,6 +2579,7 @@ static void render_sat_page(void) {
         if (s->used) gfx_text(c_u, y, "*", PAL.green, 1);
     }
     if (no == 0) gfx_text(6, 50, "no satellites", PAL.dim, 1);
+    gfx_text_center(CW / 2, HINT_Y, "ROTATE PAGE - BACK", PAL.dim, 0);
 }
 
 /* ================= GPS DEBUG (real NEO-M9N over UART1) ================= */
@@ -2648,8 +2667,9 @@ static void render_gps_debug(void) {
 
     /* bottom box: live raw NMEA (latest sentence, wrapped over 2 lines) */
     const int by = ly + 62 + ls * 5 + 8;
-    const int bh = CH - by - 8;
+    const int bh = HINT_Y - 4 - by;
     gfx_pxbox(4, by, CW - 8, bh, PAL.line, 1, PAL.surface);
+    gfx_text_center(CW / 2, HINT_Y, "ROTATE PAGE - BACK", PAL.dim, 0);
     const char *raw = gp->raw_n ? gp->raw[0] : "";
     int len = (int)strlen(raw);
     const int wrap = (CW - 24) / 9;
@@ -2681,7 +2701,7 @@ static void render_phone(void) {
         gfx_text_center(CW / 2, 138, b, PAL.dim, 0);
         gfx_text_center(CW / 2, 170, "PUSH TO VIEW", PAL.white, 1);
         gfx_text_center(CW / 2, 198, "OPEN NAVBRIDGE ON PHONE", PAL.dim, 0);
-        gfx_text_center(CW / 2, 214, "L/R PAGE - BACK HOME", PAL.dim, 0);
+        gfx_text_center(CW / 2, 214, "PUSH OPEN - BACK", PAL.dim, 0);
         return;
     }
 
@@ -2944,16 +2964,18 @@ static void media_clock(char *out, int cap, int ms) {
 
 static bool s_lyr_menu;
 static int s_lyr_menu_sel;
+static bool s_lyr_edit;
+#define MEDIA_MENU_N 8
 static const char *LYR_MODES[5] = {"AUTO", "LRCLIB", "NETEASE", "NOTIF", "TITLE"};
 
 static void media_lyric_menu(void) {
     const int w = 240, x = CW - w - 10, y = 12;
     const int h = CH - 24;
-    const int rh = (h - 22 - 26) / 6;
+    const int rh = (h - 22 - 26) / MEDIA_MENU_N;
     gfx_fill(x, y, w, h, PAL.panel);
     gfx_rect(x, y, w, h, PAL.cyan);
-    gfx_text(x + 8, y + 6, "LYRIC SOURCE", PAL.cyan, 1);
-    for (int i = 0; i < 6; i++) {
+    gfx_text(x + 8, y + 6, "MEDIA MENU", PAL.cyan, 1);
+    for (int i = 0; i < MEDIA_MENU_N; i++) {
         int ry = y + 22 + i * rh;
         bool sel = i == s_lyr_menu_sel;
         bool cur = i == btmap_media_lyric_mode();
@@ -2961,13 +2983,36 @@ static void media_lyric_menu(void) {
         if (i < 5) {
             gfx_text(x + 12, ry + 3, LYR_MODES[i], sel ? PAL.white : PAL.text, 1);
             if (cur) gfx_text_right(x + w - 12, ry + 3, "*", PAL.cyan, 1);
+        } else if (i == 5) {
+            char b[32];
+            snprintf(b, sizeof b, "NE OFFSET %dms%s", btmap_media_lyric_offset(),
+                     sel && s_lyr_edit ? " *" : "");
+            gfx_text(x + 12, ry + 3, b,
+                     sel ? (s_lyr_edit ? PAL.yellow : PAL.white) : PAL.text, 0);
+        } else if (i == 6) {
+            gfx_text(x + 12, ry + 3, "PREV TRACK", sel ? PAL.white : PAL.text, 1);
         } else {
-            char b[24];
-            snprintf(b, sizeof b, "NE OFFSET %dms", btmap_media_lyric_offset());
-            gfx_text(x + 12, ry + 3, b, sel ? PAL.white : PAL.text, 0);
+            gfx_text(x + 12, ry + 3, "NEXT TRACK", sel ? PAL.white : PAL.text, 1);
         }
     }
-    gfx_text(x + 8, y + h - 14, "UP/DN  L/R OFFSET  PUSH  BACK", PAL.dim, 0);
+    gfx_text(x + 8, y + h - 14,
+             s_lyr_edit ? "ROTATE OFFSET - PUSH OK - BACK" : "ROTATE SELECT - PUSH OK - BACK",
+             PAL.dim, 0);
+}
+
+static void media_exec(const char *cmd, const char *msg, int hit) {
+    if (!btmap_subscribed()) { app_toast("NO BT LINK"); return; }
+    s_media_hit = hit;
+    s_media_hit_us = esp_timer_get_time();
+    btmap_media_cmd(cmd);
+    app_toast(msg);
+}
+
+static void media_send_lyric_offset(void) {
+    char c[28];
+    snprintf(c, sizeof c, "LYROFFSET,%d", btmap_media_lyric_offset());
+    if (btmap_subscribed()) btmap_media_cmd(c);
+    else app_toast("NO BT LINK");
 }
 
 static void render_media(void) {
@@ -2980,9 +3025,10 @@ static void render_media(void) {
         gfx_text_center(CW / 2, my + 70, btmap_connected() ? "BT CONNECTED" : "BT NO LINK",
                         btmap_connected() ? PAL.green : PAL.red, 1);
         gfx_text_center(CW / 2, my + 104, "PUSH TO ENTER", PAL.yellow, 1);
-        gfx_text_center(CW / 2, HINT_Y, "L/R PAGE - BACK HOME", PAL.dim, 0);
+        gfx_text_center(CW / 2, HINT_Y, "PUSH ENTER - BACK", PAL.dim, 0);
         return;
     }
+    gfx_text(10, 4, "ROT VOL - PUSH PLAY - HOLD MENU - BACK", PAL.dim, 0);
 
     gfx_fill(0, 0, CW, CH, media_bg_color());
     bool playing = btmap_media_playing();
@@ -3460,11 +3506,13 @@ static void render_color_tune(void) {
     for (int i = 0; i < 2; i++) {
         int y = ay + i * 40;
         bool on = i == g.sel;
+        bool ed = on && s_color_edit;
         panel_box(rx, y, rw, rh, on, false);
+        if (ed) gfx_rect(rx - 1, y - 1, rw + 2, rh + 2, PAL.cyan);
         gfx_text(rx + 8, y + 9, keys[i], PAL.text, 1);
         if (i == 1) snprintf(b, sizeof b, "%d", vals[i]);
         else snprintf(b, sizeof b, "%d%%", vals[i]);
-        gfx_text_right(rx + rw - 8, y + 9, b, on ? PAL.yellow : PAL.cyan, 1);
+        gfx_text_right(rx + rw - 8, y + 9, b, ed ? PAL.yellow : (on ? PAL.cyan : PAL.cyan), 1);
     }
 
     uint16_t accent = btmap_album_accent565();
@@ -3480,7 +3528,8 @@ static void render_color_tune(void) {
     gfx_text(rx, by2 + 18, b, PAL.dim, 0);
     gfx_text(rx, by2 + 32, btmap_album_black_dominant() ? "BLACK DOMINANT" : "COLOUR DOMINANT",
              btmap_album_black_dominant() ? PAL.white : PAL.dim, 0);
-    hint_c("UP/DN SELECT - L/R ADJUST - PUSH SAVE - BACK", HINT_Y);
+    hint_c(s_color_edit ? "ROTATE ADJUST - PUSH SAVE - BACK EXIT"
+                        : "ROTATE SELECT - PUSH EDIT - BACK", HINT_Y);
 }
 
 /* ================= dispatch ================= */
@@ -3490,6 +3539,8 @@ void screens_render(void) {
     case SC_RACE_MENU: render_race_menu(); break;
     case SC_NAV_MENU: render_nav_menu(); break;
     case SC_PERF: render_perf(); break;
+    case SC_PERF_RECORDS: render_perf_records(); break;
+    case SC_PERF_RECORD_DETAIL: render_perf_record_detail(); break;
     case SC_NAV: render_nav(); break;
     case SC_PHONE: render_phone(); break;
     case SC_MEDIA: render_media(); break;
@@ -3557,11 +3608,15 @@ void screens_enter(scid_t id) {
         g.sel = 0;
         break;
     case SC_PERF_RECORD_DETAIL:
+        if (g.perf_rec_n > 0) {
+            if (g.sel < 0) g.sel = 0;
+            if (g.sel >= g.perf_rec_n) g.sel = g.perf_rec_n - 1;
+        } else g.sel = 0;
         break;
     case SC_NAV: g.entered = false; g.nav_menu = 0; g.nav_sel = 0; break;
     case SC_PHONE: g.entered = false; break;
     case SC_MEDIA:
-        g.entered = false; s_media_hit = -1; s_lyr_menu = false;
+        g.entered = false; s_media_hit = -1; s_lyr_menu = false; s_lyr_edit = false;
         input_reset_encoder();
         break;
     case SC_WIFI_SETUP:
@@ -3638,6 +3693,7 @@ void screens_enter(scid_t id) {
         s_edit_width = START_LINE_WIDTH_M;
         s_edit_offset = 0;
         s_edit_reverse = false;
+        s_start_edit = false;
         if (t) {
             s_edit_width = t->start_width > 0 ? t->start_width : START_LINE_WIDTH_M;
             s_edit_offset = t->start_offset;
@@ -3653,13 +3709,13 @@ void screens_enter(scid_t id) {
         }
         break;
     }
-    case SC_SOUND: g.sel = 0; break;
+    case SC_SOUND: g.sel = 0; s_sound_edit = false; break;
     case SC_IMU_DEBUG: g.i_gmax = 0; break;   /* keep the boot-pose zero offsets */
     case SC_GPS_DEBUG: gps_begin(); g.dbg_page = 0; break;
     case SC_BTN_DEBUG: break;
     case SC_FLASH: break;
     case SC_COVER_TEST: cover_test_capture(); break;
-    case SC_COLOR_TUNE: g.sel = 0; break;
+    case SC_COLOR_TUNE: g.sel = 0; s_color_edit = false; break;
     case SC_HISTORY: break;
     case SC_HISTORY_DETAIL:
         g.sel = 0;
@@ -4163,7 +4219,7 @@ static void open_race_item(int i) {
     if (i == 0) app_go(SC_MODE_SELECT, 1);
     else if (i == 1) { g.entered = true; g.hist_sel = 0; app_go(SC_HISTORY, 1); }
     else if (i == 2) { app_go(SC_TRACK_EDIT, 1); g.entered = true; }
-    else { app_go(SC_PERF, 1); g.entered = true; g.perf_state = 0; g.perf_time = 0; }
+    else { app_go(SC_PERF, 1); }   /* mode-select screen first (ROTATE + PUSH ENTER) */
 }
 
 static void open_nav_item(int i) {
@@ -4195,11 +4251,11 @@ void screens_handle(const event_t *ev) {
     switch (g.cur) {
     case SC_HOME:
         if (ev->type != EV_PRESS) return;
-        if (ev->button == BTN_LEFT || ev->button == BTN_RIGHT) {
-            g.homeIndex ^= 1;
-        } else if (ev->button == BTN_UP || ev->button == BTN_DOWN) {
-            g.homeIndex ^= 2;
-        } else if (ev->button == BTN_PUSH) {
+        if (ev->button == BTN_UP || ev->button == BTN_LEFT) {
+            g.homeIndex = (g.homeIndex + 3) % 4;
+        } else if (ev->button == BTN_DOWN || ev->button == BTN_RIGHT) {
+            g.homeIndex = (g.homeIndex + 1) % 4;
+        } else if (ev->button == BTN_PUSH || ev->button == BTN_OK) {
             if (g.homeIndex == 0) app_go(SC_SPORTS_MENU, 1);
             else if (g.homeIndex == 1) app_go(SC_NAV_MENU, 1);
             else if (g.homeIndex == 2) { app_go(SC_MEDIA, 1); g.entered = true; }
@@ -4260,7 +4316,6 @@ void screens_handle(const event_t *ev) {
             return;
         }
         if (!g.entered) {
-            if (lr) { app_go_home(lr); return; }
             if (ev->type != EV_PRESS) return;
             if (ev->button == BTN_PUSH) { g.entered = true; nav_set_active(true); nav_refresh(); }
             else if (ev->button == BTN_BACK) app_back();
@@ -4273,7 +4328,6 @@ void screens_handle(const event_t *ev) {
 
     case SC_PHONE:
         if (!g.entered) {
-            if (lr) { app_go_home(lr); return; }
             if (ev->type != EV_PRESS) return;
             if (ev->button == BTN_PUSH) g.entered = true;
             else if (ev->button == BTN_BACK) app_back();
@@ -4285,39 +4339,62 @@ void screens_handle(const event_t *ev) {
 
     case SC_MEDIA:
         if (g.entered && s_lyr_menu) {
+            if (s_lyr_edit) {
+                if (ev->type == EV_PRESS || ev->type == EV_LONG || ev->type == EV_REPEAT) {
+                    int dir = 0;
+                    if (ev->button == BTN_DOWN || ev->button == BTN_RIGHT) dir = 1;
+                    else if (ev->button == BTN_UP || ev->button == BTN_LEFT) dir = -1;
+                    if (dir) {
+                        btmap_set_media_lyric_offset(btmap_media_lyric_offset() + dir * 100);
+                        media_send_lyric_offset();
+                        return;
+                    }
+                    if (ev->type == EV_PRESS &&
+                        (ev->button == BTN_PUSH || ev->button == BTN_OK ||
+                         ev->button == BTN_BACK)) {
+                        s_lyr_edit = false;
+                        return;
+                    }
+                }
+                return;
+            }
             if (ev->type != EV_PRESS) return;
-            if (ev->button == BTN_UP) { s_lyr_menu_sel = (s_lyr_menu_sel + 5) % 6; return; }
-            if (ev->button == BTN_DOWN) { s_lyr_menu_sel = (s_lyr_menu_sel + 1) % 6; return; }
-            if (s_lyr_menu_sel == 5 && (ev->button == BTN_LEFT || ev->button == BTN_RIGHT)) {
-                int ms = btmap_media_lyric_offset() + (ev->button == BTN_RIGHT ? 100 : -100);
-                btmap_set_media_lyric_offset(ms);
-                char c[28];
-                snprintf(c, sizeof c, "LYROFFSET,%d", btmap_media_lyric_offset());
-                if (btmap_subscribed()) btmap_media_cmd(c);
-                else app_toast("NO BT LINK");
+            if (d || lr) {
+                int dir = d ? d : lr;
+                s_lyr_menu_sel = (s_lyr_menu_sel + dir + MEDIA_MENU_N) % MEDIA_MENU_N;
                 return;
             }
             if (ev->button == BTN_PUSH || ev->button == BTN_OK) {
-                if (s_lyr_menu_sel < 5) {
+                int i = s_lyr_menu_sel;
+                if (i < 5) {
                     char c[24];
-                    snprintf(c, sizeof c, "LYRSET,%d", s_lyr_menu_sel);
+                    snprintf(c, sizeof c, "LYRSET,%d", i);
                     if (btmap_subscribed()) btmap_media_cmd(c);
                     else app_toast("NO BT LINK");
+                    s_lyr_menu = false;
+                } else if (i == 5) {
+                    s_lyr_edit = true;
+                    app_toast("ROTATE OFFSET");
+                } else if (i == 6) {
+                    media_exec("PREV", "PREV", 0);
+                    s_lyr_menu = false;
+                } else {
+                    media_exec("NEXT", "NEXT", 2);
+                    s_lyr_menu = false;
                 }
-                s_lyr_menu = false;
                 return;
             }
-            if (ev->button == BTN_BACK) s_lyr_menu = false;
+            if (ev->button == BTN_BACK) { s_lyr_menu = false; s_lyr_edit = false; }
             return;
         }
         if (g.entered && ev->type == EV_LONG &&
             (ev->button == BTN_PUSH || ev->button == BTN_OK)) {
             s_lyr_menu = true;
+            s_lyr_edit = false;
             s_lyr_menu_sel = btmap_media_lyric_mode();
             return;
         }
         if (!g.entered) {
-            if (lr) { app_go_home(lr); return; }
             if (ev->type != EV_PRESS) return;
             if (ev->button == BTN_PUSH) g.entered = true;
             else if (ev->button == BTN_BACK) app_back();
@@ -4326,19 +4403,16 @@ void screens_handle(const event_t *ev) {
             if (ev->button == BTN_BACK) { app_back(); return; }
             int hit = -1;
             const char *cmd = NULL, *msg = NULL;
-            if (ev->button == BTN_UP) { cmd = "VOLUP"; msg = "VOL +"; }
-            else if (ev->button == BTN_DOWN) { cmd = "VOLDOWN"; msg = "VOL -"; }
-            else if (ev->button == BTN_LEFT) { hit = 0; cmd = "PREV"; msg = "PREV"; }
+            if (ev->button == BTN_UP || ev->button == BTN_DOWN) {
+                cmd = ev->button == BTN_UP ? "VOLUP" : "VOLDOWN";
+                msg = ev->button == BTN_UP ? "VOL +" : "VOL -";
+            } else if (ev->button == BTN_LEFT) { hit = 0; cmd = "PREV"; msg = "PREV"; }
             else if (ev->button == BTN_RIGHT) { hit = 2; cmd = "NEXT"; msg = "NEXT"; }
             else if (ev->button == BTN_PUSH || ev->button == BTN_OK) {
                 hit = 1; cmd = "TOGGLE"; msg = "PLAY/PAUSE";
             }
             if (!cmd) return;
-            if (!btmap_subscribed()) { app_toast("NO BT LINK"); return; }
-            s_media_hit = hit;
-            s_media_hit_us = esp_timer_get_time();
-            btmap_media_cmd(cmd);
-            app_toast(msg);
+            media_exec(cmd, msg, hit);
         }
         break;
 
@@ -4391,8 +4465,8 @@ void screens_handle(const event_t *ev) {
 
     case SC_PERF:
         if (!g.entered) {
-            if (ev->type == EV_PRESS && (ev->button == BTN_LEFT || ev->button == BTN_RIGHT)) {
-                int dir = ev->button == BTN_RIGHT ? 1 : -1;
+            if (ev->type == EV_PRESS && (d || lr)) {
+                int dir = d ? d : lr;
                 g.perf_mode_sel = (g.perf_mode_sel + dir + 3) % 3;
                 return;
             }
@@ -4408,7 +4482,7 @@ void screens_handle(const event_t *ev) {
             break;
         }
         if (g.perf_edit) {
-            int dir = ev->button == BTN_UP ? 10 : (ev->button == BTN_DOWN ? -10 : 0);
+            int dir = ev->button == BTN_DOWN ? 10 : (ev->button == BTN_UP ? -10 : 0);
             if ((ev->type == EV_PRESS || ev->type == EV_LONG || ev->type == EV_REPEAT) && dir) {
                 int old = g.perf_custom_focus == 0 ? g.perf_speed_a : g.perf_speed_b;
                 if (g.perf_custom_focus == 0) g.perf_speed_a += dir;
@@ -4509,6 +4583,36 @@ void screens_handle(const event_t *ev) {
         } else if (ev->button == BTN_BACK) app_back();
         break;
 
+    case SC_PERF_RECORDS:
+        if (d && g.perf_rec_n) {
+            g.sel = (g.sel + d + g.perf_rec_n) % g.perf_rec_n;
+            return;
+        }
+        if (lr && g.perf_rec_n) {
+            g.sel = (g.sel + lr + g.perf_rec_n) % g.perf_rec_n;
+            return;
+        }
+        if (ev->type != EV_PRESS) return;
+        if (ev->button == BTN_PUSH) {
+            if (g.perf_rec_n > 0 && g.sel >= 0 && g.sel < g.perf_rec_n)
+                app_go(SC_PERF_RECORD_DETAIL, 1);
+        } else if (ev->button == BTN_BACK) {
+            app_back();
+        }
+        break;
+
+    case SC_PERF_RECORD_DETAIL:
+        if (ev->type == EV_PRESS && ev->button == BTN_BACK) { app_back(); return; }
+        if (d && g.perf_rec_n) {
+            g.sel = (g.sel + d + g.perf_rec_n) % g.perf_rec_n;
+            return;
+        }
+        if (lr && g.perf_rec_n) {
+            g.sel = (g.sel + lr + g.perf_rec_n) % g.perf_rec_n;
+            return;
+        }
+        break;
+
     case SC_TRACK_EDIT:
         if ((d || lr) && g.ntracks) { track_grid_move(&g.sel, g.ntracks, d, lr); return; }
         if (ev->type != EV_PRESS) return;
@@ -4521,16 +4625,18 @@ void screens_handle(const event_t *ev) {
 
     case SC_SETTINGS:
         if (!g.entered) {
-            if (lr) { app_go_home(lr); return; }
             if (ev->type != EV_PRESS) return;
             if (ev->button == BTN_PUSH) g.entered = true;
             else if (ev->button == BTN_BACK) app_back();
         } else {
             if (g.set_edit) {
                 if (ev->type == EV_PRESS || ev->type == EV_LONG || ev->type == EV_REPEAT) {
-                    if (ev->button == BTN_LEFT || ev->button == BTN_RIGHT) {
+                    int dir = 0;
+                    if (ev->button == BTN_DOWN || ev->button == BTN_RIGHT) dir = 1;
+                    else if (ev->button == BTN_UP || ev->button == BTN_LEFT) dir = -1;
+                    if (dir) {
                         int step = g.sel == 8 ? 5 : 10;
-                        int delta = (ev->button == BTN_RIGHT ? step : -step);
+                        int delta = dir * step;
                         if (g.sel == 0) {
                             g.set_brightness += delta;
                             if (g.set_brightness < 10) g.set_brightness = 10;
@@ -4597,8 +4703,8 @@ void screens_handle(const event_t *ev) {
                     g.set_edit = true;
                     g.set_edit_old = g.sel == 0 ? g.set_brightness :
                         (g.sel == 2 ? g.set_ledbright : g.perf_trig_g100);
-                    app_toast(g.sel == 0 ? "BRIGHTNESS - L/R ADJUST" :
-                              g.sel == 2 ? "LED BRIGHT - L/R ADJUST" : "LAUNCH G - L/R ADJUST");
+                    app_toast(g.sel == 0 ? "BRIGHTNESS - ROTATE ADJUST" :
+                              g.sel == 2 ? "LED BRIGHT - ROTATE ADJUST" : "LAUNCH G - ROTATE ADJUST");
                     return;
                 }
                 if (g.sel == 1) g.set_ledcolor = (g.set_ledcolor + 1) % 4;
@@ -4747,9 +4853,10 @@ void screens_handle(const event_t *ev) {
     }
 
     case SC_SECTION_MARKING:
-        if (lr) {
+        if (lr || d) {
+            int dir = d ? d : lr;
             float step = (ev->type == EV_REPEAT || ev->type == EV_LONG) ? 0.05f : 0.02f;
-            g.sec_pos = u_clampf(g.sec_pos + lr * step, 0.01f, 0.99f);
+            g.sec_pos = u_clampf(g.sec_pos + dir * step, 0.01f, 0.99f);
             return;
         }
         if (ev->type != EV_PRESS && ev->type != EV_DOUBLE) return;
@@ -4787,15 +4894,8 @@ void screens_handle(const event_t *ev) {
 
     case SC_VEHICLE_SELECT:
         if (d || lr) {
-            int col = g.sel % 3, row = g.sel / 3;
-            col += lr;
-            row += d;
-            if (col < 0) col = 0;
-            if (col > 2) col = 2;
-            if (row < 0) row = 0;
-            if (row > 1) row = 1;
-            g.sel = row * 3 + col;
-            if (g.sel >= VEH_COUNT) g.sel = VEH_COUNT - 1;
+            int dir = d ? d : lr;
+            g.sel = (g.sel + dir + VEH_COUNT) % VEH_COUNT;
             return;
         }
         if (ev->type != EV_PRESS) return;
@@ -4815,7 +4915,11 @@ void screens_handle(const event_t *ev) {
         break;
 
     case SC_TRACK_NAMING:
-        if (lr && g.navail) { g.sel = (g.sel + lr + g.navail) % g.navail; return; }
+        if ((d || lr) && g.navail) {
+            int dir = d ? d : lr;
+            g.sel = (g.sel + dir + g.navail) % g.navail;
+            return;
+        }
         if (ev->type != EV_PRESS) return;
         if (ev->button == BTN_PUSH) {
             char name[4] = {g.avail[g.sel], 0, 0, 0};
@@ -4910,25 +5014,52 @@ void screens_handle(const event_t *ev) {
         break;
 
     case SC_TRACK_START: {
-        if (ev->type == EV_PRESS && ev->button == BTN_BACK) { app_back(); return; }
-        if (d) { s_edit_field = (s_edit_field + d + 4) % 4; return; }
-        if (lr) {
-            if (s_edit_field == 0) {
-                g.start_f = fmodf(g.start_f + lr * 0.01f + 1.0f, 1.0f);
-            } else if (s_edit_field == 1) {
-                s_edit_width += lr * 0.5f;
-                if (s_edit_width < 1.0f) s_edit_width = 1.0f;
-                if (s_edit_width > 50.0f) s_edit_width = 50.0f;
-            } else if (s_edit_field == 2) {
-                s_edit_offset += lr * 0.5f;
-                if (s_edit_offset < -20.0f) s_edit_offset = -20.0f;
-                if (s_edit_offset > 20.0f) s_edit_offset = 20.0f;
-            } else {
-                s_edit_reverse = !s_edit_reverse;
+        if (ev->type == EV_PRESS && ev->button == BTN_BACK) {
+            if (s_start_edit) { s_start_edit = false; app_toast("FIELD SET"); return; }
+            app_back();
+            return;
+        }
+        if (s_start_edit) {
+            if (ev->type == EV_PRESS || ev->type == EV_LONG || ev->type == EV_REPEAT) {
+                int dir = 0;
+                if (ev->button == BTN_DOWN || ev->button == BTN_RIGHT) dir = 1;
+                else if (ev->button == BTN_UP || ev->button == BTN_LEFT) dir = -1;
+                if (dir) {
+                    if (s_edit_field == 0) {
+                        g.start_f = fmodf(g.start_f + dir * 0.01f + 1.0f, 1.0f);
+                    } else if (s_edit_field == 1) {
+                        s_edit_width += dir * 0.5f;
+                        if (s_edit_width < 1.0f) s_edit_width = 1.0f;
+                        if (s_edit_width > 50.0f) s_edit_width = 50.0f;
+                    } else if (s_edit_field == 2) {
+                        s_edit_offset += dir * 0.5f;
+                        if (s_edit_offset < -20.0f) s_edit_offset = -20.0f;
+                        if (s_edit_offset > 20.0f) s_edit_offset = 20.0f;
+                    } else if (s_edit_field == 3) {
+                        s_edit_reverse = (dir > 0);   /* down = CCW, up = CW */
+                    }
+                    return;
+                }
+                if (ev->type == EV_PRESS && (ev->button == BTN_PUSH || ev->button == BTN_OK)) {
+                    s_start_edit = false;
+                    app_toast("FIELD SET");
+                    return;
+                }
             }
             return;
         }
-        if (ev->type != EV_PRESS || ev->button != BTN_PUSH) return;
+        if (d || lr) {
+            int dir = d ? d : lr;
+            s_edit_field = (s_edit_field + dir + 5) % 5;
+            return;
+        }
+        if (ev->type != EV_PRESS) return;
+        if (ev->button != BTN_PUSH && ev->button != BTN_OK) return;
+        if (s_edit_field != 4) {
+            s_start_edit = true;
+            app_toast("ROTATE ADJUST");
+            return;
+        }
         track_t *t = g.engine.track;
         if (t) {
             t->start_width = s_edit_width;
@@ -4940,7 +5071,7 @@ void screens_handle(const event_t *ev) {
                 pt_t b = track_point_at(t, g.start_f + 0.004f);
                 float h = atan2f(b.y - a.y, b.x - a.x);
                 if (t->reverse) h += (float)M_PI;
-                float offn = t->start_offset * t->nscale;
+                float offn = s_edit_offset * t->nscale;
                 q.x += sinf(h) * offn;
                 q.y += -cosf(h) * offn;
                 geo_ref_t r = { t->glat0, t->glon0 };
@@ -4967,7 +5098,6 @@ void screens_handle(const event_t *ev) {
 
     case SC_HISTORY:
         if (!g.entered) {
-            if (lr) { app_go_home(lr); return; }
             if (ev->type != EV_PRESS) return;
             if (ev->button == BTN_PUSH) g.entered = true;
             else if (ev->button == BTN_BACK) app_back();
@@ -5003,28 +5133,48 @@ void screens_handle(const event_t *ev) {
         break;
 
     case SC_COLOR_TUNE:
-        if (d) { g.sel = (g.sel + d + 2) % 2; return; }
-        if ((ev->type == EV_PRESS || ev->type == EV_REPEAT) &&
-            (ev->button == BTN_LEFT || ev->button == BTN_RIGHT)) {
-            int step = ev->button == BTN_RIGHT ? 5 : -5;
-            if (g.sel == 0) {
-                g.media_black_pct += step;
-                if (g.media_black_pct < 0) g.media_black_pct = 0;
-                if (g.media_black_pct > 100) g.media_black_pct = 100;
-            } else {
-                g.media_near_black += step;
-                if (g.media_near_black < 0) g.media_near_black = 0;
-                if (g.media_near_black > 100) g.media_near_black = 100;
+        if (!s_color_edit) {
+            if (d) { g.sel = (g.sel + d + 2) % 2; return; }
+            if (ev->type != EV_PRESS) return;
+            if (ev->button == BTN_PUSH) {
+                s_color_edit = true;
+                app_toast("ROTATE ADJUST");
+            } else if (ev->button == BTN_BACK) {
+                app_save_settings();
+                app_back();
             }
-            btmap_set_color_tuning(g.media_near_black, g.media_black_pct);
-            return;
+            break;
         }
-        if (ev->type == EV_PRESS && ev->button == BTN_PUSH) {
-            app_save_settings();
-            app_toast("COLOR SAVED");
-        } else if (ev->type == EV_PRESS && ev->button == BTN_BACK) {
-            app_save_settings();
-            app_back();
+        if (ev->type == EV_PRESS || ev->type == EV_LONG || ev->type == EV_REPEAT) {
+            int dir = 0;
+            if (ev->button == BTN_DOWN || ev->button == BTN_RIGHT) dir = 1;
+            else if (ev->button == BTN_UP || ev->button == BTN_LEFT) dir = -1;
+            if (dir) {
+                int step = dir * 5;
+                if (g.sel == 0) {
+                    g.media_black_pct += step;
+                    if (g.media_black_pct < 0) g.media_black_pct = 0;
+                    if (g.media_black_pct > 100) g.media_black_pct = 100;
+                } else {
+                    g.media_near_black += step;
+                    if (g.media_near_black < 0) g.media_near_black = 0;
+                    if (g.media_near_black > 100) g.media_near_black = 100;
+                }
+                btmap_set_color_tuning(g.media_near_black, g.media_black_pct);
+                return;
+            }
+            if (ev->type == EV_PRESS && ev->button == BTN_PUSH) {
+                s_color_edit = false;
+                app_save_settings();
+                app_toast("COLOR SAVED");
+                return;
+            }
+            if (ev->type == EV_PRESS && ev->button == BTN_BACK) {
+                s_color_edit = false;
+                app_save_settings();
+                app_back();
+                return;
+            }
         }
         break;
 
@@ -5033,8 +5183,10 @@ void screens_handle(const event_t *ev) {
         break;
 
     case SC_GPS_DEBUG:
-        if (ev->type == EV_PRESS && (ev->button == BTN_LEFT || ev->button == BTN_RIGHT)) {
-            g.dbg_page = (g.dbg_page + 1) % 2;   /* switch debug sub-page */
+        if (ev->type == EV_PRESS &&
+            (ev->button == BTN_UP || ev->button == BTN_DOWN ||
+             ev->button == BTN_LEFT || ev->button == BTN_RIGHT)) {
+            g.dbg_page = (g.dbg_page + 1) % 2;   /* rotate switches debug sub-page */
             return;
         }
         if (ev->type != EV_PRESS) return;
@@ -5057,6 +5209,35 @@ void screens_handle(const event_t *ev) {
         break;
 
     case SC_SOUND:
+        if (s_sound_edit) {
+            if (ev->type == EV_PRESS || ev->type == EV_LONG || ev->type == EV_REPEAT) {
+                int dir = 0;
+                if (ev->button == BTN_DOWN || ev->button == BTN_RIGHT) dir = 1;
+                else if (ev->button == BTN_UP || ev->button == BTN_LEFT) dir = -1;
+                if (dir) {
+                    g.set_sound_vol += dir * 10;
+                    if (g.set_sound_vol < 0) g.set_sound_vol = 0;
+                    if (g.set_sound_vol > 100) g.set_sound_vol = 100;
+                    buzzer_set_volume(g.set_sound_vol);
+                    if (g.set_sound_vol > 0) buzzer_play_id(SND_CONFIRM);
+                    return;
+                }
+                if (ev->type == EV_PRESS && ev->button == BTN_PUSH) {
+                    s_sound_edit = false;
+                    app_save_settings();
+                    app_toast("SETTING SAVED");
+                    return;
+                }
+                if (ev->type == EV_PRESS && ev->button == BTN_BACK) {
+                    s_sound_edit = false;
+                    g.set_sound_vol = s_sound_old;
+                    buzzer_set_volume(g.set_sound_vol);
+                    app_toast("EDIT CANCELLED");
+                    return;
+                }
+            }
+            return;
+        }
         if (lr) {
             if (g.sel == 0) {
                 g.set_sound_vol += lr * 10;
@@ -5077,9 +5258,10 @@ void screens_handle(const event_t *ev) {
                 return;
             }
             if (g.sel == 0) {
-                g.set_sound_vol = g.set_sound_vol >= 100 ? 0 : g.set_sound_vol + 10;
-                buzzer_set_volume(g.set_sound_vol);
-                buzzer_play_id(SND_FIX);              /* preview */
+                s_sound_old = g.set_sound_vol;
+                s_sound_edit = true;
+                app_toast("ROTATE VOLUME");
+                return;
             } else if (g.sel == 1) {
                 g.set_snd_confirm = !g.set_snd_confirm;
                 if (g.set_snd_confirm) buzzer_play_id(SND_CONFIRM);
@@ -5128,14 +5310,38 @@ void screens_handle(const event_t *ev) {
     }
 }
 
-/* racing panel switching shared by RACING and RACING_RECORDED */
+/* racing panel switching shared by RACING and RACING_RECORDED.
+ * Rotary encoder UP/DOWN switches panels; LEFT/RIGHT kept as HOME+rotate compat. */
 void screens_handle_racing_common(const event_t *ev) {
-    if (ev->type == EV_PRESS && (ev->button == BTN_LEFT || ev->button == BTN_RIGHT)) {
-        g.panel = (g.panel + (ev->button == BTN_LEFT ? -1 : 1) + 4) % 4;
-    }
+    if (ev->type != EV_PRESS && ev->type != EV_LONG && ev->type != EV_REPEAT) return;
+    int dir = 0;
+    if (ev->button == BTN_UP || ev->button == BTN_LEFT) dir = -1;
+    else if (ev->button == BTN_DOWN || ev->button == BTN_RIGHT) dir = 1;
+    if (dir) g.panel = (g.panel + dir + 4) % 4;
 }
 
 /* ================= chrome ================= */
+void screens_dbg_ui(char *out, int cap) {
+    if (!out || cap <= 0) return;
+    snprintf(out, cap,
+             "home=%d sel=%d cursor=%d entered=%d set_edit=%d snd_edit=%d col_edit=%d "
+             "start_edit=%d start_fld=%d start_f=%.3f w=%.1f off=%.1f rev=%d "
+             "perf_mode=%d perf_msel=%d entered=%d "
+             "lyr_menu=%d lyr_sel=%d lyr_edit=%d lyr_ofs=%d panel=%d row_panel=%d "
+             "row_rec_sel=%d row_rec_page=%d gps_page=%d vol=%d mblack=%d mnear=%d "
+             "bright=%d ledbr=%d trig=%d rf=%d perf_rec=%d sec_pos=%.2f confirm=%d",
+             g.homeIndex, g.sel, g.cursor, g.entered, g.set_edit, s_sound_edit,
+             s_color_edit, s_start_edit, s_edit_field, (double)g.start_f,
+             (double)s_edit_width, (double)s_edit_offset, s_edit_reverse ? 1 : 0,
+             g.perf_mode, g.perf_mode_sel, g.entered,
+             s_lyr_menu ? 1 : 0, s_lyr_menu_sel, s_lyr_edit ? 1 : 0,
+             btmap_media_lyric_offset(),
+             g.panel, g.row_panel, g.row_rec_sel, g.row_rec_page, g.dbg_page,
+             g.set_sound_vol, g.media_black_pct, g.media_near_black,
+             g.set_brightness, g.set_ledbright, g.perf_trig_g100,
+             rf_switch_get(), g.perf_rec_n, (double)g.sec_pos, g.confirm_sel);
+}
+
 void screens_dbg_map(char *out, int cap) {
     uint32_t h = 2166136261u;
     if (s_map.track) {

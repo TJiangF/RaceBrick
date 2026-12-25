@@ -272,7 +272,6 @@ void app_perf_record_add(int mode, int speed_a, int speed_b,
                          const perf_sample_t *samples, int sample_count);
 bool app_perf_rename(int index, const char *car);
 void app_back(void);
-void app_go_home(int delta);
 void app_go_home_to(int idx);
 void app_toast(const char *msg);
 void app_push_confirm(const char *text, const char *yes, const char *no,
@@ -313,6 +312,7 @@ void screens_render(void);
 bool screens_home_cache_valid(void);
 void screens_chrome(void);
 void screens_dbg_map(char *out, int cap);
+void screens_dbg_ui(char *out, int cap);
 
 void app_init(void);
 void app_migrate_records_once(void);

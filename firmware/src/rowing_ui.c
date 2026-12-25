@@ -1,11 +1,11 @@
 /* rowing_ui.c — Sports / Rowing 菜单 + 赛艇训练（4 页）+ 训练记录查询
  *
- * 训练页（左右键切换）：
+ * 训练页（6.0 旋转编码器 UP/DOWN 切换子页，HOME+旋转 左右兼容）：
  *   0 轨迹页  北朝上、当前点居中、自动缩放；顶部显示训练时间与桨频
  *   1 方向页  俯视船形（船头朝上），按"当前前进方向 vs 过去 10m 轨迹方向"的
  *             偏差 ×3 旋转，±30° 封顶
  *   2 数据页  当前桨频（最大字号）+ 距离 / 时间 / 平均桨频 / 速度 / 最高速度
- *   3 出力页  上一桨出力曲线（IMU 解算）+ 10 段 LED 出力条
+ *   3 出力页  上一桨出力曲线（IMU 解算）+ 14 段 LED 出力条
  *
  * 起止：PUSH 立即开始；长按 PUSH 1s 结束 → 弹窗 SAVE / DISCARD。
  * 3D fix：没有 3D fix 时弹窗询问是否不记录卫星轨迹，选择"不记录"也照常开始。
@@ -151,33 +151,37 @@ static void render_sports_menu(void) {
     static const char *items[2] = {"ROWING", "RACING"};
     static const char *subs[2] = {"TRAINING / RECORDS", "RACE / LOG / TRACKS"};
     static const uint16_t acc[2] = {RGB565(0x27, 0xf4, 0xd2), RGB565(0xe1, 0x06, 0x00)};
-    const int gap = 8, margin = 10;
-    const int w = (CW - margin * 2 - gap) / 2;
-    const int h = HINT_Y - 6 - 44;
-    const int off = (h - 132) / 2;
+    const int margin = 14, gap = 8;
+    const int top = 44, bottom = HINT_Y - 4;
+    const int h = (bottom - top - gap) / 2;
+    const int w = CW - margin * 2;
     for (int i = 0; i < 2; i++) {
-        int x = margin + i * (w + gap);
-        int y = 44;
+        int x = margin, y = top + i * (h + gap);
+        int ph = h - 4;
         bool on = (g.sel == i);
+        int isz = f1_ui() ? SPORT_F1_SIZE : SPORT_PX_SIZE;
+        if (isz > ph - 8) isz = ph - 8;
         if (f1_ui()) {
-            f1_panel(x, y, w, h, on, acc[i]);
-            if (i == 0) draw_sport_icon(x + w / 2 - 28, y + 10 + off, 1);
-            else draw_racing_icon(x + w / 2 - 28, y + 14 + off);
-            gfx_text_center(x + w / 2, y + 76 + off, items[i], on ? PAL.white : PAL.text, 2);
-            gfx_text_center(x + w / 2, y + 100 + off, subs[i], row_sub_color(on), 0);
+            f1_panel(x, y, w, ph, on, acc[i]);
+            if (i == 0) draw_sport_icon(x + 14, y + (ph - isz) / 2, 1);
+            else draw_racing_icon(x + 14, y + (ph - isz) / 2);
+            gfx_text(x + 14 + isz + 16, y + ph / 2 - 18, items[i],
+                     on ? PAL.white : PAL.text, 2);
+            gfx_text(x + 14 + isz + 16, y + ph / 2 + 4, subs[i], row_sub_color(on), 0);
         } else {
-            panel_box(x, y, w, h, on);
+            panel_box(x, y, w, ph, on);
             if (on) {
-                gfx_fill(x + 3, y + 3, 4, h - 6, PAL.cyan);
+                gfx_fill(x + 3, y + 3, 4, ph - 6, PAL.cyan);
                 gfx_fill(x + 3, y + 3, w - 6, 3, PAL.cyan);
             }
-            if (i == 0) draw_sport_icon(x + w / 2 - 32, y + 8 + off, 1);
-            else draw_racing_icon(x + w / 2 - 32, y + 12 + off);
-            gfx_text_center(x + w / 2, y + 80 + off, items[i], on ? PAL.cyan : PAL.white, 2);
-            gfx_text_center(x + w / 2, y + 104 + off, subs[i], row_sub_color(on), 0);
+            if (i == 0) draw_sport_icon(x + 14, y + (ph - isz) / 2, 1);
+            else draw_racing_icon(x + 14, y + (ph - isz) / 2);
+            gfx_text(x + 14 + isz + 16, y + ph / 2 - 18, items[i],
+                     on ? PAL.cyan : PAL.white, 2);
+            gfx_text(x + 14 + isz + 16, y + ph / 2 + 4, subs[i], row_sub_color(on), 0);
         }
     }
-    hint_c("L/R SELECT - PUSH OPEN - BACK", HINT_Y);
+    hint_c("ROTATE SELECT - PUSH OPEN - BACK", HINT_Y);
 }
 
 /* ================= 赛艇菜单 ================= */
@@ -199,7 +203,7 @@ static void render_rowing_menu(void) {
         gfx_text(30, ty + 21, subs[i], PAL.dim, 0);
         y += h;
     }
-    hint_c("UP/DOWN SELECT - PUSH OPEN - BACK", HINT_Y);
+    hint_c("ROTATE SELECT - PUSH OPEN - BACK", HINT_Y);
 }
 
 /* ---------- 台架自测：伪造 GPS（仅 ROW_DEBUG 构建） ---------- */
@@ -823,12 +827,13 @@ static void render_rowing_train(void) {
         if (gp->fix_type >= 2) snprintf(b, sizeof b, "3D FIX - PUSH START");
         else snprintf(b, sizeof b, "NO 3D FIX - PUSH START");
         gfx_text_center(CW / 2, CH - 20, b, gp->fix_type >= 2 ? PAL.cyan : PAL.orange, 1);
-        gfx_text_center(CW / 2, CH - 10, "L/R PAGE - BACK EXIT", PAL.dim, 0);
+        gfx_text_center(CW / 2, CH - 10, "ROTATE PAGE - BACK EXIT", PAL.dim, 0);
     } else {
-        snprintf(b, sizeof b, "REC %s  %d/4  HOLD PUSH END",
+        snprintf(b, sizeof b, "REC %s  %d/4",
                  g.row_gps ? (gp->fix_type >= 2 ? "3D" : "NO FIX") : "NOGPS",
                  g.row_panel + 1);
-        gfx_text_center(CW / 2, CH - 12, b, PAL.yellow, 0);
+        gfx_text_center(CW / 2, CH - 20, b, PAL.yellow, 0);
+        gfx_text_center(CW / 2, CH - 10, "ROTATE PAGE - HOLD PUSH END", PAL.dim, 0);
     }
 }
 
@@ -867,7 +872,7 @@ static void render_rowing_records(void) {
         }
         y += rh;
     }
-    hint_c("UP/DOWN SELECT - PUSH OPEN - BACK", HINT_Y);
+    hint_c("ROTATE SELECT - PUSH OPEN - BACK", HINT_Y);
 }
 
 /* ================= 训练记录：详情（4 子页） ================= */
@@ -1041,7 +1046,7 @@ static void render_rowing_record_detail(void) {
             gfx_text_center(gx0 + gw / 2, gy0 + gh / 2 - 4, "NO STROKE DATA", PAL.dim, 1);
         }
     }
-    hint_c("L/R PAGE - BACK", HINT_Y);
+    hint_c("ROTATE RECORD - PUSH PAGE - BACK", HINT_Y);
 }
 
 /* ================= 对外接口 ================= */
@@ -1133,8 +1138,9 @@ bool row_ui_handle(const event_t *ev) {
         return true;
 
     case SC_ROWING_TRAIN:
-        if (ev->type == EV_PRESS && (ev->button == BTN_LEFT || ev->button == BTN_RIGHT)) {
-            g.row_panel = (g.row_panel + (ev->button == BTN_LEFT ? -1 : 1) + 4) % 4;
+        if (ev->type == EV_PRESS && (d || lr)) {
+            int dir = d ? d : lr;
+            g.row_panel = (g.row_panel + dir + 4) % 4;
             return true;
         }
         if (ev->type != EV_PRESS) return true;
@@ -1164,9 +1170,12 @@ bool row_ui_handle(const event_t *ev) {
     case SC_ROWING_RECORD_DETAIL:
         if (lr) { g.row_rec_page = (g.row_rec_page + lr + 4) % 4; return true; }
         if (ev->type != EV_PRESS) return true;
-        if (ev->button == BTN_BACK) app_back();
-        else if (ev->button == BTN_UP || ev->button == BTN_DOWN) {
-            /* UP/DOWN 切换到上/下一条记录 */
+        if (ev->button == BTN_BACK) {
+            app_back();
+        } else if (ev->button == BTN_PUSH || ev->button == BTN_OK) {
+            /* PUSH cycles the 4 detail sub-pages; rotation selects records */
+            g.row_rec_page = (g.row_rec_page + 1) % 4;
+        } else if (ev->button == BTN_UP || ev->button == BTN_DOWN) {
             if (g.row_rec_n > 1) {
                 g.row_rec_idx = (g.row_rec_idx + (ev->button == BTN_DOWN ? 1 : -1) + g.row_rec_n) % g.row_rec_n;
                 g.row_rec_loading = true;

@@ -37,8 +37,6 @@
 app_t g;
 volatile bool g_ui_freeze = false;
 
-static const scid_t HOME_PAGES[8] = {SC_HOME, SC_NAV, SC_PHONE, SC_MEDIA, SC_PERF, SC_HISTORY, SC_TRACK_EDIT, SC_SETTINGS};
-
 /* ================= records ================= */
 /* Section bests are accumulated by the engine over every lap, so they cover
  * the whole race and not just the first MAX_LAPS trace slots. */
@@ -220,17 +218,12 @@ void app_back(void) {
     app_go_home_to(0);
 }
 
-void app_go_home(int delta) {
-    int n = 8;
-    g.homeIndex = ((g.homeIndex + delta) % n + n) % n;
-    app_go(HOME_PAGES[g.homeIndex], delta > 0 ? 1 : -1);
-}
 void app_go_home_to(int idx) {
-    int dir = idx < g.homeIndex ? -1 : 1;
-    g.homeIndex = idx;
-    /* Home is the navigation root. Returning there must not leave a page
-     * from the finished workflow underneath it. */
-    app_go(HOME_PAGES[idx], dir);
+    /* Home is a single-column 4-item list (SPORTS / NAV / MEDIA / SET).
+     * Returning to the navigation root selects item `idx` and clears the
+     * back stack so no finished workflow stays underneath it. */
+    g.homeIndex = (idx >= 0 && idx < 4) ? idx : 0;
+    app_go(SC_HOME, 1);
     g.back_n = 0;
 }
 
@@ -270,8 +263,11 @@ static void confirm_choose(bool yes) {
 static void confirm_handle(const event_t *ev) {
     if (ev->type == EV_PRESS && ev->button == BTN_HOME) { confirm_choose(false); return; }
     if ((ev->type == EV_PRESS || ev->type == EV_LONG || ev->type == EV_REPEAT)) {
-        if (ev->button == BTN_LEFT || ev->button == BTN_RIGHT) {
-            g.confirm_sel = (g.confirm_sel + (ev->button == BTN_RIGHT ? 1 : -1) + 2) % 2;
+        int dir = 0;
+        if (ev->button == BTN_UP || ev->button == BTN_LEFT) dir = -1;
+        else if (ev->button == BTN_DOWN || ev->button == BTN_RIGHT) dir = 1;
+        if (dir) {
+            g.confirm_sel = (g.confirm_sel + dir + 2) % 2;
             return;
         }
     }
@@ -702,6 +698,7 @@ static void render_overlay(void) {
     gfx_pxbox(bx2, by, bw, bh, b2, 1, (g.confirm_sel == 1) ? PAL.seltint : PAL.panel);
     gfx_text_center(bx1 + bw / 2, by + (bh - 7) / 2, g.confirm_yes, (g.confirm_sel == 0) ? PAL.cyan : PAL.dim, 1);
     gfx_text_center(bx2 + bw / 2, by + (bh - 7) / 2, g.confirm_no, (g.confirm_sel == 1) ? PAL.cyan : PAL.dim, 1);
+    gfx_text_center(LCD_W / 2, y + h - 9, "ROTATE SELECT - PUSH OK - BACK NO", PAL.dim, 0);
 }
 
 void app_render(void) {

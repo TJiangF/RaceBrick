@@ -73,7 +73,7 @@ static const struct { const char *name; scid_t id; } SCREENS[] = {
 static void cmd_help(void) {
     printf("cmds (USB Serial/JTAG): help | key <up|down|left|right|push|back|home> | hold <btn> <ms>\n"
            "      goto <home|sports|rowing|train|records|detail|race|mode|newtrack|settings|gps|imu|flash|perf|history>\n"
-           "      row | store | recdump <idx> | heap | sys | imu | shot | theme <0|1>\n"
+           "      row | store | recdump <idx> | heap | sys | imu | shot | theme <0|1> | perfake [n]\n"
            "      tour [dwell_ms] | bench <screen> [ms] | benchall [ms] | perf | fake [laps]\n"
            "      laplog | savelog | logdump | logdel <idx>\n"
            "      sdretry | sdprobe | nandprobe | sdtest | beep [hz] [ms] | song | voice [gain] | amp | mute <0|1>\n"
@@ -384,6 +384,9 @@ static void cmd_sys(void) {
     printf("    imu_phase=%d stable=%d progress=%.0f/%.0f ns=%d\n",
            g.imu_phase, g.imu_stable, (double)g.imu_progress, (double)IMU_CALIB_MS,
            g.imu_ns);
+    char ui[512];
+    screens_dbg_ui(ui, sizeof ui);
+    printf("    ui: %s\n", ui);
 }
 
 static void cmd_imu(void) {
@@ -750,6 +753,26 @@ static void dispatch(char *cmd) {
     }
     if (!strcmp(cmd, "sys")) { cmd_sys(); return; }
     if (!strcmp(cmd, "imu")) { cmd_imu(); return; }
+    if (!strcmp(cmd, "perfake")) {
+        if (!g.perf_records) { printf("no perf record buffer\n"); return; }
+        char *a = strtok(NULL, " \t");
+        int n = a ? atoi(a) : 2;
+        if (n < 1) n = 1;
+        if (n > PERF_REC_MAX) n = PERF_REC_MAX;
+        for (int i = 0; i < n; i++) {
+            perf_record_t *r = &g.perf_records[i];
+            memset(r, 0, sizeof(*r));
+            r->mode = i % 3;
+            r->speed_a = r->mode == 1 ? 100 : 0;
+            r->speed_b = r->mode == 1 ? 0 : (r->mode == 2 ? 180 : 100);
+            r->seconds = 12.5f + i * 0.8f;
+            r->distance_m = 420.0f + i * 30.0f;
+            snprintf(r->car, sizeof(r->car), "BENCH%d", i);
+        }
+        g.perf_rec_n = n;   /* RAM only (no NVS save) for bench UI tests */
+        printf("perfake n=%d (RAM only)\n", n);
+        return;
+    }
     if (!strcmp(cmd, "simrow")) {
         char *a = strtok(NULL, " \t");
         if (a && !strcmp(a, "off")) { rowing_sim_enable(false, 0, 0, 0); printf("simrow off\n"); return; }
