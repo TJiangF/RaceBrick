@@ -8,6 +8,7 @@
 #include "lcd.h"
 #include "config.h"
 
+#include <math.h>
 #include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -98,13 +99,44 @@ static void bl_init(void) {
     ESP_ERROR_CHECK(ledc_channel_config(&ccfg));
 }
 
-void lcd_set_brightness(int percent) {
-    if (percent < 0) percent = 0;
+uint32_t lcd_brightness_duty(int percent) {
+    if (percent <= 0) return 0;
     if (percent > 100) percent = 100;
-    uint32_t duty = (uint32_t)((percent * 1023) / 100);
+#if defined(LCD_PANEL_ST7796)
+    /* The 3.5" high-brightness IPS panel looks washed out at the old linear
+     * 60% duty (613/1023). Use a softer perceptual curve capped at ~86%
+     * (880/1023): setting 10 maps to ~8% duty (80) so the 10% floor stays
+     * visible, 60 maps to ~40% duty (411) — which also tames a saved NVS
+     * brightness of 60 — and 100 still reaches a bright 86% for daylight. */
+    if (percent <= 10) return (uint32_t)percent * 8u;
+    float t = (float)(percent - 10) / 90.0f;
+    return 80u + (uint32_t)(800.0f * t * sqrtf(t) + 0.5f);
+#else
+    return (uint32_t)((percent * 1023) / 100);
+#endif
+}
+
+void lcd_set_brightness(int percent) {
+    uint32_t duty = lcd_brightness_duty(percent);
     ledc_set_duty(BL_LEDC_MODE, BL_LEDC_CHAN, duty);
     ledc_update_duty(BL_LEDC_MODE, BL_LEDC_CHAN);
 }
+
+#if defined(LCD_PANEL_ST7796)
+void lcd_st7796_set_gamma(const uint8_t pos[14], const uint8_t neg[14]) {
+    esp_err_t err = esp_lcd_panel_st7796_set_gamma(s_panel, pos, neg);
+    if (err != ESP_OK) ESP_LOGW(TAG, "gamma write failed: %d", (int)err);
+}
+
+void lcd_st7796_default_gamma(void) {
+    lcd_st7796_set_gamma(ST7796_GAMMA_POS, ST7796_GAMMA_NEG);
+}
+
+void lcd_st7796_write_reg(int cmd, const uint8_t *params, size_t n) {
+    esp_err_t err = esp_lcd_panel_st7796_write_reg(s_panel, cmd, params, n);
+    if (err != ESP_OK) ESP_LOGW(TAG, "reg %02X write failed: %d", cmd & 0xFF, (int)err);
+}
+#endif
 
 void lcd_init(void) {
     s_flush_done = xSemaphoreCreateCounting(32, 0);
@@ -169,7 +201,7 @@ void lcd_init(void) {
     ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(s_panel, true));
 
     bl_init();
-    lcd_set_brightness(60);
+    lcd_set_brightness(START_BRIGHTNESS);
 
 #if defined(LCD_PANEL_ST7796)
     ESP_LOGI(TAG, "ST7796 ready  %dx%d SPI %d MHz", LCD_W, LCD_H,

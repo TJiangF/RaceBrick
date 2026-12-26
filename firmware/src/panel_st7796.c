@@ -29,6 +29,23 @@
 
 static const char *TAG = "lcd_panel.st7796";
 
+/* Gamma curve tuning for the high-brightness TK035F9629 IPS panel:
+ * the vendor init (POS D0 04 08 09 08 15 2F 42 46 28 15 16 29 2D /
+ * NEG D0 04 09 09 08 15 2E 46 46 28 15 15 29 2D) looks slightly lifted in
+ * the shadows. Lower the low-gray taps (V1/V2/V4/V6/V13) slightly and raise
+ * the mid/high taps (V20/V36/V43/V50/V57/V59/V61/V62) for deeper blacks and
+ * firmer contrast (V27 mostly unchanged). Keep positive/negative nearly
+ * symmetric to avoid tint.
+ * Runtime tuning/restore: dbgcon `lcdgamma ...` (see dbgcon.c). */
+const uint8_t ST7796_GAMMA_POS[14] = {
+    0xD0, 0x03, 0x06, 0x07, 0x06, 0x14, 0x32,
+    0x52, 0x4B, 0x29, 0x17, 0x18, 0x2C, 0x30,
+};
+const uint8_t ST7796_GAMMA_NEG[14] = {
+    0xD0, 0x03, 0x07, 0x07, 0x06, 0x14, 0x31,
+    0x53, 0x4B, 0x29, 0x17, 0x18, 0x2C, 0x30,
+};
+
 static esp_err_t panel_st7796_del(esp_lcd_panel_t *panel);
 static esp_err_t panel_st7796_reset(esp_lcd_panel_t *panel);
 static esp_err_t panel_st7796_init(esp_lcd_panel_t *panel);
@@ -81,13 +98,9 @@ static esp_err_t st7796_module_init(esp_lcd_panel_io_handle_t io)
     ESP_RETURN_ON_ERROR(st7796_tx(io, ST7796_CMD_TIMING_A,
                                   (uint8_t[]){0x40, 0x8A, 0x00, 0x00, 0x29, 0x19, 0xA5, 0x33}, 8),
                         TAG, "timing failed");
-    ESP_RETURN_ON_ERROR(st7796_tx(io, ST7796_CMD_GAMMA_POS,
-                                  (uint8_t[]){0xD0, 0x04, 0x08, 0x09, 0x08, 0x15, 0x2F,
-                                              0x42, 0x46, 0x28, 0x15, 0x16, 0x29, 0x2D}, 14),
+    ESP_RETURN_ON_ERROR(st7796_tx(io, ST7796_CMD_GAMMA_POS, ST7796_GAMMA_POS, 14),
                         TAG, "gamma pos failed");
-    ESP_RETURN_ON_ERROR(st7796_tx(io, ST7796_CMD_GAMMA_NEG,
-                                  (uint8_t[]){0xD0, 0x04, 0x09, 0x09, 0x08, 0x15, 0x2E,
-                                              0x46, 0x46, 0x28, 0x15, 0x15, 0x29, 0x2D}, 14),
+    ESP_RETURN_ON_ERROR(st7796_tx(io, ST7796_CMD_GAMMA_NEG, ST7796_GAMMA_NEG, 14),
                         TAG, "gamma neg failed");
 
     ESP_RETURN_ON_ERROR(st7796_tx(io, ST7796_CMD_EXT_LOCK_A, (uint8_t[]){0x3C}, 1), TAG, "lock 1 failed");
@@ -212,6 +225,47 @@ static esp_err_t panel_st7796_init(esp_lcd_panel_t *panel)
     ESP_RETURN_ON_ERROR(st7796_tx(io, LCD_CMD_COLMOD, (uint8_t[]){st7796->colmod_val}, 1), TAG, "colmod failed");
     ESP_RETURN_ON_ERROR(st7796_tx(io, LCD_CMD_MADCTL, (uint8_t[]){st7796->madctl_val}, 1), TAG, "madctl failed");
     return ESP_OK;
+}
+
+/* Unlock the extended command set, write one command, then re-lock even if
+ * the write failed (used by runtime tuning commands). */
+static esp_err_t st7796_ext_tx(esp_lcd_panel_io_handle_t io, int cmd,
+                               const uint8_t *param, size_t param_size)
+{
+    esp_err_t err = st7796_tx(io, ST7796_CMD_EXT_LOCK_A, (uint8_t[]){0xC3}, 1);
+    if (err == ESP_OK) err = st7796_tx(io, ST7796_CMD_EXT_LOCK_A, (uint8_t[]){0x96}, 1);
+    if (err == ESP_OK) err = st7796_tx(io, cmd, param, param_size);
+    st7796_tx(io, ST7796_CMD_EXT_LOCK_A, (uint8_t[]){0x3C}, 1);
+    st7796_tx(io, ST7796_CMD_EXT_LOCK_A, (uint8_t[]){0x69}, 1);
+    return err;
+}
+
+esp_err_t esp_lcd_panel_st7796_set_gamma(esp_lcd_panel_t *panel,
+                                         const uint8_t pos[14],
+                                         const uint8_t neg[14])
+{
+    ESP_RETURN_ON_FALSE(panel && pos && neg, ESP_ERR_INVALID_ARG, TAG, "invalid gamma");
+    st7796_panel_t *st7796 = __containerof(panel, st7796_panel_t, base);
+    esp_lcd_panel_io_handle_t io = st7796->io;
+    esp_err_t err = st7796_tx(io, ST7796_CMD_EXT_LOCK_A, (uint8_t[]){0xC3}, 1);
+    if (err == ESP_OK) err = st7796_tx(io, ST7796_CMD_EXT_LOCK_A, (uint8_t[]){0x96}, 1);
+    if (err == ESP_OK) err = st7796_tx(io, ST7796_CMD_GAMMA_POS, pos, 14);
+    if (err == ESP_OK) err = st7796_tx(io, ST7796_CMD_GAMMA_NEG, neg, 14);
+    st7796_tx(io, ST7796_CMD_EXT_LOCK_A, (uint8_t[]){0x3C}, 1);
+    st7796_tx(io, ST7796_CMD_EXT_LOCK_A, (uint8_t[]){0x69}, 1);
+    vTaskDelay(pdMS_TO_TICKS(1));
+    return err;
+}
+
+esp_err_t esp_lcd_panel_st7796_write_reg(esp_lcd_panel_t *panel, int cmd,
+                                         const uint8_t *params, size_t param_size)
+{
+    ESP_RETURN_ON_FALSE(panel && cmd >= 0 && cmd <= 255 && param_size <= 32,
+                        ESP_ERR_INVALID_ARG, TAG, "invalid reg write");
+    st7796_panel_t *st7796 = __containerof(panel, st7796_panel_t, base);
+    esp_err_t err = st7796_ext_tx(st7796->io, cmd, params, param_size);
+    vTaskDelay(pdMS_TO_TICKS(1));
+    return err;
 }
 
 static esp_err_t panel_st7796_draw_bitmap(esp_lcd_panel_t *panel, int x_start, int y_start, int x_end, int y_end,

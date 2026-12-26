@@ -68,7 +68,9 @@
 /* 1 = boot into the daylight theme (Settings > THEME toggles at runtime) */
 #define START_THEME_LIGHT 0
 
-/* boot backlight level, 0..100 (0 = backlight off) */
+/* boot backlight level, 0..100 (0 = backlight off). On ST7796 the PWM duty
+ * uses a softer/capped curve in lcd.c (60 → ~40% duty; old NVS bl=60 stays
+ * compatible and becomes softer too). */
 #define START_BRIGHTNESS 60
 
 /* Main-loop frame pacing target (Hz). 60 Hz with the fast LCD delta flush

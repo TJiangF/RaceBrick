@@ -203,7 +203,8 @@ static void draw_racing_icon(int x, int y) {
 }
 
 /* ================= Sports 菜单 ================= */
-/* Two enlarged cards: ROWING (training/records) + RACING (race menu). */
+/* Two enlarged cards: RACING (race menu) on top, ROWING (training/records)
+ * below. sel0 = RACING, sel1 = ROWING (PUSH mappings match). */
 static void render_sports_menu(void) {
     gfx_fill(0, 0, CW, CH, PAL.stage);
     if (f1_ui()) {
@@ -212,9 +213,9 @@ static void render_sports_menu(void) {
     } else {
         title_c("SPORTS", 6);
     }
-    static const char *items[2] = {"ROWING", "RACING"};
-    static const char *subs[2] = {"TRAINING / RECORDS", "RACE / LOG / TRACKS"};
-    static const uint16_t acc[2] = {RGB565(0x27, 0xf4, 0xd2), RGB565(0xe1, 0x06, 0x00)};
+    static const char *items[2] = {"RACING", "ROWING"};
+    static const char *subs[2] = {"RACE / LOG / TRACKS", "TRAINING / RECORDS"};
+    static const uint16_t acc[2] = {RGB565(0xe1, 0x06, 0x00), RGB565(0x27, 0xf4, 0xd2)};
     const int margin = 14, gap = 6;
     const int top = f1_ui() ? 34 : 30;
     const int bottom = HINT_Y - 2;
@@ -231,8 +232,8 @@ static void render_sports_menu(void) {
         int ny = y + (ph - 46) / 2;
         if (f1_ui()) {
             f1_panel(x, y, w, ph, on, acc[i]);
-            if (i == 0) draw_sport_icon_rect(x + 14, y + (ph - isz) / 2, 1, isz, isz);
-            else draw_racing_icon_rect(x + 14, y + (ph - isz) / 2, isz, isz);
+            if (i == 0) draw_racing_icon_rect(x + 14, y + (ph - isz) / 2, isz, isz);
+            else draw_sport_icon_rect(x + 14, y + (ph - isz) / 2, 1, isz, isz);
             gfx_text(tx, ny, items[i], on ? PAL.white : PAL.text, 3);
             gfx_text(tx, ny + 33, subs[i], row_sub_color(on), 1);
         } else {
@@ -241,8 +242,8 @@ static void render_sports_menu(void) {
                 gfx_fill(x + 3, y + 3, 4, ph - 6, PAL.cyan);
                 gfx_fill(x + 3, y + 3, w - 6, 3, PAL.cyan);
             }
-            if (i == 0) draw_sport_icon_rect(x + 14, y + (ph - isz) / 2, 1, isz, isz);
-            else draw_racing_icon_rect(x + 14, y + (ph - isz) / 2, isz, isz);
+            if (i == 0) draw_racing_icon_rect(x + 14, y + (ph - isz) / 2, isz, isz);
+            else draw_sport_icon_rect(x + 14, y + (ph - isz) / 2, 1, isz, isz);
             gfx_text(tx, ny, items[i], on ? PAL.cyan : PAL.white, 3);
             gfx_text(tx, ny + 33, subs[i], row_sub_color(on), 1);
         }
@@ -1175,7 +1176,7 @@ void row_ui_init(void) {
 
 void row_ui_enter(scid_t id) {
     switch (id) {
-    case SC_SPORTS_MENU: g.sel = 0; break;
+    case SC_SPORTS_MENU: g.sel = 0; break;   /* 0 = RACING (top item) */
     case SC_ROWING_MENU:
         g.sel = 0;
         g.row_rec_n = row_store_count();
@@ -1231,8 +1232,8 @@ bool row_ui_handle(const event_t *ev) {
         if (d) { g.sel = (g.sel + d + 2) % 2; return true; }
         if (lr) { g.sel = (g.sel + lr + 2) % 2; return true; }
         if (ev->button == BTN_PUSH || ev->button == BTN_OK) {
-            if (g.sel == 0) app_go(SC_ROWING_MENU, 1);
-            else app_go(SC_RACE_MENU, 1);
+            if (g.sel == 0) app_go(SC_RACE_MENU, 1);
+            else app_go(SC_ROWING_MENU, 1);
         } else if (ev->button == BTN_BACK) app_back();
         return true;
 

@@ -133,6 +133,7 @@ pio device monitor -p /dev/cu.usbmodem* -b 115200         # USB 控制台日志�
 | `lcdbench` 全屏 rect / delta / hash | us/frame | 66458 / 72199 / 5838 | 35576 / 36600 / 5469 |
 
 - 台架调试命令（`-st7796-dbg`）：`lcdbench [n]`（rect/delta/hash 计时）、`textbench [n]`、`bench <screen> [ms]`、`benchscroll <screen> [ms]`；`bench` 输出 `render/flush/fps/bytes`。
+- **ST7796 屏幕色彩（高亮 IPS 发白校准）**：背光 PWM 在 `lcd.c` 对 `LCD_PANEL_ST7796` 使用更柔和的感知曲线并限制上限 ~86%（设置 10→约 8% duty、60→约 40% duty 411/1023、100→880/1023；旧 NVS `bl=60` 自动兼容变柔和；320×240 默认 env 保持线性 0..100% 不变）。`panel_st7796.c` 默认 gamma 调为更低的低灰阶/更高的中高对比（POS `D0 03 06 07 06 14 32 52 4B 29 17 18 2C 30`，NEG `D0 03 07 07 06 14 31 53 4B 29 17 18 2C 30`；原厂值已在注释与 `lcdgamma` 保留）。运行时调色：`dbgcon` 的 `bl [0..100]` 打印/设置亮度与 duty，`lcdgamma [default|<28 hex>]` 改/恢复 gamma，`lcdreg <cmdhex> [params...]` 写寄存器（如 `lcdreg C5 22` 调 VCOM）。
 
 ## 计时精度
 - MCU 侧：`esp_timer` **1 µs** 分辨率、单调递增，时间戳足够精确。
@@ -158,7 +159,7 @@ pio device monitor -p /dev/cu.usbmodem* -b 115200         # USB 控制台日志�
 
 - **通用操作**：旋转 = `BTN_UP`/`BTN_DOWN`（单列列表逐项移动/切换；编辑态调值：顺时针/`DOWN` 增大或下一项，`UP` 减小）；PUSH = 进入/确认/开始/结束；BACK = 返回/取消；HOME 短按 = 回主页根（overlay 中等同取消/否，比赛/录制中忽略）。`HOME+旋转` 的 `LEFT/RIGHT` 仅作兼容快捷，不再是唯一入口。
 - **编辑模式统一**：PUSH 进入编辑 → 旋转调值 → PUSH 保存（留在原页面并提示 SETTING SAVED/FIELD SET/COLOR SAVED/VALUE SET）→ BACK 取消编辑（恢复原值、提示 EDIT CANCELLED，留在原页面）；非编辑态 BACK 才返回上一页。
-- **单列列表/旋转直达**：主页 4 项（SPORTS / NAVIGATION / MEDIA / SETTINGS）单列整页大卡；Sports 2 项（ROWING → 赛艇菜单 / RACING → 比赛菜单）大双卡；车辆选择 6 项单列滚动（图标+颜色保留）；Track List / Track Edit 每页 2 条超大图赛道卡（卫星图层缩略图+名称+GPS/LOCAL+长度+方向，可跨页滚动）；Performance 未进入时 3 项模式列表；Track Naming 旋转循环字母。
+- **单列列表/旋转直达**：主页 4 项（SPORTS / NAVIGATION / MEDIA / SETTINGS）单列整页大卡；Sports 2 项（RACING → 比赛菜单 / ROWING → 赛艇菜单，RACING 在上）大双卡；车辆选择 6 项单列滚动（图标+颜色保留）；Track List / Track Edit 每页 2 条超大图赛道卡（卫星图层缩略图+名称+GPS/LOCAL+长度+方向，可跨页滚动）；Performance 未进入时 3 项模式列表；Track Naming 旋转循环字母。
 - **可直接旋转调值**：Settings（Brightness / LED Bright / Launch G 编辑态旋转 ±10 / ±5，其他项 PUSH 切换；非编辑态 HOME+旋转 兼容）；Media Color（Black%/Near Blk ±5）；Sound（Volume 编辑态 ±10）；Track Start 5 项列表（START / WIDTH / OFFSET / DIR / SAVE，0..3 PUSH 进入编辑旋转调整，SAVE 提交）；Section Marking 旋转移动分段位置。
 - **子页/面板**：Racing 面板旋转切换 4 页（保持 HOME+旋转兼容）；Rowing 训练 4 页旋转切换；Rowing 记录详情旋转切上下一条记录、PUSH 翻 4 个子页；GPS Debug 旋转翻 2 个子页。
 - **PERF 记录**：Performance 页旋转下进入 `PERFORMANCE RECORDS`，旋转选择记录、PUSH 详情、BACK 返回；详情页旋转也可切换记录、BACK 返回。

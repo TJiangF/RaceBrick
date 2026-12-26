@@ -26,6 +26,9 @@ typedef int dbgcon_unused_t;
 #include "perf.h"
 #include "lcd.h"
 #include "config.h"
+#if defined(LCD_PANEL_ST7796)
+#include "panel_st7796.h"
+#endif
 #include "sim.h"
 #include "log_store.h"
 #include "storage_layout.h"
@@ -83,6 +86,7 @@ static void cmd_help(void) {
            "      row | store | recdump <idx> | heap | sys | imu | shot | theme <0|1> | perfake [n]\n"
            "      tour [dwell_ms] | bench <screen> [ms] | benchscroll <screen> [ms] | benchall [ms] | perf | fake [laps]\n"
       "      wifi [status] | wifi [set] <ssid> <pass> | wifi off | wifi forget <ssid> | lcdbench [n]\n"
+           "      bl [0..100] | lcdgamma [default|<28 hex>] | lcdreg <cmdhex> [params...]\n"
       "      reboot\n"
            "      laplog | savelog | logdump | logdel <idx>\n"
            "      sdretry | sdprobe | nandprobe | sdtest | beep [hz] [ms] | song | voice [gain] | amp | mute <0|1>\n"
@@ -1105,6 +1109,60 @@ static void dispatch(char *cmd) {
                (long long)((t1 - t0) / n), (long long)((t3 - t2) / n));
         return;
     }
+    if (!strcmp(cmd, "bl")) {
+        char *a = strtok(NULL, " \t");
+        if (a) {
+            int p = atoi(a);
+            if (p < 0) p = 0;
+            if (p > 100) p = 100;
+            g.set_brightness = p;
+            lcd_set_brightness(p);
+        }
+        printf("bl %d%% duty=%u/1023\n", g.set_brightness,
+               (unsigned)lcd_brightness_duty(g.set_brightness));
+        return;
+    }
+#if defined(LCD_PANEL_ST7796)
+    if (!strcmp(cmd, "lcdgamma")) {
+        char *a = strtok(NULL, " \t");
+        if (!a || !strcmp(a, "default")) {
+            lcd_st7796_default_gamma();
+            printf("lcdgamma default POS:");
+            for (int i = 0; i < 14; i++) printf(" %02X", ST7796_GAMMA_POS[i]);
+            printf(" NEG:");
+            for (int i = 0; i < 14; i++) printf(" %02X", ST7796_GAMMA_NEG[i]);
+            printf("\n");
+            return;
+        }
+        uint8_t vals[28];
+        int n = 0;
+        for (char *tok = a; tok && n < 28; tok = strtok(NULL, " \t"))
+            vals[n++] = (uint8_t)strtoul(tok, NULL, 16);
+        if (n != 28) {
+            printf("usage: lcdgamma [default|<28 hex bytes pos14+neg14>]\n");
+            return;
+        }
+        lcd_st7796_set_gamma(vals, vals + 14);
+        printf("lcdgamma POS:");
+        for (int i = 0; i < 14; i++) printf(" %02X", vals[i]);
+        printf(" NEG:");
+        for (int i = 0; i < 14; i++) printf(" %02X", vals[14 + i]);
+        printf("\n");
+        return;
+    }
+    if (!strcmp(cmd, "lcdreg")) {
+        char *c = strtok(NULL, " \t");
+        if (!c) { printf("usage: lcdreg <cmdhex> [params...]\n"); return; }
+        int reg = (int)strtoul(c, NULL, 16);
+        uint8_t params[32];
+        int n = 0;
+        for (char *tok = strtok(NULL, " \t"); tok && n < 32; tok = strtok(NULL, " \t"))
+            params[n++] = (uint8_t)strtoul(tok, NULL, 16);
+        lcd_st7796_write_reg(reg, params, (size_t)n);
+        printf("lcdreg %02X params=%d\n", reg & 0xFF, n);
+        return;
+    }
+#endif
     if (!strcmp(cmd, "lcdbench")) {
         char *a = strtok(NULL, " \t");
         int n = a ? atoi(a) : 5;
