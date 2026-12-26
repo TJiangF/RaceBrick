@@ -26,6 +26,14 @@ void nav_set_zoom_level(int level);  /* select zoom level (clamped) */
 void nav_zoom_step(int dir);         /* +1 = zoom in, -1 = zoom out */
 int  nav_zoom_level(void);           /* current zoom level index */
 void nav_set_fullscreen(bool on);/* fetch 320x240 and use the whole page */
+void nav_set_force_4g(bool on);  /* debug: prefer ML307C 4G even if WiFi is up */
+bool nav_force_4g(void);
+#ifdef ROW_DEBUG
+/* Bench: fetch one pal16 nav frame through ML307C 4G and swap it into the
+ * same frame cache as the normal task (no GPS fix required). */
+int nav_dbg_fetch_4g(int *w, int *h, int *http_status);
+void nav_dbg_fake_gps(bool on, double lat, double lon, float hdg);
+#endif
 int  nav_http_code(void);        /* HTTP status of the last fetch (0 = comms) */
 
 /* status: 0 idle, 1 ok, 2 http error, 3 decode error, 4 no wifi, 5 no fix */

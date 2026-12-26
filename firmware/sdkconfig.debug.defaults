@@ -74,7 +74,13 @@ CONFIG_BT_CTRL_BLE_MAX_ACT_EFF=2
 # (otherwise: "BLE_INIT: Malloc failed", emi.c assert 0x1000, reboot loop).
 CONFIG_BT_CTRL_RUN_IN_FLASH_ONLY=y
 
-CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=12288
+
+# mbedtls TLS buffers/crypto allocations go to PSRAM: the 16 KiB RX ring for
+# ML307C + WiFi/BLE leave too little internal RAM for internal mbedtls alloc
+# (ssl_setup otherwise fails with PSA_ERROR_INSUFFICIENT_MEMORY).
+# CONFIG_MBEDTLS_INTERNAL_MEM_ALLOC is not set
+CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
 
 # Keep the timing/radio work on CPU0 and run the UI loop on CPU1.
 CONFIG_ESP_MAIN_TASK_AFFINITY_CPU1=y

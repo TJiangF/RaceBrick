@@ -1,5 +1,5 @@
 /* dbgcon.c — USB Serial/JTAG 命令台，仅台架自测用。
- * UART0 保留给 ML307C 4G 模块（src/ml307.c），命令台与 shot 帧缓冲全部走
+ * UART0 保留给 ML307C 4G 模块（src/ml307c.c），命令台与 shot 帧缓冲全部走
  * ESP32-S3 原生 USB Serial/JTAG。
  * 正常固件不编译（需要 -DROW_DEBUG，见 platformio.ini 的 debug 环境）。 */
 #ifndef ROW_DEBUG
@@ -39,7 +39,8 @@ typedef int dbgcon_unused_t;
 #include "extflash.h"
 #include "buzzer.h"
 #include "mic.h"
-#include "ml307.h"
+#include "ml307c.h"
+#include "nav.h"
 #include "rf_switch.h"
 #include "netcfg.h"
 #include "driver/gpio.h"
@@ -91,6 +92,8 @@ static void cmd_help(void) {
            "      laplog | savelog | logdump | logdel <idx>\n"
            "      sdretry | sdprobe | nandprobe | sdtest | beep [hz] [ms] | song | voice [gain] | amp | mute <0|1>\n"
            "      mic [samples] | rfsw [0|1] | ml307 [at_cmd]\n"
+      "      4g status | 4g test | 4g nettest [nav] | 4g navtest | 4g nav4g <0|1>\n"
+      "      4g navstatus | 4g reset | 4g at <cmd> | navfake <lat> <lon> | navfake off\n"
            "      simrow <spm> [ratio] [yaw_deg] | simrow off\n"
            "      gpsfake <lat> <lon> <kmh> [turn_deg_s] | gpsfake off\n"
            "      fix <0|1|2>\n");
@@ -697,6 +700,118 @@ static void cmd_sys(void) {
     printf("    ui: %s\n", ui);
 }
 
+static const char *raw_after_words(const char *line, int nwords) {
+    const char *p = line ? line : "";
+    for (int i = 0; i < nwords; i++) {
+        while (*p == ' ' || *p == '\t') p++;
+        while (*p && *p != ' ' && *p != '\t') p++;
+    }
+    while (*p == ' ' || *p == '\t') p++;
+    return p;
+}
+
+static void cmd_4g_status(void) {
+    ml307c_status_t st;
+    ml307c_get_status(&st);
+    printf("4G state=%s online=%d csq=%d baud=%d AT=%s DTU=%s link=%s ip=%s err=%s\n",
+           ml307c_state_name(st.state), st.online ? 1 : 0, st.csq, st.baud,
+           st.at_ok ? "ok" : "-", st.dtu, st.link, st.ip,
+           st.err[0] ? st.err : "-");
+    printf("    int_free=%u int_min=%u dma_free=%u psram_free=%u\n",
+           (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+           (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
+           (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA),
+           (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+    printf("    g test: state=%d testing=%d kbps=%d.%dKB/s ttfb=%dms bytes=%d csq=%d msg='%s'\n",
+           g.fourg_test_state, g.fourg_testing ? 1 : 0,
+           g.fourg_test_kbps10 / 10, g.fourg_test_kbps10 % 10,
+           g.fourg_test_ttfb_ms, g.fourg_test_bytes, g.fourg_test_csq,
+           g.fourg_test_msg);
+}
+
+static void cmd_4g_navtest(void);
+
+static void cmd_4g_attest(const char *sub) {
+    char *resp = (char *)heap_caps_malloc(4096, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!resp) { printf("4G ATTEST oom\n"); return; }
+    ml307c_status_t st;
+    ml307c_get_status(&st);
+    if (!st.online) {
+        printf("4G ATTEST failed: offline (%s)\n", ml307c_state_name(st.state));
+        free(resp);
+        return;
+    }
+    if (sub && !strcmp(sub, "nav")) {
+        free(resp);
+        cmd_4g_navtest();
+        return;
+    }
+    int status = 0, total = 0;
+    int64_t t0 = esp_timer_get_time();
+    int rc = ml307c_http_request("GET", "/healthz", NULL, 0,
+                                 resp, 4095, &status, &total, 12000);
+    int ms = (int)((esp_timer_get_time() - t0) / 1000);
+    if (rc == 0) {
+        int n = total < 4095 ? total : 4095;
+        resp[n] = 0;
+        printf("4G healthz rc=0 status=%d bytes=%d total=%d time=%dms body='%.100s'\n",
+               status, n, total, ms, resp);
+    } else {
+        printf("4G healthz rc=%d status=%d time=%dms\n", rc, status, ms);
+    }
+    free(resp);
+}
+
+static void cmd_4g_navtest(void) {
+    ml307c_status_t st;
+    ml307c_get_status(&st);
+    if (!st.online) {
+        printf("4G NAVTEST failed: offline (%s)\n", ml307c_state_name(st.state));
+        return;
+    }
+    int w = 0, h = 0, status = 0;
+    int64_t t0 = esp_timer_get_time();
+    int bytes = nav_dbg_fetch_4g(&w, &h, &status);
+    int ms = (int)((esp_timer_get_time() - t0) / 1000);
+    printf("4G NAVTEST rc=%d status=%d bytes=%d time=%dms w=%d h=%d frames=%d navstatus=%d\n",
+           bytes > 0 ? 0 : -1, status, bytes, ms, w, h, nav_frames(), nav_status());
+}
+
+static void cmd_4g_test(void) {
+    ml307c_status_t st;
+    ml307c_get_status(&st);
+    if (!st.online) {
+        printf("4G TEST fail: offline (%s)\n", ml307c_state_name(st.state));
+        return;
+    }
+    ml307c_speedtest_t before, r;
+    ml307c_speedtest_get(&before);
+    if (!ml307c_speedtest_start()) {
+        printf("4G TEST fail: busy or offline\n");
+        return;
+    }
+    int64_t t0 = esp_timer_get_time();
+    for (;;) {
+        ml307c_speedtest_get(&r);
+        if (r.valid && r.seq != before.seq && !r.running) break;
+        if (esp_timer_get_time() - t0 > 60000000LL) {
+            printf("4G TEST fail: timeout\n");
+            return;
+        }
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    printf("4G TEST ok=%d health=%d/%dms nav=%d/%dB/%dms ttfb=%dms total=%dms dl=%d.%dKB/s csq=%d seq=%lu msg='%s'\n",
+           r.ok ? 1 : 0, r.health_status, r.health_ms, r.nav_status, r.nav_bytes,
+           r.nav_total_ms, r.nav_ttfb_ms, r.nav_total_ms, r.nav_kbps10 / 10,
+           r.nav_kbps10 % 10, r.csq, (unsigned long)r.seq, r.msg);
+}
+
+static void cmd_4g_navstatus(void) {
+    printf("4G NAV status=%d http=%d frames=%d bytes=%d age=%dms online=%d force4g=%d\n",
+           nav_status(), nav_http_code(), nav_frames(), nav_last_bytes(),
+           nav_age_ms(), ml307c_online() ? 1 : 0, nav_force_4g() ? 1 : 0);
+}
+
 static void cmd_imu(void) {
     if (!mpu6050_present()) { printf("IMU not present\n"); return; }
     float sax = 0, say = 0, saz = 0, sgx = 0, sgy = 0, sgz = 0, tp = 0;
@@ -740,6 +855,45 @@ static void cmd_imu(void) {
 
 static void dispatch(char *cmd) {
     if (!strcmp(cmd, "help")) { cmd_help(); return; }
+    if (!strcmp(cmd, "4g")) {
+        char *sub = strtok(NULL, " \t");
+        if (!sub) {
+            printf("usage: 4g status|test|nettest [nav]|navtest|nav4g <0|1>|navstatus|reset|at <cmd>\n");
+            return;
+        }
+        if (!strcmp(sub, "status")) cmd_4g_status();
+        else if (!strcmp(sub, "test")) cmd_4g_test();
+        else if (!strcmp(sub, "nettest")) {
+            char *a = strtok(NULL, " \t");
+            cmd_4g_attest(a);
+        } else if (!strcmp(sub, "navtest")) {
+            cmd_4g_navtest();
+        } else if (!strcmp(sub, "nav4g")) {
+            char *a = strtok(NULL, " \t");
+            int on = a ? atoi(a) : 0;
+            nav_set_force_4g(on != 0);
+            if (on) {
+                app_go(SC_NAV, 1);
+                g.entered = true;
+                nav_set_active(true);
+                nav_refresh();
+            }
+            printf("4g nav4g %d\n", on ? 1 : 0);
+        } else if (!strcmp(sub, "navstatus")) {
+            cmd_4g_navstatus();
+        } else if (!strcmp(sub, "reset")) {
+            ml307c_request_reconnect();
+            printf("4g reset requested\n");
+        } else if (!strcmp(sub, "at")) {
+            const char *at = raw_after_words(s_raw_line, 2);
+            char out[512];
+            int rc = ml307c_debug_at(*at ? at : "AT", out, sizeof out, 3000);
+            printf("4G AT '%s' rc=%d: %s\n", *at ? at : "AT", rc, out);
+        } else {
+            printf("unknown 4g subcmd '%s'\n", sub);
+        }
+        return;
+    }
     if (!strcmp(cmd, "wifi")) { cmd_wifi(); return; }
     if (!strcmp(cmd, "key") || !strcmp(cmd, "hold")) {
         char *b = strtok(NULL, " \t");
@@ -991,27 +1145,9 @@ static void dispatch(char *cmd) {
     if (!strcmp(cmd, "ml307")) {
         const char *at = s_raw_line + 5;   /* after "ml307" */
         while (*at == ' ' || *at == '\t') at++;
-        if (!ml307_ready()) { printf("ML307 not initialized\n"); return; }
-        char tx[96];
-        snprintf(tx, sizeof tx, "%s\r\n", (*at) ? at : "AT");
-        ml307_flush_input();
-        int wn = ml307_write(tx, strlen(tx), 100);
-        uint8_t rx[256];
-        int total = 0;
-        int64_t t0 = esp_timer_get_time();
-        while (esp_timer_get_time() - t0 < 250000 && total < (int)sizeof(rx) - 1) {
-            int r = ml307_read(rx + total, (size_t)(sizeof(rx) - 1 - total), 20);
-            if (r > 0) total += r;
-        }
-        rx[total] = 0;
-        char clean[256];
-        int k = 0;
-        for (int i = 0; i < total && k < (int)sizeof(clean) - 1; i++) {
-            char c = (char)rx[i];
-            clean[k++] = (c == '\r' || c == '\n') ? ' ' : (c >= 0x20 && c < 0x7f ? c : '.');
-        }
-        clean[k] = 0;
-        printf("ML307 tx=%d '%s' rx=%d: %s\n", wn, (*at) ? at : "AT", total, clean);
+        char out[384];
+        int rc = ml307c_debug_at(*at ? at : "AT", out, sizeof out, 3000);
+        printf("ML307 '%s' rc=%d: %s\n", *at ? at : "AT", rc, out);
         return;
     }
     if (!strcmp(cmd, "mapdbg")) {
@@ -1325,6 +1461,22 @@ static void dispatch(char *cmd) {
         float yaw = c ? (float)atof(c) : 35.0f;
         rowing_sim_enable(true, spm, ratio, yaw);
         printf("simrow spm=%.1f ratio=%.2f yaw=%.0f\n", (double)spm, (double)ratio, (double)yaw);
+        return;
+    }
+    if (!strcmp(cmd, "navfake")) {
+        char *a = strtok(NULL, " \t");
+        if (a && !strcmp(a, "off")) {
+            nav_dbg_fake_gps(false, 0, 0, 0);
+            printf("navfake off\n");
+            return;
+        }
+        double lat = a ? atof(a) : 31.1574;
+        char *b = strtok(NULL, " \t");
+        double lon = b ? atof(b) : 121.6259;
+        char *c = strtok(NULL, " \t");
+        float hdg = c ? (float)atof(c) : 0.0f;
+        nav_dbg_fake_gps(true, lat, lon, hdg);
+        printf("navfake lat=%.6f lon=%.6f hdg=%.1f\n", lat, lon, (double)hdg);
         return;
     }
     if (!strcmp(cmd, "gpsfake")) {

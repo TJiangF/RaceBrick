@@ -16,6 +16,7 @@
 #include "rf_switch.h"
 #include "btmap.h"
 #include "netcfg.h"
+#include "ml307c.h"
 #include "ws2812.h"
 #include "nvs_flash.h"
 #include "nvs.h"
@@ -296,6 +297,21 @@ void app_update(float dt) {
     g.now += dt * 1000.0f;
     g.screenT += dt;
     if (g.toastT > 0) g.toastT -= dt;
+    /* Latch new 4G speed-test results into app state (worker task computes). */
+    static uint32_t s_4g_seq;
+    ml307c_speedtest_t tr;
+    if (ml307c_speedtest_get(&tr) && tr.seq != 0 && tr.seq != s_4g_seq) {
+        s_4g_seq = tr.seq;
+        g.fourg_testing = tr.running;
+        g.fourg_test_state = tr.running ? 1 : (tr.ok ? 2 : 3);
+        g.fourg_test_kbps10 = tr.nav_kbps10;
+        g.fourg_test_ttfb_ms = tr.nav_ttfb_ms;
+        g.fourg_test_total_ms = tr.nav_total_ms;
+        g.fourg_test_bytes = tr.nav_bytes;
+        g.fourg_test_csq = tr.csq;
+        snprintf(g.fourg_test_msg, sizeof g.fourg_test_msg, "%s", tr.msg);
+        if (!tr.running) app_toast(tr.ok ? tr.msg : "4G TEST FAIL");
+    }
     /* chime when GPS reaches a 3D fix */
     int fx = gps_get()->fix_type;
     if (fx >= 2 && g.prev_fix < 2 && g.set_snd_fix) buzzer_play_id(SND_FIX);
@@ -621,6 +637,66 @@ static void ledfx_update(void) {
     ws2812_show();
 }
 
+/* Widths shared by render_battery() and app_top_chrome_left() so screens can
+ * keep centred titles / top-right text clear of the 4G + battery/WiFi pills. */
+static int battery_pill_width(int mv, char *txt_out, int cap) {
+    if (mv <= 0) {
+        if (txt_out && cap > 0) snprintf(txt_out, (size_t)cap, "WIFI");
+        return gfx_text_w("WIFI", 0) + 6;
+    }
+    char v[12], s[24];
+    u_fmt_f(v, sizeof v, mv / 1000.0f, 2);
+    int pct = (mv - 3300) * 100 / (4200 - 3300);
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    snprintf(s, sizeof s, "%sV %d%%", v, pct);
+    if (txt_out && cap > 0) snprintf(txt_out, (size_t)cap, "%s", s);
+    return gfx_text_w(s, 0) + 16;
+}
+
+static int fourg_pill_width(void) {
+    return 3 + gfx_text_w("4G", 0) + 2 + 9 + 3;
+}
+
+int app_top_chrome_left(void) {
+    int bw = battery_pill_width(battery_mv(), NULL, 0);
+    int batt_left = UI_W - 4 - bw;
+    return batt_left - 4 - fourg_pill_width();
+}
+
+/* 4G status pill immediately left of the battery/WiFi pill at the top-right:
+ * "4G" text + 5 CSQ signal bars; green=online, yellow=probing/configuring/
+ * connecting, red=offline, grey=off/no module. */
+static void render_4g_pill(int right_edge, int y) {
+    ml307c_state_t st = ml307c_state();
+    int csq = ml307c_csq();
+    bool online = (st == ML307C_ONLINE);
+    bool busy = (st == ML307C_PROBING || st == ML307C_CONFIGURING ||
+                 st == ML307C_CONNECTING);
+    uint16_t col = online ? PAL.green
+                 : busy ? PAL.yellow
+                 : (st == ML307C_OFFLINE ? PAL.red : PAL.dim);
+    int bars = 0;
+    if (csq >= 0 && csq <= 31) {
+        bars = csq >= 28 ? 5 : csq >= 22 ? 4 : csq >= 16 ? 3
+             : csq >= 10 ? 2 : csq >= 4 ? 1 : 0;
+    } else if (online) {
+        bars = 3;   /* linked, CSQ not polled yet */
+    }
+    const char *txt = "4G";
+    int tw = gfx_text_w(txt, 0);
+    int w = fourg_pill_width();
+    int x = right_edge - w;
+    if (x < 2) x = 2;
+    gfx_pxbox(x, y, w, 16, PAL.line, 1, PAL.panel);
+    gfx_text(x + 3, y + 2, txt, col, 0);
+    int bx = x + 3 + tw + 2;
+    for (int i = 0; i < 5; i++) {
+        int bh = 2 + i * 2;     /* 2..10 px, baseline y+12 */
+        gfx_vline(bx + i * 2, y + 12 - bh, bh, i < bars ? col : PAL.line2);
+    }
+}
+
 static void render_battery(void) {
     int mv = battery_mv();
     bool wifi = netcfg_connected();
@@ -629,21 +705,16 @@ static void render_battery(void) {
 
     if (mv <= 0) {
         const char *s = "WIFI";
-        int w = gfx_text_w(s, 0) + 6;
+        int w = battery_pill_width(mv, NULL, 0);
         int x = UI_W - 4 - w;
         gfx_pxbox(x, y, w, 16, PAL.line, 1, PAL.panel);
         gfx_text(x + 3, y + 2, s, wc, 0);
+        render_4g_pill(x - 4, y);
         return;
     }
 
-    char v[12], s[24];
-    u_fmt_f(v, sizeof v, mv / 1000.0f, 2);
-    int pct = (mv - 3300) * 100 / (4200 - 3300);
-    if (pct < 0) pct = 0;
-    if (pct > 100) pct = 100;
-    snprintf(s, sizeof s, "%sV %d%%", v, pct);
-    int tw = gfx_text_w(s, 0);
-    int w = tw + 16;
+    char s[24];
+    int w = battery_pill_width(mv, s, sizeof s);
     int x = UI_W - 4 - w;
     gfx_pxbox(x, y, w, 16, PAL.line, 1, PAL.panel);
     gfx_vline(x + 4, y + 10, 4, wc);
@@ -651,6 +722,7 @@ static void render_battery(void) {
     gfx_vline(x + 10, y + 6, 8, wc);
     uint16_t c = mv < 3400 ? PAL.red : (mv < 3600 ? PAL.orange : PAL.green);
     gfx_text(x + 14, y + 2, s, c, 0);
+    render_4g_pill(x - 4, y);
 }
 
 int app_perf_clear_ms, app_perf_screens_ms, app_perf_chrome_ms;
@@ -694,6 +766,9 @@ static uint32_t static_screen_key(scid_t id, bool *cacheable) {
         KH(g.set_bt); KH(g.gps_rate_hz); KH(g.perf_trig_g100);
         KH(g.theme_light); KH(g.ui_style); KH(g.set_lang);
         KH(rf_switch_get());
+        KH(g.fourg_testing); KH(g.fourg_test_state);
+        KH(g.fourg_test_kbps10); KH(g.fourg_test_ttfb_ms);
+        KH(g.fourg_test_csq);
         return h;
     }
     if (id == SC_FLASH) {

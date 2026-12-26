@@ -23,6 +23,7 @@
 #include "geo.h"
 #include "tstore.h"
 #include "netcfg.h"
+#include "ml307c.h"
 #include "nav.h"
 #include "cloud_sync.h"
 #include "log_store.h"
@@ -49,7 +50,8 @@
 #define UI_TITLE_Y 6
 /* Right edge for top-row text: keep clear of the battery/WiFi pill that the
  * app draws at the top-right corner (it is wider with the enlarged font). */
-#define TOP_R (CW - (UI_W > 320 ? 108 : 76))
+/* Right edge for top-row text: clear of the 4G pill + battery/WiFi pill. */
+#define TOP_R (app_top_chrome_left() - 5)
 /* Legacy 320x240 design coordinates -> current panel, for the info/debug
  * pages whose vertical rhythm is just a stack of rows. */
 #define SX(x) ((int)(((x) * (float)CW) / 320.0f + 0.5f))
@@ -113,7 +115,13 @@ static void fit_text_width(char *out, int cap, const char *src, int max_w, int s
 
 /* ---------- helpers ---------- */
 static void title_c(const char *s, int y) {
-    gfx_text_center(CW / 2, y, s, PAL.white, UI_W > 320 ? 2 : 1);
+    int scale = UI_W > 320 ? 2 : 1;
+    int tw = gfx_text_w(s, scale);
+    int cx = CW / 2;
+    int safe_r = app_top_chrome_left() - 6;
+    if (cx + tw / 2 > safe_r) cx = safe_r - tw / 2;
+    if (cx - tw / 2 < 4) cx = 4 + tw / 2;
+    gfx_text_center(cx, y, s, PAL.white, scale);
 }
 static void hint_c(const char *s, int y) { gfx_text_center(CW / 2, y, s, PAL.dim, 1); }
 static void hint_l(const char *s, int x, int y) { gfx_text(x, y, s, PAL.dim, 1); }
@@ -1021,9 +1029,12 @@ static void track_grid_move(int *idx, int n, int d, int lr) {
 static void render_track_grid(const char *title, int sel, bool edit_mode,
                               const char *right_info) {
     gfx_fill(0, 0, CW, CH, PAL.stage);
-    if (UI_W > 320) gfx_text(8, 2, title, PAL.cyan, 2);
-    else gfx_text(8, 2, title, PAL.cyan, 1);
-    if (right_info && right_info[0]) gfx_text_right(TOP_R, 4, right_info, PAL.dim, 0);
+    int title_scale = UI_W > 320 ? 2 : 1;
+    gfx_text(8, 2, title, PAL.cyan, title_scale);
+    if (right_info && right_info[0]) {
+        int tx = 8 + gfx_text_w(title, title_scale) + 10;
+        gfx_text(tx, UI_W > 320 ? 4 : 3, right_info, PAL.dim, 0);
+    }
     if (!g.ntracks) {
         hint_c("(NO TRACKS)", 100);
         return;
@@ -1083,9 +1094,9 @@ static void render_track_edit(void) {
 }
 
 /* ================= SETTINGS ================= */
-#define SETTINGS_COUNT 19
+#define SETTINGS_COUNT 20
 static const char *settings_key(int i) {
-    static const char *k[SETTINGS_COUNT] = {"BRIGHTNESS", "LED COLOR", "LED BRIGHT", "THEME", "WIFI SETUP", "BLUETOOTH", "SOUND", "GPS RATE", "LAUNCH G", "IMU DEBUG", "GPS DEBUG", "CHINA MAP", "UI STYLE", "BTN DEBUG", "FLASH MAP", "COVER TEST", "MEDIA COLOR", "LANGUAGE", "RF ANTENNA"};
+    static const char *k[SETTINGS_COUNT] = {"BRIGHTNESS", "LED COLOR", "LED BRIGHT", "THEME", "WIFI SETUP", "BLUETOOTH", "SOUND", "GPS RATE", "LAUNCH G", "IMU DEBUG", "GPS DEBUG", "CHINA MAP", "UI STYLE", "BTN DEBUG", "FLASH MAP", "COVER TEST", "MEDIA COLOR", "LANGUAGE", "RF ANTENNA", "4G SPEED TEST"};
     return k[i];
 }
 static void settings_val(int i, char *out) {
@@ -1100,6 +1111,17 @@ static void settings_val(int i, char *out) {
     case 12: strcpy(out, g.ui_style ? "FORMULA 1" : "PIXEL"); break;
     case 17: strcpy(out, g.set_lang ? "中文" : "ENGLISH"); break;
     case 18: strcpy(out, g.set_rfant ? "EXT ANT" : "INT ANT"); break;
+    case 19:
+        if (g.fourg_testing || g.fourg_test_state == 1)
+            strcpy(out, "TESTING...");
+        else if (g.fourg_test_state == 2)
+            snprintf(out, 16, "%d.%dKB/s", g.fourg_test_kbps10 / 10,
+                     g.fourg_test_kbps10 % 10);
+        else if (g.fourg_test_state == 3)
+            strcpy(out, "4G FAIL");
+        else
+            strcpy(out, ">");
+        break;
     case 13: strcpy(out, ">"); break;
     default: strcpy(out, ">"); break;
     }
@@ -1123,7 +1145,7 @@ static void render_settings(void) {
         y += h;
     }
     /* scroll indicators */
-    if (start > 0) gfx_text(CW - 10, 4, "^", PAL.dim, 1);
+    if (start > 0) gfx_text(6, 9, "^", PAL.dim, 1);
     if (end < SETTINGS_COUNT) gfx_text(CW - 10, y0 + K * h - 14, "v", PAL.dim, 1);
     hint_c(g.set_edit ? "ROTATE ADJUST - PUSH SAVE - BACK CANCEL"
                       : "ROTATE SELECT - PUSH OPEN - BACK", HINT_Y);
@@ -1205,7 +1227,7 @@ static void render_flash(void) {
     gfx_text(10, 18, "INTERNAL 16MB FLASH", PAL.cyan, 1);
     flash_size(a, sizeof a, itotal);
     snprintf(b, sizeof b, "%s", a);
-    gfx_text_right(CW - 10, 18, b, PAL.dim, 0);
+    gfx_text_right(TOP_R, 18, b, PAL.dim, 0);
     flash_bar(32, 14, itotal, iseg, ifree ? 5 : 4, false);
     flash_leg(10, 50, PAL.dim, "BOOT/NVS/PHY 128K", NULL);
     flash_size(a, sizeof a, app_b);
@@ -2686,7 +2708,7 @@ static void render_sat_page(void) {
                 int t = order[i]; order[i] = order[j]; order[j] = t;
             }
 
-    snprintf(b, sizeof b, "SATELLITES  %d VIS  %d USED", no, gp->sats_used);
+    snprintf(b, sizeof b, "VIS %d USE %d", no, gp->sats_used);
     gfx_text(6, 2, b, PAL.cyan, 1);
     snprintf(b, sizeof b, "%s  HDOP %.1f  %s", gp->fix_type == 2 ? "3D" : (gp->fix_type == 1 ? "2D" : "NO"),
              gp->hdop, gp->source == 1 ? "I2C" : "UART");
@@ -4904,6 +4926,25 @@ void screens_handle(const event_t *ev) {
                     g.set_rfant = !g.set_rfant;
                     rf_switch_set(g.set_rfant ? 1 : 0);
                     app_toast(g.set_rfant ? "EXT ANTENNA" : "INT ANTENNA");
+                }
+                else if (g.sel == 19) {
+                    if (g.fourg_testing || ml307c_speedtest_running()) {
+                        app_toast("4G TESTING...");
+                    } else if (!ml307c_online()) {
+                        g.fourg_testing = false;
+                        g.fourg_test_state = 3;
+                        snprintf(g.fourg_test_msg, sizeof g.fourg_test_msg, "4G OFFLINE");
+                        app_toast("4G OFFLINE");
+                    } else if (ml307c_speedtest_start()) {
+                        g.fourg_testing = true;
+                        g.fourg_test_state = 1;
+                        g.fourg_test_kbps10 = 0;
+                        g.fourg_test_ttfb_ms = 0;
+                        g.fourg_test_bytes = 0;
+                        app_toast("4G TEST STARTED");
+                    } else {
+                        app_toast("4G TEST BUSY");
+                    }
                 }
                 if (g.sel <= 5 || g.sel == 7 || g.sel == 12 || g.sel == 17 || g.sel == 18) app_save_settings();
             } else if (ev->button == BTN_BACK) app_back();

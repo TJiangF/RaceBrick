@@ -12,7 +12,7 @@
 #include "gps.h"
 #include "battery.h"
 #include "mic.h"
-#include "ml307.h"
+#include "ml307c.h"
 #include "rf_switch.h"
 #include "esp_system.h"
 #include "buzzer.h"
@@ -107,7 +107,7 @@ void app_main(void) {
     battery_init();
     mic_init();
     rf_switch_init();
-    ml307_init();   /* UART0 (IO43 TX / IO44 RX) is exclusive to the ML307C */
+    ml307c_start(); /* UART0 (IO43 TX / IO44 RX) is exclusively owned by ML307C */
     input_init();
     buzzer_init();
     int64_t t_init = esp_timer_get_time();

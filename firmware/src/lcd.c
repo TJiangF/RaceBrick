@@ -32,7 +32,11 @@ static esp_lcd_panel_handle_t    s_panel;
 static SemaphoreHandle_t         s_flush_done;
 static uint16_t                 *s_bounce[2];   /* internal DMA strip buffers */
 static int                       s_last_bytes;  /* payload bytes of the last flush */
-#define BOUNCE_LINES 16
+/* Two internal DMA strip buffers: 480*BOUNCE_LINES*2*2 bytes. Eight lines keep
+ * them at 15 KiB instead of 30 KiB, leaving internal RAM for the ML307C 16 KiB
+ * UART0 RX ring + larger main stack; delta flush stays 8-row granular
+ * (40 strips/frame, 320/8 and 240/8 are exact). */
+#define BOUNCE_LINES 8
 
 /* Band-hash delta flush: the panel only receives the 16-row bands whose
  * pixels actually changed since the previous frame. A static screen costs one

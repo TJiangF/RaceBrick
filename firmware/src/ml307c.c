@@ -1,0 +1,1371 @@
+/* ML307C (4G Cat.1) driver: UART0 AT/DTU + mbedtls TLS over the DTU pipe.
+ *
+ * UART0 (ESP TX=IO43, RX=IO44) is owned exclusively by this file. One worker
+ * task owns every UART access and the single TLS session; callers queue HTTP
+ * or raw-AT jobs and wait for completion, so the UI/main loop never blocks on
+ * AT/TLS. The worker stack lives in PSRAM (TLS ECDSA needs >8 KiB) to keep
+ * internal RAM free for WiFi/BLE.
+ */
+#include "ml307c.h"
+#include "config.h"
+
+#include <ctype.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "driver/uart.h"
+#include "esp_crt_bundle.h"
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "esp_random.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
+#include "freertos/queue.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "mbedtls/error.h"
+#include "mbedtls/ssl.h"
+
+static const char *TAG = "ml307c";
+
+#define UART_4G        UART_NUM_0
+#define UART_RX_BUF    16384
+#define UART_TX_BUF    4096
+#define ML307_HOST     "racebrick.tfworks.cn"
+#define ML307_TASK_STACK 16384
+#define SPEED_BODY_CAP (128 * 1024)
+
+static const int PROBE_BAUDS[] = {
+    115200, 921600, 230400, 460800, 57600, 38400, 9600,
+};
+#define PROBE_N ((int)(sizeof(PROBE_BAUDS) / sizeof(PROBE_BAUDS[0])))
+
+enum { JOB_HTTP = 1, JOB_AT = 2 };
+
+typedef struct {
+    int type;
+    const char *method;
+    const char *path;
+    const char *body;
+    int body_len;
+    char *out;
+    int out_cap;
+    int *status_code;
+    int *out_total;
+    int timeout_ms;
+    char at_cmd[96];
+    char *at_out;
+    int at_cap;
+    char *err;
+    int err_cap;
+    TaskHandle_t waiter;
+    volatile bool cancel;
+    volatile bool done;
+    int result;
+    int status;
+    int total;
+} job_t;
+
+static TaskHandle_t s_task;
+static QueueHandle_t s_job_q;
+static SemaphoreHandle_t s_info_mtx;
+static SemaphoreHandle_t s_res_mtx;
+static volatile bool s_started;
+static volatile bool s_uart_ready;
+
+static volatile int s_state = ML307C_OFF;   /* ml307c_state_t */
+static volatile bool s_online;
+static volatile bool s_at_ok;
+static volatile int s_csq = -1;
+static volatile int s_baud = PIN_ML307_BAUD;
+static volatile bool s_reconnect_req;
+static volatile bool s_speedtest_running;
+static volatile bool s_speedtest_pending;
+static char s_dtu[24] = "-";
+static char s_link[32] = "-";
+static char s_ip[40] = "-";
+static char s_err[48] = "";
+static int s_retry;
+static int64_t s_next_retry_us;
+static int64_t s_last_http_us;
+static int64_t s_last_idle_poll_us;
+
+static ml307c_speedtest_t s_res;
+static uint32_t s_speed_seq;
+static uint8_t *s_speed_body;
+
+/* mbedtls context is only touched by the worker task. */
+static mbedtls_ssl_context s_ssl;
+static mbedtls_ssl_config s_conf;
+static bool s_ssl_ready;
+static bool s_ssl_up;
+
+static inline int64_t now_us(void) { return esp_timer_get_time(); }
+
+static void set_err(const char *msg) {
+    if (xSemaphoreTake(s_info_mtx, pdMS_TO_TICKS(20)) == pdTRUE) {
+        snprintf(s_err, sizeof s_err, "%s", msg ? msg : "");
+        xSemaphoreGive(s_info_mtx);
+    }
+}
+
+static void set_info_str(char *dst, size_t cap, const char *src) {
+    if (xSemaphoreTake(s_info_mtx, pdMS_TO_TICKS(20)) == pdTRUE) {
+        snprintf(dst, cap, "%s", src ? src : "");
+        xSemaphoreGive(s_info_mtx);
+    }
+}
+
+static void set_state(ml307c_state_t st) {
+    s_state = (int)st;
+    s_online = (st == ML307C_ONLINE);
+}
+
+/* ---------------- sanitised AT helpers ---------------- */
+
+static void sanitize_line(const char *src, char *dst, int cap) {
+    int k = 0;
+    if (!dst || cap <= 0) return;
+    for (const char *p = src ? src : ""; *p && k < cap - 1; p++) {
+        unsigned char c = (unsigned char)*p;
+        dst[k++] = (c == '\r' || c == '\n' || c == '\t') ? ' '
+                 : (c >= 0x20 && c < 0x7f ? (char)c : '.');
+    }
+    dst[k] = 0;
+    while (k > 0 && dst[k - 1] == ' ') dst[--k] = 0;
+}
+
+static void at_summary(const char *reply, char *dst, int cap) {
+    if (!dst || cap <= 0) return;
+    dst[0] = 0;
+    const char *p = reply ? reply : "";
+    while (*p) {
+        while (*p == '\r' || *p == '\n') p++;
+        if (!*p) break;
+        char line[128];
+        int i = 0;
+        while (i < (int)sizeof(line) - 1 && p[i] && p[i] != '\r' && p[i] != '\n') {
+            line[i] = p[i];
+            i++;
+        }
+        line[i] = 0;
+        if (line[0] && strncmp(line, "AT", 2) != 0) {
+            sanitize_line(line, dst, cap);
+            return;
+        }
+        while (*p && *p != '\n') p++;
+    }
+}
+
+static bool at_reply_complete(const char *s) {
+    size_t n = strlen(s);
+    if (n < 2 || s[n - 1] != '\n') return false;
+    size_t end = n;
+    while (end > 0 && (s[end - 1] == '\r' || s[end - 1] == '\n')) end--;
+    if (end == 0) return false;
+    size_t st = end;
+    while (st > 0 && s[st - 1] != '\n') st--;
+    size_t len = end - st;
+    while (len > 0 && s[st + len - 1] == '\r') len--;
+    if (len == 2 && !strncmp(s + st, "OK", 2)) return true;
+    if (len >= 5 && !strncmp(s + st, "ERROR", 5)) return true;
+    if (len >= 10 && strstr(s + st, "ERROR")) return true;
+    if (len >= 3 && !strncmp(s + st, "SEND OK", 7)) return true;
+    return false;
+}
+
+static void at_flush_input(void) {
+    if (s_uart_ready) uart_flush_input(UART_4G);
+}
+
+static void at_delay(int ms) { vTaskDelay(pdMS_TO_TICKS(ms)); }
+
+static int at_cmd_raw(const char *cmd, char *out, int outsz, int wait_ms) {
+    if (!s_uart_ready || !out || outsz <= 1) return 0;
+    out[0] = 0;
+    if (cmd && *cmd) {
+        uart_write_bytes(UART_4G, cmd, strlen(cmd));
+        uart_write_bytes(UART_4G, "\r\n", 2);
+    }
+    int got = 0;
+    int64_t t0 = now_us();
+    while (now_us() - t0 < (int64_t)wait_ms * 1000) {
+        if (got >= outsz - 1) break;
+        int n = uart_read_bytes(UART_4G, (uint8_t *)(out + got),
+                                (size_t)(outsz - 1 - got), pdMS_TO_TICKS(50));
+        if (n > 0) {
+            got += n;
+            out[got] = 0;
+            if (at_reply_complete(out)) break;
+        }
+    }
+    out[got] = 0;
+    return got;
+}
+
+static int at_cmd(const char *cmd, char *out, int outsz, int wait_ms) {
+    at_flush_input();
+    return at_cmd_raw(cmd, out, outsz, wait_ms);
+}
+
+static bool at_has_ok(const char *s) {
+    return s && strstr(s, "OK") != NULL;
+}
+
+static int at_parse_csq(const char *reply) {
+    if (!reply) return -1;
+    const char *p = strstr(reply, "+CSQ:");
+    if (!p) return -1;
+    p += 5;
+    while (*p == ' ' || *p == '\t') p++;
+    if (!isdigit((unsigned char)*p)) return -1;
+    int v = atoi(p);
+    if (v == 99) return -1;
+    if (v < 0 || v > 31) return -1;
+    return v;
+}
+
+static void parse_ipv4(const char *s, char *out, int cap) {
+    if (!s || !out || cap < 8) return;
+    const char *p = s;
+    while (*p) {
+        if (isdigit((unsigned char)*p)) {
+            const char *q = p;
+            int dots = 0, digits = 0, len = 0;
+            while (*q && (isdigit((unsigned char)*q) || *q == '.')) {
+                if (*q == '.') dots++;
+                else digits++;
+                len++;
+                if (len > 15) break;
+                q++;
+            }
+            if (dots == 3 && digits >= 4 && digits <= 12 && (q == p + len)) {
+                int n = len < cap - 1 ? len : cap - 1;
+                memcpy(out, p, (size_t)n);
+                out[n] = 0;
+                return;
+            }
+        }
+        p++;
+    }
+}
+
+/* ---------------- UART setup ---------------- */
+
+bool ml307c_uart_ready(void) { return s_uart_ready; }
+
+static bool uart_setup_once(void) {
+    if (s_uart_ready) return true;
+    uart_config_t cfg = {
+        .baud_rate = s_baud,
+        .data_bits = UART_DATA_8_BITS,
+        .parity = UART_PARITY_DISABLE,
+        .stop_bits = UART_STOP_BITS_1,
+        .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
+        .source_clk = UART_SCLK_DEFAULT,
+    };
+    esp_err_t err = uart_param_config(UART_4G, &cfg);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "uart param failed: %s", esp_err_to_name(err));
+        return false;
+    }
+    err = uart_set_pin(UART_4G, PIN_ML307_TX, PIN_ML307_RX,
+                       UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "uart pins failed: %s", esp_err_to_name(err));
+        return false;
+    }
+    if (!uart_is_driver_installed(UART_4G)) {
+        err = uart_driver_install(UART_4G, UART_RX_BUF, UART_TX_BUF, 0, NULL, 0);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "uart driver install failed: %s", esp_err_to_name(err));
+            return false;
+        }
+    } else {
+        /* Single-owner invariant: this should never happen. */
+        ESP_LOGW(TAG, "UART%d driver already installed; reusing", (int)UART_4G);
+    }
+    s_uart_ready = true;
+    ESP_LOGI(TAG, "UART%d TX=IO%d RX=IO%d rxbuf=%d txbuf=%d @ %d",
+             (int)UART_4G, PIN_ML307_TX, PIN_ML307_RX,
+             UART_RX_BUF, UART_TX_BUF, s_baud);
+    return true;
+}
+
+static bool set_baud(int baud) {
+    if (baud <= 0) return false;
+    if (uart_set_baudrate(UART_4G, (uint32_t)baud) != ESP_OK) return false;
+    s_baud = baud;
+    at_delay(30);
+    at_flush_input();
+    return true;
+}
+
+static bool probe_baud(int baud) {
+    if (!set_baud(baud)) return false;
+    char buf[256];
+    for (int attempt = 0; attempt < 3; attempt++) {
+        int n = at_cmd("AT", buf, sizeof buf, 550);
+        if (n > 0 && at_has_ok(buf)) return true;
+        at_delay(60);
+    }
+    return false;
+}
+
+static bool probe_any_baud(int *found) {
+    for (int round = 0; round < 2; round++) {
+        for (int i = 0; i < PROBE_N; i++) {
+            if (probe_baud(PROBE_BAUDS[i])) {
+                *found = PROBE_BAUDS[i];
+                return true;
+            }
+        }
+        at_delay(150);
+    }
+    return false;
+}
+
+/* ---------------- DTU/TLS BIO ---------------- */
+
+static int dtubio_send(void *ctx, const unsigned char *buf, size_t len) {
+    (void)ctx;
+    if (!s_uart_ready) return MBEDTLS_ERR_SSL_WANT_WRITE;
+    int w = uart_write_bytes(UART_4G, (const char *)buf, len);
+    if (w < 0) return MBEDTLS_ERR_SSL_WANT_WRITE;
+    return w;
+}
+
+static int dtubio_recv_to(void *ctx, unsigned char *buf, size_t len, uint32_t timeout_ms) {
+    (void)ctx;
+    if (!s_uart_ready) return MBEDTLS_ERR_SSL_WANT_READ;
+    if (timeout_ms == 0 || timeout_ms > 1000) timeout_ms = 1000;
+    int n = uart_read_bytes(UART_4G, buf, len, pdMS_TO_TICKS(timeout_ms));
+    if (n > 0) return n;
+    return MBEDTLS_ERR_SSL_WANT_READ;
+}
+
+static int dtubio_recv(void *ctx, unsigned char *buf, size_t len) {
+    return dtubio_recv_to(ctx, buf, len, 500);
+}
+
+static void tls_close(void) {
+    if (s_ssl_ready) {
+        mbedtls_ssl_free(&s_ssl);
+        mbedtls_ssl_config_free(&s_conf);
+        s_ssl_ready = false;
+    }
+    s_ssl_up = false;
+}
+
+static void mark_tls_failure(const char *why, int ret) {
+    char eb[64] = "";
+    if (ret) mbedtls_strerror(ret, eb, sizeof eb);
+    char msg[64];
+    sanitize_line(why, msg, sizeof msg);
+    char full[120];
+    snprintf(full, sizeof full, "%s%s%s", msg, eb[0] ? ": " : "", eb);
+    char err[48];
+    sanitize_line(full, err, sizeof err);
+    set_err(err);
+    ESP_LOGW(TAG, "TLS failure: %s (ret=-0x%04X %s)", why, (unsigned)(-ret), eb);
+    tls_close();
+    s_reconnect_req = true;
+    set_state(ML307C_CONNECTING);
+    s_at_ok = false;
+}
+
+static void tls_flush_twice(void) {
+    at_flush_input();
+    at_delay(250);
+    at_flush_input();
+    at_delay(150);
+}
+
+static bool tls_ensure(int64_t deadline_us) {
+    if (s_ssl_up) return true;
+    if (s_ssl_ready) tls_close();
+    mbedtls_ssl_init(&s_ssl);
+    mbedtls_ssl_config_init(&s_conf);
+    s_ssl_ready = true;
+    int ret = mbedtls_ssl_config_defaults(&s_conf, MBEDTLS_SSL_IS_CLIENT,
+                                          MBEDTLS_SSL_TRANSPORT_STREAM,
+                                          MBEDTLS_SSL_PRESET_DEFAULT);
+    if (ret != 0) { mark_tls_failure("config_defaults", ret); return false; }
+    mbedtls_ssl_conf_authmode(&s_conf, MBEDTLS_SSL_VERIFY_REQUIRED);
+    esp_crt_bundle_attach(&s_conf);
+    ret = mbedtls_ssl_setup(&s_ssl, &s_conf);
+    if (ret != 0) { mark_tls_failure("ssl_setup", ret); return false; }
+    ret = mbedtls_ssl_set_hostname(&s_ssl, ML307_HOST);
+    if (ret != 0) { mark_tls_failure("hostname", ret); return false; }
+    mbedtls_ssl_set_bio(&s_ssl, NULL, dtubio_send, dtubio_recv, dtubio_recv_to);
+
+    tls_flush_twice();
+    int64_t t0 = now_us();
+    ESP_LOGI(TAG, "TLS handshake start");
+    for (;;) {
+        ret = mbedtls_ssl_handshake(&s_ssl);
+        if (ret == 0) break;
+        if (ret != MBEDTLS_ERR_SSL_WANT_READ && ret != MBEDTLS_ERR_SSL_WANT_WRITE) {
+            mark_tls_failure("handshake", ret);
+            return false;
+        }
+        if (now_us() >= deadline_us) {
+            mark_tls_failure("handshake timeout", 0);
+            return false;
+        }
+    }
+    s_ssl_up = true;
+    s_last_http_us = now_us();
+    ESP_LOGI(TAG, "TLS up in %lld ms (%s)",
+             (long long)((now_us() - t0) / 1000),
+             mbedtls_ssl_get_ciphersuite(&s_ssl) ? mbedtls_ssl_get_ciphersuite(&s_ssl) : "?");
+    return true;
+}
+
+/* ---------------- HTTP/1.1 over TLS ---------------- */
+
+static const char *ci_find(const char *hay, const char *needle) {
+    if (!hay || !needle) return NULL;
+    size_t nl = strlen(needle);
+    for (const char *p = hay; *p; p++) {
+        size_t i = 0;
+        while (i < nl && p[i] && tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i]))
+            i++;
+        if (i == nl) return p;
+    }
+    return NULL;
+}
+
+static int ssl_write_all(mbedtls_ssl_context *ssl, const unsigned char *p, int n,
+                         int64_t deadline_us) {
+    int off = 0;
+    while (off < n) {
+        int r = mbedtls_ssl_write(ssl, p + off, (size_t)(n - off));
+        if (r > 0) { off += r; continue; }
+        if (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE) {
+            if (now_us() >= deadline_us) return -1;
+            continue;
+        }
+        return -1;
+    }
+    return 0;
+}
+
+/* Parse HTTP headers and read the body. Returns 0 on complete response. */
+static int http_read_response(mbedtls_ssl_context *ssl,
+                              char *body, int body_cap,
+                              int *status_code, int *body_total,
+                              int64_t deadline_us, int64_t *t_first) {
+    char hdr[1024];
+    char buf[1024];
+    int hlen = 0;
+    bool hdr_done = false;
+    int clen = -1;
+    int status = 0;
+    int total = 0;
+    *status_code = 0;
+    *body_total = 0;
+
+    for (;;) {
+        if (now_us() >= deadline_us) return -1;
+        int r = mbedtls_ssl_read(ssl, (unsigned char *)buf, sizeof buf);
+        if (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE) continue;
+        if (r <= 0) {
+            if (hdr_done && clen < 0) break;   /* close-delimited body */
+            return -1;
+        }
+        if (*t_first == 0) *t_first = now_us();
+
+        if (!hdr_done) {
+            int prev = hlen;
+            int copy = r;
+            if (hlen + copy > (int)sizeof(hdr) - 1) copy = (int)sizeof(hdr) - 1 - hlen;
+            if (copy > 0) memcpy(hdr + hlen, buf, (size_t)copy);
+            hlen += copy;
+            hdr[hlen] = 0;
+            char *e = strstr(hdr, "\r\n\r\n");
+            if (!e) {
+                if (copy < r) return -1;   /* headers too large */
+                continue;
+            }
+            hdr_done = true;
+            int hdr_len = (int)(e + 4 - hdr);
+            int used_here = hdr_len - prev;
+            if (used_here < 0) used_here = 0;
+            if (used_here > r) used_here = r;
+
+            const char *sp = strchr(hdr, ' ');
+            status = sp ? atoi(sp + 1) : 0;
+            const char *cl = ci_find(hdr, "content-length:");
+            if (cl) {
+                cl += (int)strlen("content-length:");
+                while (*cl == ' ' || *cl == '\t') cl++;
+                if (isdigit((unsigned char)*cl)) clen = atoi(cl);
+            }
+            int take = r - used_here;
+            if (take > 0) {
+                if (body && body_cap > 0) {
+                    int ncopy = take;
+                    int space = body_cap - total;
+                    if (space < 0) space = 0;
+                    if (ncopy > space) ncopy = space;
+                    if (ncopy > 0) memcpy(body + total, buf + used_here, (size_t)ncopy);
+                }
+                total += take;
+            }
+            if (clen >= 0 && total >= clen) break;
+        } else {
+            if (body && body_cap > 0) {
+                int ncopy = r;
+                int space = body_cap - total;
+                if (space < 0) space = 0;
+                if (ncopy > space) ncopy = space;
+                if (ncopy > 0) memcpy(body + total, buf, (size_t)ncopy);
+            }
+            total += r;
+            if (clen >= 0 && total >= clen) break;
+        }
+    }
+    *status_code = status;
+    *body_total = total;
+    return 0;
+}
+
+static int http_perform(const char *method, const char *path,
+                        const char *body, int body_len,
+                        char *out, int out_cap, int *status_code,
+                        int *out_total, int timeout_ms,
+                        int *ttfb_ms, int *total_ms) {
+    if (!s_online) return -1;
+    if (timeout_ms < 2000) timeout_ms = 2000;
+    if (status_code) *status_code = 0;
+    if (out_total) *out_total = 0;
+    if (ttfb_ms) *ttfb_ms = 0;
+    if (total_ms) *total_ms = 0;
+    int64_t t0 = now_us();
+    int64_t deadline = t0 + (int64_t)timeout_ms * 1000;
+    if (!tls_ensure(deadline)) return -1;
+
+    char hdr[384];
+    int hn;
+    if (body && body_len > 0) {
+        hn = snprintf(hdr, sizeof hdr,
+            "%s %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: RaceBrick/1.0\r\n"
+            "Accept: */*\r\nContent-Type: application/json\r\n"
+            "Content-Length: %d\r\nConnection: keep-alive\r\n\r\n",
+            method, path, ML307_HOST, body_len);
+    } else {
+        hn = snprintf(hdr, sizeof hdr,
+            "%s %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: RaceBrick/1.0\r\n"
+            "Accept: */*\r\nConnection: keep-alive\r\n\r\n",
+            method, path, ML307_HOST);
+    }
+    if (hn <= 0 || hn >= (int)sizeof hdr) return -1;
+
+    if (ssl_write_all(&s_ssl, (const unsigned char *)hdr, hn, deadline) != 0) {
+        mark_tls_failure("write header", 0);
+        return -1;
+    }
+    if (body && body_len > 0) {
+        if (ssl_write_all(&s_ssl, (const unsigned char *)body, body_len, deadline) != 0) {
+            mark_tls_failure("write body", 0);
+            return -1;
+        }
+    }
+
+    int status = 0, total = 0;
+    int64_t t_first = 0;
+    if (http_read_response(&s_ssl, out, out_cap, &status, &total, deadline, &t_first) != 0) {
+        mark_tls_failure("read response", 0);
+        return -1;
+    }
+    int64_t t_end = now_us();
+    s_last_http_us = t_end;
+    if (status_code) *status_code = status;
+    if (out_total) *out_total = total;
+    if (ttfb_ms) *ttfb_ms = t_first ? (int)((t_first - t0) / 1000) : 0;
+    if (total_ms) *total_ms = (int)((t_end - t0) / 1000);
+    return 0;
+}
+
+/* ---------------- connect state machine ---------------- */
+
+static void run_dtu_config(void) {
+    char buf[384];
+    char sum[64];
+    const struct { const char *cmd; const char *tag; } cfg[] = {
+        { "AT+DTUTASK=1,0,\"SOCK\"",                  "DTUOFF" },
+        { "AT+SOCK=1,\"racebrick.tfworks.cn\",443,0", "SOCK" },
+        { "AT+DTUPSUP=1,\"1\"",                       "PSUP" },
+        { "AT+DTUPSDN=1,\"6[1]\"",                    "PSDN" },
+        { "AT+DTUTASK=1,1,\"SOCK\"",                  "DTUON" },
+    };
+    for (unsigned i = 0; i < sizeof(cfg) / sizeof(cfg[0]); i++) {
+        int n = at_cmd(cfg[i].cmd, buf, sizeof buf, 2000);
+        at_summary(buf, sum, sizeof sum);
+        ESP_LOGI(TAG, "cfg %s %s", cfg[i].tag, n > 0 ? sum : "(no reply)");
+    }
+}
+
+static bool poll_dtu_link(int *csq_out) {
+    char buf[256], lbuf[192], sum[48];
+    int n = at_cmd("AT+ISLINK?", lbuf, sizeof lbuf, 1200);
+    if (n > 0) {
+        at_summary(lbuf, sum, sizeof sum);
+        set_info_str(s_link, sizeof s_link, sum);
+        char ip[40];
+        snprintf(ip, sizeof ip, "-");
+        parse_ipv4(lbuf, ip, sizeof ip);
+        if (ip[0] && strcmp(ip, "-")) set_info_str(s_ip, sizeof s_ip, ip);
+    }
+    n = at_cmd("AT+DTUSTATE=1", buf, sizeof buf, 1800);
+    at_summary(buf, sum, sizeof sum);
+    if (n > 0) {
+        set_info_str(s_dtu, sizeof s_dtu, sum);
+        if (strstr(buf, "1,1")) {
+            s_at_ok = true;
+            if (csq_out) *csq_out = s_csq;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Full startup/retry sequence: probe -> ATE0 -> APN -> UARTQUE -> DTU config
+ * -> optional 921600 -> AT+RESET (20 s wait) -> DTUSTATE/ISLINK until 1,1. */
+static bool connect_full(void) {
+    char buf[384], sum[64];
+    set_state(ML307C_PROBING);
+    at_delay(100);
+
+    int found = 0;
+    if (!probe_any_baud(&found)) {
+        set_state(ML307C_NO_MODULE);
+        set_err("no AT response");
+        ESP_LOGW(TAG, "no ML307C response on any baud");
+        return false;
+    }
+    s_baud = found;
+    s_at_ok = true;
+    ESP_LOGI(TAG, "AT ok @ %d baud", s_baud);
+    set_state(ML307C_CONFIGURING);
+
+    at_cmd("ATE0", buf, sizeof buf, 600);
+
+    int n = at_cmd("AT+APN?", buf, sizeof buf, 1400);
+    if (n <= 0 || !strstr(buf, "CMIOT")) {
+        n = at_cmd("AT+APN=1,\"CMIOT\",\"\",\"\"", buf, sizeof buf, 1600);
+        at_summary(buf, sum, sizeof sum);
+        ESP_LOGI(TAG, "cfg APN %s", n > 0 ? sum : "(no reply)");
+    } else {
+        ESP_LOGI(TAG, "cfg APN already CMIOT");
+    }
+
+    n = at_cmd("AT+UARTQUE=1,8,4096,10", buf, sizeof buf, 1600);
+    at_summary(buf, sum, sizeof sum);
+    ESP_LOGI(TAG, "cfg UARTQUE %s", n > 0 ? sum : "(no reply)");
+
+    run_dtu_config();
+
+    int pending_baud = 0;
+    if (s_baud != 921600) {
+        n = at_cmd("AT+UART=1,921600,8,0,1", buf, sizeof buf, 1500);
+        if (n > 0 && at_has_ok(buf)) {
+            int old = s_baud;
+            if (set_baud(921600)) {
+                int m = at_cmd("AT", buf, sizeof buf, 700);
+                if (m > 0 && at_has_ok(buf)) {
+                    ESP_LOGI(TAG, "baud -> 921600 (applied)");
+                } else {
+                    set_baud(old);
+                    pending_baud = 921600;
+                    ESP_LOGI(TAG, "AT+UART accepted; baud 921600 after reset");
+                }
+            }
+        } else {
+            at_summary(buf, sum, sizeof sum);
+            ESP_LOGW(TAG, "AT+UART rejected (%s)", n > 0 ? sum : "no reply");
+        }
+    }
+
+    set_state(ML307C_CONNECTING);
+    at_cmd("AT+RESET", buf, sizeof buf, 1000);
+    at_delay(300);
+    if (pending_baud) set_baud(pending_baud);
+    ESP_LOGI(TAG, "reset done, waiting 20s for module boot...");
+    at_delay(20000);
+
+    /* Recover AT at the expected/new rate; fallback scans all bauds. */
+    bool at_ok = false;
+    int64_t t0 = now_us();
+    while (now_us() - t0 < 12000000) {
+        n = at_cmd("AT", buf, sizeof buf, 700);
+        if (n > 0 && at_has_ok(buf)) { at_ok = true; break; }
+        at_delay(300);
+    }
+    if (!at_ok) {
+        int fb = 0;
+        if (probe_any_baud(&fb)) {
+            s_baud = fb;
+            at_ok = true;
+            ESP_LOGW(TAG, "AT recovered after fallback scan @ %d", s_baud);
+        }
+    }
+    if (!at_ok) {
+        set_state(ML307C_NO_MODULE);
+        set_err("no AT after reset");
+        ESP_LOGW(TAG, "no AT response after reset");
+        return false;
+    }
+    s_at_ok = true;
+    ESP_LOGI(TAG, "module up @ %d baud", s_baud);
+
+    /* CSQ before the DTU socket connects; poll state until 1,1. */
+    int csq = -1;
+    n = at_cmd("AT+CSQ", buf, sizeof buf, 1400);
+    csq = at_parse_csq(buf);
+    if (csq >= 0) s_csq = csq;
+    at_summary(buf, sum, sizeof sum);
+    ESP_LOGI(TAG, "CSQ %d", csq);
+
+    bool linked = false;
+    t0 = now_us();
+    while (now_us() - t0 < 30000000) {
+        if (poll_dtu_link(&csq)) {
+            linked = true;
+            break;
+        }
+        if (s_csq < 0) {
+            n = at_cmd("AT+CSQ", buf, sizeof buf, 1200);
+            int c = at_parse_csq(buf);
+            if (c >= 0) s_csq = c;
+        }
+        at_delay(1000);
+    }
+    if (!linked) {
+        set_state(ML307C_OFFLINE);
+        set_err("DTU not linked");
+        ESP_LOGW(TAG, "DTU did not reach 1,1 (state=%s link=%s)", s_dtu, s_link);
+        return false;
+    }
+    tls_flush_twice();
+    s_last_http_us = now_us();
+    s_last_idle_poll_us = now_us();
+    set_state(ML307C_ONLINE);
+    set_err("");
+    ESP_LOGI(TAG, "online: DTU %s link %s csq %d baud %d", s_dtu, s_link, s_csq, s_baud);
+    return true;
+}
+
+/* Lighter reconnect after TLS failure / network switch: reset module, wait,
+ * then poll link without redoing APN/DTU configuration (already saved). */
+static bool reconnect_reset(void) {
+    char buf[192];
+    set_state(ML307C_CONNECTING);
+    at_flush_input();
+    int n = at_cmd("AT+RESET", buf, sizeof buf, 1000);
+    if (n <= 0) {
+        /* module may have lost baud/AT: fall back to full scan */
+        int fb = 0;
+        if (!probe_any_baud(&fb)) {
+            set_state(ML307C_NO_MODULE);
+            set_err("no AT for reset");
+            return false;
+        }
+        s_baud = fb;
+        at_cmd("AT+RESET", buf, sizeof buf, 1000);
+    }
+    at_delay(300);
+    if (s_baud != 921600) {
+        char b2[256];
+        int m = at_cmd("AT", b2, sizeof b2, 700);
+        if (!(m > 0 && at_has_ok(b2))) {
+            int fb = 0;
+            if (probe_any_baud(&fb)) s_baud = fb;
+        }
+    }
+    ESP_LOGI(TAG, "reset done, waiting 20s...");
+    at_delay(20000);
+    bool at_ok = false;
+    int64_t t0 = now_us();
+    while (now_us() - t0 < 10000000) {
+        int m = at_cmd("AT", buf, sizeof buf, 700);
+        if (m > 0 && at_has_ok(buf)) { at_ok = true; break; }
+        at_delay(300);
+    }
+    if (!at_ok) {
+        int fb = 0;
+        if (probe_any_baud(&fb)) { s_baud = fb; at_ok = true; }
+    }
+    if (!at_ok) {
+        set_state(ML307C_NO_MODULE);
+        set_err("no AT after reset");
+        return false;
+    }
+    s_at_ok = true;
+    int csq = -1;
+    int m = at_cmd("AT+CSQ", buf, sizeof buf, 1200);
+    csq = at_parse_csq(buf);
+    if (csq >= 0) s_csq = csq;
+    bool linked = false;
+    t0 = now_us();
+    while (now_us() - t0 < 30000000) {
+        if (poll_dtu_link(&csq)) { linked = true; break; }
+        at_delay(1000);
+    }
+    if (!linked) {
+        set_state(ML307C_OFFLINE);
+        set_err("DTU not linked");
+        return false;
+    }
+    tls_flush_twice();
+    s_last_http_us = now_us();
+    s_last_idle_poll_us = now_us();
+    set_state(ML307C_ONLINE);
+    set_err("");
+    ESP_LOGI(TAG, "online again: DTU %s link %s csq %d baud %d", s_dtu, s_link, s_csq, s_baud);
+    return true;
+}
+
+/* ---------------- speed test ---------------- */
+
+static void res_update_running(bool running) {
+    if (xSemaphoreTake(s_res_mtx, portMAX_DELAY) == pdTRUE) {
+        s_res.running = running;
+        xSemaphoreGive(s_res_mtx);
+    }
+}
+
+static void finish_speedtest(bool ok, const char *msg,
+                             int hstatus, int hms, int httfb,
+                             int nstatus, int nbytes, int nttfb, int ntotalms, int kbps10) {
+    ml307c_speedtest_t r;
+    memset(&r, 0, sizeof r);
+    r.valid = true;
+    r.running = false;
+    r.ok = ok;
+    r.health_status = hstatus;
+    r.health_ms = hms;
+    r.health_ttfb_ms = httfb;
+    r.nav_status = nstatus;
+    r.nav_bytes = nbytes;
+    r.nav_ttfb_ms = nttfb;
+    r.nav_total_ms = ntotalms;
+    r.nav_kbps10 = kbps10;
+    r.csq = s_csq;
+    snprintf(r.msg, sizeof r.msg, "%s", msg ? msg : "");
+    if (xSemaphoreTake(s_res_mtx, portMAX_DELAY) == pdTRUE) {
+        r.seq = s_res.seq + 1;
+        s_res = r;
+        xSemaphoreGive(s_res_mtx);
+    }
+    s_speedtest_running = false;
+    ESP_LOGI(TAG, "speedtest %s ok=%d health=%d/%dms/%dms nav=%d/%dB/%dms/%dms dl=%d.%dKB/s csq=%d msg=%s",
+             ok ? "OK" : "FAIL", ok ? 1 : 0, hstatus, hms, httfb,
+             nstatus, nbytes, nttfb, ntotalms, kbps10 / 10, kbps10 % 10,
+             s_csq, msg ? msg : "");
+}
+
+static bool run_speedtest(void) {
+    s_speedtest_pending = false;
+    if (!s_online) {
+        finish_speedtest(false, "4G OFFLINE", 0, 0, 0, 0, 0, 0, 0, 0);
+        return false;
+    }
+    if (!s_speed_body) {
+        s_speed_body = (uint8_t *)heap_caps_malloc(SPEED_BODY_CAP,
+                                                   MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    }
+    char hbuf[128];
+    int hstatus = 0, htotal = 0, httfb = 0, hms = 0;
+    int rc = http_perform("GET", "/healthz", NULL, 0,
+                          hbuf, sizeof hbuf - 1, &hstatus, &htotal, 12000,
+                          &httfb, &hms);
+    if (rc != 0) {
+        finish_speedtest(false, "HEALTH TRANSPORT", 0, hms, httfb, 0, 0, 0, 0, 0);
+        return false;
+    }
+    if (hstatus != 200 || htotal <= 0) {
+        char msg[48];
+        snprintf(msg, sizeof msg, "HEALTH HTTP %d", hstatus);
+        finish_speedtest(false, msg, hstatus, hms, httfb, 0, 0, 0, 0, 0);
+        return false;
+    }
+
+    static uint32_t seq = 0;
+    if (seq == 0) seq = esp_random();
+    seq++;
+    char json[360];
+    int jl = snprintf(json, sizeof json,
+        "{\"device_id\":\"esp32s3-4g\",\"seq\":%lu,\"lng\":121.6259000,"
+        "\"lat\":31.1574000,\"size_m\":400,\"heading\":0.0,\"size\":512,"
+        "\"width\":512,\"height\":512,\"zoom\":1.0,\"format\":\"pal16\","
+        "\"mode\":\"satellite\",\"coord\":\"wgs84\"}",
+        (unsigned long)seq);
+    int nstatus = 0, nbytes = 0, nttfb = 0, ntms = 0;
+    rc = http_perform("POST", "/api/v1/nav", json, jl,
+                      (char *)s_speed_body, s_speed_body ? SPEED_BODY_CAP : 0,
+                      &nstatus, &nbytes, 30000, &nttfb, &ntms);
+    if (rc != 0) {
+        finish_speedtest(false, "NAV TRANSPORT", hstatus, hms, httfb, 0, 0, 0, 0, 0);
+        return false;
+    }
+    if (nstatus != 200 || nbytes <= 0) {
+        char msg[48];
+        snprintf(msg, sizeof msg, "NAV HTTP %d", nstatus);
+        finish_speedtest(false, msg, hstatus, hms, httfb, nstatus, nbytes, nttfb, ntms, 0);
+        return false;
+    }
+    if (s_speed_body && nbytes >= 6) {
+        int w = s_speed_body[0] | (s_speed_body[1] << 8);
+        int h = s_speed_body[2] | (s_speed_body[3] << 8);
+        int pc = s_speed_body[4] | (s_speed_body[5] << 8);
+        if (w != 512 || h != 512 || pc <= 0 || pc > 16) {
+            finish_speedtest(false, "NAV BAD PAL16", hstatus, hms, httfb,
+                             nstatus, nbytes, nttfb, ntms, 0);
+            return false;
+        }
+    }
+    int xfer = ntms - nttfb;
+    if (xfer < 1) xfer = ntms > 0 ? ntms : 1;
+    int kbps10 = nbytes > 0
+        ? (int)(((int64_t)nbytes * 10000) / ((int64_t)1024 * xfer))
+        : 0;
+    char msg[64];
+    if (s_csq >= 0)
+        snprintf(msg, sizeof msg, "4G %d.%dKB/s TTFB%d CSQ%d",
+                 kbps10 / 10, kbps10 % 10, nttfb, s_csq);
+    else
+        snprintf(msg, sizeof msg, "4G %d.%dKB/s TTFB%d CSQ--",
+                 kbps10 / 10, kbps10 % 10, nttfb);
+    finish_speedtest(true, msg, hstatus, hms, httfb, nstatus, nbytes,
+                     nttfb, ntms, kbps10);
+    return true;
+}
+
+/* ---------------- worker ---------------- */
+
+static void process_at_job(job_t *job) {
+    if (!job) return;
+    if (job->cancel) {
+        job->result = -1;
+        return;
+    }
+    if (s_ssl_up) {
+        /* AT text cannot share the live TLS byte stream. Drop the TLS state,
+         * run the AT command on the DTU UART, then let the worker perform a
+         * clean DTU reset in the background before the next HTTPS request. */
+        tls_close();
+        s_reconnect_req = true;
+    }
+    int to = job->timeout_ms;
+    if (to < 300) to = 300;
+    if (to > 25000) to = 25000;
+    char tmp[1024];
+    at_flush_input();
+    int n = at_cmd_raw(job->at_cmd, tmp, sizeof tmp, to);
+    if (job->at_out && job->at_cap > 0) {
+        int k = 0;
+        for (int i = 0; i < n && k < job->at_cap - 1; i++) {
+            char c = tmp[i];
+            job->at_out[k++] = (c == '\r' || c == '\n') ? ' '
+                             : (c >= 0x20 && c < 0x7f ? c : '.');
+        }
+        job->at_out[k] = 0;
+    }
+    at_flush_input();
+    job->result = (n > 0) ? 0 : -1;
+}
+
+static void process_http_job(job_t *job) {
+    if (!job) return;
+    if (job->cancel) { job->result = -1; return; }
+    if (!s_online) { job->result = -1; return; }
+    int st = 0, total = 0, ttfb = 0, tms = 0;
+    if (job->type == JOB_HTTP) {
+        int tmo = job->timeout_ms > 0 ? job->timeout_ms : 12000;
+        int rc = http_perform(job->method ? job->method : "GET",
+                              job->path ? job->path : "/",
+                              job->body, job->body_len,
+                              job->out, job->out_cap, &st, &total, tmo,
+                              &ttfb, &tms);
+        job->status = st;
+        job->total = total;
+        job->result = rc;
+    } else {
+        process_at_job(job);
+    }
+}
+
+static void process_job(job_t *job) {
+    if (!job) return;
+    if (job->type == JOB_AT) {
+        process_at_job(job);
+    } else if (job->type == JOB_HTTP) {
+        if (!s_online) {
+            job->result = -1;
+        } else {
+            process_http_job(job);
+        }
+    } else {
+        job->result = -1;
+    }
+    __sync_synchronize();
+    job->done = true;
+    if (job->waiter) xTaskNotifyGive(job->waiter);
+}
+
+static void idle_net_poll(void) {
+    int64_t now = now_us();
+    if (now - s_last_idle_poll_us < 15000000LL) return;
+    s_last_idle_poll_us = now;
+    if (s_ssl_up) return;     /* never inject AT while a TLS stream is up */
+    char buf[192], sum[48];
+    int n = at_cmd("AT+CSQ", buf, sizeof buf, 1200);
+    int csq = at_parse_csq(buf);
+    if (csq >= 0) s_csq = csq;
+    int m = at_cmd("AT+DTUSTATE=1", buf, sizeof buf, 1600);
+    at_summary(buf, sum, sizeof sum);
+    if (m > 0) set_info_str(s_dtu, sizeof s_dtu, sum);
+    if (m <= 0 || !strstr(buf, "1,1")) {
+        set_err("DTU disconnected");
+        ESP_LOGW(TAG, "DTU state lost (%s); scheduling reconnect", m > 0 ? sum : "no reply");
+        s_ssl_up = false;
+        tls_close();
+        s_reconnect_req = true;
+        set_state(ML307C_CONNECTING);
+        return;
+    }
+    n = at_cmd("AT+ISLINK?", buf, sizeof buf, 1200);
+    if (n > 0) {
+        at_summary(buf, sum, sizeof sum);
+        set_info_str(s_link, sizeof s_link, sum);
+        char ip[40];
+        snprintf(ip, sizeof ip, "-");
+        parse_ipv4(buf, ip, sizeof ip);
+        if (ip[0] && strcmp(ip, "-")) set_info_str(s_ip, sizeof s_ip, ip);
+    }
+    at_flush_input();
+}
+
+static void ml307c_task(void *arg) {
+    (void)arg;
+    ESP_LOGI(TAG, "worker started (stack %d, internal_free=%u psram_free=%u)",
+             ML307_TASK_STACK,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+    s_retry = 0;
+    s_next_retry_us = 0;
+    for (;;) {
+        int64_t now = now_us();
+
+        if (s_reconnect_req) {
+            s_reconnect_req = false;
+            s_speedtest_pending = false;
+            if (s_speedtest_running) {
+                finish_speedtest(false, "4G RESET", 0, 0, 0, 0, 0, 0, 0, 0);
+            }
+            tls_close();
+            bool ok = reconnect_reset();
+            if (!ok) {
+                s_retry++;
+                int shift = s_retry > 3 ? 3 : s_retry - 1;
+                int64_t backoff = ((int64_t)10 << (shift < 0 ? 0 : shift)) * 1000000LL;
+                if (backoff > 40000000LL) backoff = 40000000LL;
+                s_next_retry_us = now_us() + backoff;
+            }
+            continue;
+        }
+
+        if (s_state == ML307C_ONLINE) {
+            job_t *jp = NULL;
+            if (xQueueReceive(s_job_q, &jp, 0) == pdTRUE && jp) {
+                process_job(jp);
+                continue;
+            }
+            if (s_speedtest_pending) {
+                s_speedtest_pending = false;
+                s_speedtest_running = true;
+                res_update_running(true);
+                run_speedtest();
+                continue;
+            }
+            idle_net_poll();
+            if (s_ssl_up && now - s_last_http_us > 45000000LL) {
+                ESP_LOGI(TAG, "TLS session idle; resetting DTU in background");
+                tls_close();
+                s_reconnect_req = true;
+                set_state(ML307C_CONNECTING);
+                continue;
+            }
+            vTaskDelay(pdMS_TO_TICKS(20));
+            continue;
+        }
+
+        /* Not online: service raw AT jobs, fail HTTP jobs, fail pending tests. */
+        job_t *jp = NULL;
+        if (xQueueReceive(s_job_q, &jp, 0) == pdTRUE && jp) {
+            if (jp->type == JOB_AT) process_job(jp);
+            else {
+                jp->result = -1;
+                jp->status = 0;
+                jp->total = 0;
+                jp->done = true;
+                if (jp->waiter) xTaskNotifyGive(jp->waiter);
+            }
+            continue;
+        }
+        if (s_speedtest_pending) {
+            s_speedtest_pending = false;
+            s_speedtest_running = true;
+            res_update_running(true);
+            finish_speedtest(false, "4G OFFLINE", 0, 0, 0, 0, 0, 0, 0, 0);
+            continue;
+        }
+
+        if (s_state == ML307C_OFF) {
+            vTaskDelay(pdMS_TO_TICKS(100));
+            continue;
+        }
+
+        if (s_state == ML307C_OFFLINE || s_state == ML307C_NO_MODULE) {
+            if (now >= s_next_retry_us) {
+                s_retry++;
+                bool ok = connect_full();
+                if (!ok) {
+                    int shift = s_retry > 3 ? 3 : s_retry - 1;
+                    int64_t backoff = ((int64_t)10 << (shift < 0 ? 0 : shift)) * 1000000LL;
+                    if (backoff > 40000000LL) backoff = 40000000LL;
+                    s_next_retry_us = now_us() + backoff;
+                }
+            }
+            vTaskDelay(pdMS_TO_TICKS(50));
+            continue;
+        }
+
+        /* CONNECTING / PROBING / CONFIGURING only happen inside
+         * connect_full()/reconnect_reset(); if we ever idle here, retry. */
+        set_state(ML307C_OFFLINE);
+        s_next_retry_us = now;
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+}
+
+/* ---------------- public API ---------------- */
+
+void ml307c_start(void) {
+    if (s_started) return;
+    s_started = true;
+    s_info_mtx = xSemaphoreCreateMutex();
+    s_res_mtx = xSemaphoreCreateMutex();
+    s_job_q = xQueueCreate(4, sizeof(job_t *));
+    if (!s_job_q || !s_info_mtx || !s_res_mtx) {
+        ESP_LOGE(TAG, "sync alloc failed");
+        s_started = false;
+        return;
+    }
+    if (!uart_setup_once()) {
+        set_state(ML307C_NO_MODULE);
+        set_err("uart init failed");
+        return;
+    }
+    set_state(ML307C_PROBING);
+    BaseType_t ok = xTaskCreateWithCaps(ml307c_task, "ml307c", ML307_TASK_STACK,
+                                        NULL, 3, &s_task,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (ok != pdPASS) {
+        ESP_LOGE(TAG, "worker create failed (PSRAM stack)");
+        /* fall back to internal stack only if PSRAM stack is unavailable */
+        ok = xTaskCreatePinnedToCore(ml307c_task, "ml307c", 12288, NULL, 3, &s_task, tskNO_AFFINITY);
+        if (ok != pdPASS) {
+            ESP_LOGE(TAG, "worker create failed (fallback)");
+            set_state(ML307C_NO_MODULE);
+            set_err("task create failed");
+            s_task = NULL;
+        }
+    }
+}
+
+ml307c_state_t ml307c_state(void) { return (ml307c_state_t)s_state; }
+bool ml307c_online(void) { return s_online; }
+int ml307c_csq(void) { return s_csq; }
+int ml307c_baud(void) { return s_baud; }
+
+const char *ml307c_state_name(ml307c_state_t st) {
+    switch (st) {
+    case ML307C_OFF: return "OFF";
+    case ML307C_PROBING: return "PROBING";
+    case ML307C_CONFIGURING: return "CONFIGURING";
+    case ML307C_CONNECTING: return "CONNECTING";
+    case ML307C_ONLINE: return "ONLINE";
+    case ML307C_OFFLINE: return "OFFLINE";
+    case ML307C_NO_MODULE: return "NO_MODULE";
+    default: return "?";
+    }
+}
+
+void ml307c_get_status(ml307c_status_t *out) {
+    if (!out) return;
+    memset(out, 0, sizeof *out);
+    out->state = (ml307c_state_t)s_state;
+    out->online = s_online;
+    out->at_ok = s_at_ok;
+    out->csq = s_csq;
+    out->baud = s_baud;
+    if (s_info_mtx && xSemaphoreTake(s_info_mtx, pdMS_TO_TICKS(20)) == pdTRUE) {
+        snprintf(out->dtu, sizeof out->dtu, "%s", s_dtu);
+        snprintf(out->link, sizeof out->link, "%s", s_link);
+        snprintf(out->ip, sizeof out->ip, "%s", s_ip);
+        snprintf(out->err, sizeof out->err, "%s", s_err);
+        xSemaphoreGive(s_info_mtx);
+    } else {
+        snprintf(out->dtu, sizeof out->dtu, "-");
+        snprintf(out->link, sizeof out->link, "-");
+        snprintf(out->ip, sizeof out->ip, "-");
+    }
+}
+
+void ml307c_status_text(char *out, int cap) {
+    if (!out || cap <= 0) return;
+    ml307c_status_t st;
+    ml307c_get_status(&st);
+    snprintf(out, (size_t)cap,
+             "state=%s online=%d csq=%d baud=%d AT=%s DTU=%s link=%s ip=%s err=%s",
+             ml307c_state_name(st.state), st.online ? 1 : 0, st.csq, st.baud,
+             st.at_ok ? "ok" : "-", st.dtu, st.link, st.ip, st.err[0] ? st.err : "-");
+}
+
+static int submit_job(job_t *job, int timeout_ms, int extra_wait_ms) {
+    if (!s_job_q || !job) return -1;
+    job->cancel = false;
+    job->done = false;
+    job->result = -1;
+    job->status = 0;
+    job->total = 0;
+    job->waiter = xTaskGetCurrentTaskHandle();
+    ulTaskNotifyTake(pdTRUE, 0);
+    __sync_synchronize();
+    if (xQueueSend(s_job_q, &job, pdMS_TO_TICKS(1500)) != pdTRUE) {
+        return -1;
+    }
+    int64_t deadline = now_us() + (int64_t)(timeout_ms + extra_wait_ms) * 1000;
+    bool canceled = false;
+    for (;;) {
+        if (job->done) break;
+        int64_t now = now_us();
+        if (!canceled && now >= deadline) {
+            job->cancel = true;
+            canceled = true;
+            deadline = now + 5000000LL;
+            continue;
+        }
+        if (canceled && now >= deadline) {
+            /* Keep waiting until the worker clears this caller-owned job so
+             * no dangling stack pointer can remain in the queue. */
+            ESP_LOGW(TAG, "job cancel slow (type=%d), waiting for worker", job->type);
+        }
+        int ms = 100;
+        if (!canceled) {
+            int64_t rem = deadline - now;
+            if (rem < 100000) ms = (int)(rem / 1000 + 1);
+        }
+        if (ms < 1) ms = 1;
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(ms));
+    }
+    __sync_synchronize();
+    return job->done ? 0 : -1;
+}
+
+int ml307c_http_request(const char *method, const char *path,
+                        const char *body, int body_len,
+                        char *out, int out_cap, int *status_code,
+                        int *out_total, int timeout_ms) {
+    if (status_code) *status_code = 0;
+    if (out_total) *out_total = 0;
+    if (!s_online || !path) return -1;
+    if (s_speedtest_running) return -1;   /* speedtest owns the TLS session */
+    job_t job;
+    memset(&job, 0, sizeof job);
+    job.type = JOB_HTTP;
+    job.method = method ? method : "GET";
+    job.path = path;
+    job.body = body;
+    job.body_len = body_len;
+    job.out = out;
+    job.out_cap = out_cap;
+    job.status_code = status_code;
+    job.out_total = out_total;
+    job.timeout_ms = timeout_ms > 0 ? timeout_ms : 12000;
+    int rc = submit_job(&job, job.timeout_ms, 4000);
+    if (rc != 0) return -1;
+    if (status_code) *status_code = job.status;
+    if (out_total) *out_total = job.total;
+    return job.result;
+}
+
+int ml307c_debug_at(const char *cmd, char *out, int cap, int timeout_ms) {
+    if (!s_uart_ready) {
+        if (out && cap > 0) snprintf(out, (size_t)cap, "UART not ready");
+        return -1;
+    }
+    if (!cmd || !*cmd) cmd = "AT";
+    /* Refuse sensitive identity/SIM queries so they can never end up in logs. */
+    char up[96];
+    int n = 0;
+    for (; cmd[n] && n < (int)sizeof(up) - 1; n++)
+        up[n] = (char)toupper((unsigned char)cmd[n]);
+    up[n] = 0;
+    if (strstr(up, "IMEI") || strstr(up, "ICCID") || strstr(up, "IMSI") ||
+        strstr(up, "SIMINFO")) {
+        if (out && cap > 0) snprintf(out, (size_t)cap, "blocked: sensitive identity/SIM command");
+        return -1;
+    }
+    if (s_speedtest_running) {
+        if (out && cap > 0) snprintf(out, (size_t)cap, "busy: 4G speed test running");
+        return -1;
+    }
+    job_t job;
+    memset(&job, 0, sizeof job);
+    job.type = JOB_AT;
+    snprintf(job.at_cmd, sizeof job.at_cmd, "%s", cmd);
+    job.at_out = out;
+    job.at_cap = cap;
+    job.timeout_ms = timeout_ms > 0 ? timeout_ms : 3000;
+    job.out = out;
+    job.out_cap = cap;
+    int rc = submit_job(&job, job.timeout_ms, 3000);
+    return rc == 0 ? job.result : -1;
+}
+
+bool ml307c_speedtest_start(void) {
+    if (!s_online) return false;
+    if (s_speedtest_running || s_speedtest_pending) return false;
+    s_speedtest_pending = true;
+    s_speedtest_running = true;
+    if (s_res_mtx && xSemaphoreTake(s_res_mtx, portMAX_DELAY) == pdTRUE) {
+        s_res.running = true;
+        xSemaphoreGive(s_res_mtx);
+    }
+    if (s_task) xTaskNotifyGive(s_task);
+    return true;
+}
+
+bool ml307c_speedtest_running(void) { return s_speedtest_running; }
+
+bool ml307c_speedtest_get(ml307c_speedtest_t *out) {
+    if (!out) return false;
+    if (!s_res_mtx) { memset(out, 0, sizeof *out); return false; }
+    xSemaphoreTake(s_res_mtx, portMAX_DELAY);
+    *out = s_res;
+    xSemaphoreGive(s_res_mtx);
+    return true;
+}
+
+void ml307c_request_reconnect(void) {
+    if (!s_started) return;
+    s_reconnect_req = true;
+    if (s_task) xTaskNotifyGive(s_task);
+}

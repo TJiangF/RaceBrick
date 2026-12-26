@@ -37,7 +37,8 @@
 #define CH UI_H
 #define HINT_Y (CH - 30)
 /* Right edge for top-row text, clear of the app's battery/WiFi pill. */
-#define TOP_R (CW - (UI_W > 320 ? 108 : 76))
+/* Right edge for top-row text, clear of the 4G + battery/WiFi pills. */
+#define TOP_R (app_top_chrome_left() - 5)
 #define ROW_HOLD_MS       1000.0f
 #define ROW_SAMPLE_US     100000LL      /* 10 Hz 落盘 */
 #define ROW_TRACK_MIN_M   2.0f          /* 轨迹点最小间距 */
@@ -49,7 +50,13 @@ static const char *TAG = "rowui";
 /* ---------- 本地 UI 基础件（与 screens.c 的同名件保持一致） ---------- */
 static bool f1_ui(void) { return g.ui_style != 0; }
 static void title_c(const char *s, int y) {
-    gfx_text_center(CW / 2, y, s, PAL.white, UI_W > 320 ? 2 : 1);
+    int scale = UI_W > 320 ? 2 : 1;
+    int tw = gfx_text_w(s, scale);
+    int cx = CW / 2;
+    int safe_r = app_top_chrome_left() - 6;
+    if (cx + tw / 2 > safe_r) cx = safe_r - tw / 2;
+    if (cx - tw / 2 < 4) cx = 4 + tw / 2;
+    gfx_text_center(cx, y, s, PAL.white, scale);
 }
 static void hint_c(const char *s, int y) { gfx_text_center(CW / 2, y, s, PAL.dim, 1); }
 static void fit_text_width(char *out, int cap, const char *src, int max_w, int scale) {

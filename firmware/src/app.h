@@ -72,6 +72,15 @@ typedef struct {
 typedef struct {
     /* ---- global ---- */
     int homeIndex;                /* 0 SPORTS, 1 NAVIGATION, 2 MEDIA, 3 SETTINGS */
+    /* Settings 4G speed test result (item 19) */
+    bool fourg_testing;
+    int fourg_test_state;         /* 0 none, 1 running, 2 ok, 3 fail */
+    int fourg_test_kbps10;        /* KB/s * 10 */
+    int fourg_test_ttfb_ms;
+    int fourg_test_total_ms;
+    int fourg_test_bytes;
+    int fourg_test_csq;
+    char fourg_test_msg[48];
     scid_t back[16]; int back_n;
     int settings_sel;
     track_t *tracks; int ntracks; int tracks_cap;   /* PSRAM-backed dynamic */
@@ -272,6 +281,7 @@ extern app_t g;
 extern int app_perf_clear_ms, app_perf_screens_ms, app_perf_chrome_ms;
 extern volatile bool g_ui_freeze;   /* debug: stop rendering for a stable framebuffer dump */
 
+int app_top_chrome_left(void);  /* logical x where the 4G pill starts (top-right chrome) */
 void app_go(scid_t id, int dir);
 void app_sort_tracks(void);
 void app_perf_record_add(int mode, int speed_a, int speed_b,

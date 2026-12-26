@@ -2,6 +2,7 @@
 #include "config.h"
 #include "gps.h"
 #include "netcfg.h"
+#include "ml307c.h"
 #include <string.h>
 #include <stdio.h>
 #include <math.h>
@@ -17,6 +18,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
+#include "freertos/idf_additions.h"
 
 static const char *TAG = "nav";
 
@@ -61,6 +63,14 @@ static int    s_zidx = NAV_ZOOM_DEFAULT;
 static bool   s_full = false; /* request 320x240 and fill the whole page */
 static bool   s_req = false;
 static int64_t s_req_us = 0;
+static volatile bool s_force_4g = false;   /* debug: prefer ML307C over WiFi */
+static bool s_used_4g = false;
+static void http_client_reset(void);
+#ifdef ROW_DEBUG
+static bool s_dbg_gps_on;
+static double s_dbg_lat, s_dbg_lon;
+static float s_dbg_hdg;
+#endif
 
 int nav_status(void) { return s_status; }
 int nav_http_code(void) { return s_http_code; }
@@ -196,6 +206,31 @@ static int http_fetch(const char *json, int jlen) {
     return s_rx.len;
 }
 
+/* Fallback fetch through the ML307C DTU TLS worker (WiFi unavailable or
+ * forced for the 4G bench command). Never touches the nav frame cache itself;
+ * the decoded frame is swapped in by nav_task like the WiFi path. */
+static int http_fetch_4g(const char *json, int jlen) {
+    s_http_code = 0;
+    if (!ml307c_online()) return -1;
+    int code = 0, total = 0;
+    int rc = ml307c_http_request("POST", "/api/v1/nav", json, jlen,
+                                 (char *)s_body, NAV_BODY_MAX, &code, &total, 12000);
+    s_http_code = code;
+    if (rc != 0) {
+        ESP_LOGW(TAG, "4g request failed");
+        return -1;
+    }
+    if (code != 200) {
+        ESP_LOGW(TAG, "4g HTTP status %d", code);
+        return -1;
+    }
+    if (total > NAV_BODY_MAX) {
+        ESP_LOGW(TAG, "4g body over %d bytes", NAV_BODY_MAX);
+        return -1;
+    }
+    return total;
+}
+
 /* ---- pal16 decoder (little-endian header + RGB565 palette + RLE) ---- */
 static bool pal16_decode(const uint8_t *b, int len, uint16_t *out, int *ow, int *oh) {
     if (len < 6) return false;
@@ -230,12 +265,33 @@ static void nav_task(void *arg) {
     for (;;) {
         if (!s_active) { tprev = 0; vTaskDelay(pdMS_TO_TICKS(200)); continue; }
         gps_state_t *gp = gps_get();
+#ifdef ROW_DEBUG
+        gps_state_t fake_gp;
+        if (s_dbg_gps_on) {
+            fake_gp = *gp;
+            fake_gp.fix_type = 2;
+            fake_gp.has_pos = true;
+            fake_gp.lat = s_dbg_lat;
+            fake_gp.lon = s_dbg_lon;
+            fake_gp.speed_kmh = 20.0f;
+            fake_gp.course = s_dbg_hdg;
+            gp = &fake_gp;
+        }
+#endif
         /* keep the filtered heading warm even when no fetch is due */
         int64_t now = esp_timer_get_time();
         float dt = tprev ? (float)(now - tprev) * 1e-6f : 0.1f;
         tprev = now;
         float hd = hdg_update(gp->course, gp->speed_kmh, dt);
-        if (!netcfg_connected()) { s_status = 4; tprev = 0; vTaskDelay(pdMS_TO_TICKS(500)); continue; }
+        bool wifi_ok = netcfg_connected();
+        bool g4_ok = ml307c_online();
+        bool use4g = g4_ok && (s_force_4g || !wifi_ok);
+        if (!wifi_ok && !g4_ok) { s_status = 4; tprev = 0; vTaskDelay(pdMS_TO_TICKS(500)); continue; }
+        if (s_used_4g && !use4g) {
+            /* Back on WiFi: retire the 4G TLS/DTU stream safely in background. */
+            ml307c_request_reconnect();
+            s_used_4g = false;
+        }
         if (!(gp->fix_type >= 1 && gp->has_pos)) { s_status = 5; tprev = 0; vTaskDelay(pdMS_TO_TICKS(500)); continue; }
         /* Rate-limit from request START (not from response end): the transfer
          * time no longer stretches the frame period, so cadence stays stable
@@ -284,11 +340,13 @@ static void nav_task(void *arg) {
 
         int bodyLen = -1;
         int64_t t0 = esp_timer_get_time();
+        if (use4g) s_used_4g = true;
         for (int attempt = 0; attempt < 3 && bodyLen < 0; attempt++) {
             if (attempt) vTaskDelay(pdMS_TO_TICKS(1000 << (attempt - 1)));
-            bodyLen = http_fetch(json, jl);
+            bodyLen = use4g ? http_fetch_4g(json, jl) : http_fetch(json, jl);
             /* don't hammer a rate-limited / failing backend */
             if (bodyLen < 0 && (s_http_code == 429 || s_http_code == 502 || s_http_code == 503)) break;
+            if (bodyLen < 0 && use4g) break;   /* worker resets DTU/TLS on failure */
         }
         int64_t t1 = esp_timer_get_time();
         s_req_us = t0;           /* period measured from request start */
@@ -309,8 +367,9 @@ static void nav_task(void *arg) {
                 s_frames++;
                 s_fail = 0;
                 s_last_us = esp_timer_get_time();
-                ESP_LOGI(TAG, "frame %d: %dx%d, %d bytes, mode=%d/%d z=%d full=%d, req=%dms dec=%dms, heap %u",
+                ESP_LOGI(TAG, "frame %d: %dx%d, %d bytes, mode=%d/%d z=%d full=%d net=%s, req=%dms dec=%dms, heap %u",
                          s_frames, w, h, bodyLen, s_mode, s_sat, s_zidx, s_full,
+                         use4g ? "4G" : "WIFI",
                          (int)((t1 - t0) / 1000), (int)((t3 - t2) / 1000),
                          (unsigned)esp_get_free_heap_size());
             } else {
@@ -342,8 +401,13 @@ void nav_start(void) {
     s_body  = (uint8_t *)heap_caps_malloc(NAV_BODY_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     s_lock  = xSemaphoreCreateMutex();
     if (!s_front || !s_back || !s_body || !s_lock) { ESP_LOGE(TAG, "alloc failed"); return; }
-    if (xTaskCreate(nav_task, "nav", 8192, NULL, 4, &s_task) != pdPASS) {
-        ESP_LOGE(TAG, "task create failed"); s_task = NULL;
+    /* Keep the 8 KiB task stack in PSRAM so the ML307C 16 KiB UART0 ring and
+     * the larger main stack do not squeeze internal RAM needed by WiFi/BLE. */
+    if (xTaskCreateWithCaps(nav_task, "nav", 8192, NULL, 4, &s_task,
+                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        if (xTaskCreate(nav_task, "nav", 8192, NULL, 4, &s_task) != pdPASS) {
+            ESP_LOGE(TAG, "task create failed"); s_task = NULL;
+        }
     }
 }
 
@@ -391,3 +455,74 @@ void nav_set_mode(int mode, int sat_opacity) {
 }
 
 void nav_refresh(void) { s_force = true; }
+
+void nav_set_force_4g(bool on) {
+    if (s_force_4g != on) {
+        s_force_4g = on;
+        s_force = true;
+    }
+    ESP_LOGI(TAG, "force_4g %s", on ? "on" : "off");
+}
+
+bool nav_force_4g(void) { return s_force_4g; }
+
+#ifdef ROW_DEBUG
+void nav_dbg_fake_gps(bool on, double lat, double lon, float hdg) {
+    s_dbg_gps_on = on;
+    if (on) { s_dbg_lat = lat; s_dbg_lon = lon; s_dbg_hdg = hdg; }
+    s_force = true;
+}
+
+int nav_dbg_fetch_4g(int *ow, int *oh, int *http_status) {
+    if (ow) *ow = 0;
+    if (oh) *oh = 0;
+    if (http_status) *http_status = 0;
+    if (!ml307c_online()) return -1;
+    double lat = 31.1574000, lon = 121.6259000;
+    float hd = 0.0f;
+    gps_state_t *gp = gps_get();
+    if (gp->fix_type >= 1 && gp->has_pos && (gp->lat != 0.0 || gp->lon != 0.0)) {
+        lat = gp->lat; lon = gp->lon; hd = gp->course;
+    }
+    s_seq++;
+    int req_w = NAV_IMG_SIZE, req_h = NAV_IMG_SIZE;
+    char json[340];
+    int jl = snprintf(json, sizeof json,
+        "{\"device_id\":\"%s\",\"seq\":%lu,\"lng\":%.7f,\"lat\":%.7f,"
+        "\"size_m\":%d,\"heading\":%.1f,\"size\":%d,\"width\":%d,\"height\":%d,"
+        "\"zoom\":%.10f,\"format\":\"pal16\",\"mode\":\"road\",\"theme\":\"gameboy\","
+        "\"coord\":\"wgs84\"}",
+        s_devid, (unsigned long)s_seq, lon, lat, NAV_SIZE_M, hd,
+        req_w > req_h ? req_w : req_h, req_w, req_h,
+        NAV_ZOOM_LEVELS[s_zidx]);
+    int code = 0, total = 0;
+    int rc = ml307c_http_request("POST", "/api/v1/nav", json, jl,
+                                 (char *)s_body, NAV_BODY_MAX, &code, &total, 15000);
+    s_http_code = code;
+    s_bytes = total;
+    if (http_status) *http_status = code;
+    if (rc != 0 || code != 200 || total <= 0 || total > NAV_BODY_MAX) {
+        s_status = 2;
+        ESP_LOGW(TAG, "dbg 4g fetch failed rc=%d http=%d total=%d", rc, code, total);
+        return -1;
+    }
+    int w = 0, h = 0;
+    if (!pal16_decode(s_body, total, s_back, &w, &h)) {
+        s_status = 3;
+        ESP_LOGW(TAG, "dbg 4g decode failed (%d B)", total);
+        return -1;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    uint16_t *t = s_front; s_front = s_back; s_back = t;
+    s_w = w; s_h = h; s_have = true;
+    xSemaphoreGive(s_lock);
+    s_status = 1;
+    s_frames++;
+    s_fail = 0;
+    s_last_us = esp_timer_get_time();
+    if (ow) *ow = w;
+    if (oh) *oh = h;
+    ESP_LOGI(TAG, "dbg 4G frame %d: %dx%d, %d bytes", s_frames, w, h, total);
+    return total;
+}
+#endif

@@ -66,7 +66,7 @@ pio device monitor -p /dev/cu.usbmodem* -b 115200         # USB 控制台日志�
 - LED 效果全部由真实 WS2812 实现；底部状态改为**左下角小胶囊**，电量在右上角，Toast 浮层（临时占用底部状态胶囊区域，避免遮挡列表/按钮/提示）。
 - 列表随高度增加可见行数（Settings 6 行、History 4、History Detail 5）；**主页 4 项整页大图标/大字（SPORTS / NAVIGATION / MEDIA / SETTINGS，无底部提示/MAIN MENU 副标题；RACING 在 Sports）**，**Track List / Track Edit 每页 2 条整页大卡片**（超大卫星图缩略图 + 名称/GPS/长度/方向大字，底部小页码与滚动指示）。
 - **480×320 ST7796 缩放（`-st7796` / `-st7796-dbg`）**：页面仍按 320×240 的设计比例绘制，但统一映射到 **360×240 逻辑画布**，再经 `UI_SCALE = LCD_W / UI_W`（480/360 = **4/3**）等比输出到 480×320 物理帧缓冲；320×240（ST7789 默认 env）保持逻辑 1:1。字号在 480 下整体上调一档（正文 scale 0→1、标题 1→2），像素/F1 主题共用同一套逻辑坐标，中文/F1 字体按逻辑像素块缩放（`gfx_pixel` 连续块覆盖，笔画不丢列），避免 4/3 采样断笔。`gfx_blit`/`gfx_blit_indexed` 支持最近邻缩放；Logo/图标（`HOME_LOGOS`/`F1_HOME_LOGOS`、`SPORT_*`、`VEH_LOGOS`、启动 `BOOT_LOGO`）全部保留原图稿，按行高/卡片尺寸等比放大显示。
-- 各页面已按逻辑画布重新排布：列表行高/边距/状态胶囊/确认弹窗/Toast、设置/声音/赛道/车辆/历史/性能记录与详情、GPS 调试含雷达与 NMEA 框、Rowing 训练 4 页与记录、Media 封面+歌词+底栏+8 项菜单、Phone Map 帧按物理全屏最近邻缩放、Media 封面局部刷新/覆盖层测试按 `UI_SCALE` 同步物理矩形；顶部右侧文字统一避让电池/WiFi 胶囊。
+- 各页面已按逻辑画布重新排布：列表行高/边距/状态胶囊/确认弹窗/Toast、设置/声音/赛道/车辆/历史/性能记录与详情、GPS 调试含雷达与 NMEA 框、Rowing 训练 4 页与记录、Media 封面+歌词+底栏+8 项菜单、Phone Map 帧按物理全屏最近邻缩放、Media 封面局部刷新/覆盖层测试按 `UI_SCALE` 同步物理矩形；顶部右侧文字统一避让 4G 状态胶囊 + 电池/WiFi 胶囊。
 - 调试接口：`GET /api/fb[?f=1]` 导出当前物理帧缓冲（320×240 或 480×320 RGB565；`f=1` 冻结渲染避免撕裂），`GET /api/goto?n=<scid>&e=1` 跳页。
 
 ### 实时导航（Navigation）
@@ -93,7 +93,9 @@ pio device monitor -p /dev/cu.usbmodem* -b 115200         # USB 控制台日志�
 
 ## 6.0 新增外设（最小驱动）
 
-- **ML307C 4G（`src/ml307.c/.h`）**：独占 `UART_NUM_0`，TX=IO43 / RX=IO44（GPIO 矩阵），8N1，默认 115200。`main.c` 的 `app_main()` 调用 `ml307_init()` 并打印 UART0 引脚/波特率日志。API：`ml307_init`、`ml307_write`（带超时）、`ml307_read`（0 = 非阻塞）、`ml307_flush_input`、`ml307_set_baudrate`（预留 921600）。驱动内不做阻塞式 AT 流程；台架可用 `dbgcon` 的 `ml307 [at命令]` 确认模块响应（最多等 250 ms）。
+- **ML307C 4G（`src/ml307c.c/.h`，替换原 `ml307.c/.h`）**：独占 `UART_NUM_0`，TX=IO43 / RX=IO44，8N1；`uart_driver_install(UART_NUM_0, 16384, 4096, 0, NULL, 0)`（RX 16 KiB / TX 4 KiB，UART0 只由此驱动安装）。`main.c` 启动时调用 `ml307c_start()`：创建唯一后台 worker（`ml307c` PSRAM 16 KiB 栈，所有 AT/TLS/UART 访问都在该任务内串行化，主循环/UI 不阻塞）。开机自动探测波特率（115200/921600/230400/…，实测恢复 s3_verify 残留的 921600），`ATE0` → APN `AT+APN=1,"CMIOT","",""`（已有 CMIOT 跳过）→ `AT+UARTQUE=1,8,4096,10` → DTU 配置（`DTUTASK/SOCK racebrick.tfworks.cn:443/DTUPSUP/DTUPSDN`）→ `AT+UART=1,921600,8,0,1`（可选）→ `AT+RESET` 等 20 s → 轮询 `DTUSTATE=1` 到 `1,1` + `ISLINK?`；失败自动退避重连。TLS 使用 mbedtls 4.x + `esp_crt_bundle`，通过 DTU UART BIO（`mbedtls_ssl_set_bio(..., dtubio_send, dtubio_recv, dtubio_recv_to)`）做 HTTP/1.1 keep-alive，失败/超时/流错位后释放 TLS 并后台 `AT+RESET` 等 20 s 再重连，不连续盲重试。通用 API：`ml307c_http_request()`（串行唯一 TLS 会话，GET/POST 路径 + 响应正文/状态码/总字节数/超时）、`ml307c_online()/state()/csq()/baud()/get_status()`、`ml307c_speedtest_start()/get()`、`ml307c_request_reconnect()`、`ml307c_debug_at()`。`nav.c` 在 WiFi 未连接且 4G 在线时自动走 ML307C DTU TLS POST `/api/v1/nav` 并复用现有 pal16 解码/帧缓存；WiFi 可用时仍优先 WiFi，切换时后台安全 reset。**敏感信息**：驱动与调试命令不读取/打印 IMEI/ICCID/IMSI/SIMINFO（`4g at` 对相关命令直接拒绝），日志仅打印安全命令摘要与状态。
+- **4G 状态胶囊**：`app.c` 的 `render_battery()` 在右上角电池/WiFi 胶囊左侧绘制 `4G` + 5 格 CSQ 信号（在线绿、探测/配置/拨号黄、离线红、未检测/无模块灰）；`mv<=0` 的 WIFI-only 分支也显示。顶部标题/右侧文字通过 `app_top_chrome_left()` 自动避让 4G+电池胶囊（长标题会自动左移）。ML307C AT+Lua 固件只提供 `AT+ISLINK?`/`AT+DTUSTATE=1`，没有 IP 查询指令，`4g status` 的 `ip=` 通常为 `-`（若任意 AT 回复含 IPv4 会自动提取）。
+- **Settings 4G SPEED TEST（第 20 项）**：`SETTINGS_COUNT=20`，末尾新增 `4G SPEED TEST`（中文 `4G 测速`），原有 0..18 索引不变。PUSH 在后台触发测速（不阻塞 UI）：先 `GET /healthz` 测延迟/TTFB，再 `POST /api/v1/nav`（satellite 512×512 pal16，约 106 KB）测下载；结果存入 `g.fourg_test_*`（Settings 行显示 `TESTING...` / `xx.xKB/s` / `4G FAIL`，完成 toast `4G xx.xKB/s TTFBxxx CSQxx` 并写日志），测速使用独立 PSRAM 缓冲区，不污染 `nav` 帧缓存；运行中重复 PUSH 被忽略，完成/失败后可重试。
 - **MIC_ADC（`src/mic.c/.h`）**：IO1 / ADC1_CH0，提供 `mic_init()`、`mic_read_raw(n)`、`mic_read_mv(n)`；`dbgcon` 的 `mic [samples]` 可打印原始值与 mV。
 - **ADC1 共享（`src/adc1.c/.h`）**：电池（IO2 / ADC1_CH1）与麦克风（IO1 / ADC1_CH0）共用同一个 `adc_oneshot_new_unit(ADC_UNIT_1)` handle，避免重复初始化失败；校准按衰减档缓存。
 - **电池（`battery.c/.h`）**：`PIN_VBAT_EN=47` 高电平接通分压采样、低空闲，`PIN_VBAT_ADC=2`（ADC1_CH1），10k/10k 分压 1:2，读数 ×2。
@@ -101,18 +103,24 @@ pio device monitor -p /dev/cu.usbmodem* -b 115200         # USB 控制台日志�
 - **功放/蜂鸣器**：`PIN_BEE=42`，6.0 NS8002 SD 直接接 GND，`PIN_MUTE=-1`；`buzzer.c` 在 `PIN_MUTE < 0` 时跳过 SD GPIO，`buzzer_set_mute_idle`/`buzzer_mute_idle` 保留逻辑值；`dbgcon` 的 `mute/voice/song/beep/amp` 打印 `mute=n/a(6.0)` 而不是访问非法 GPIO。
 
 ### 内存 / Flash
-- 物理 RGB565 帧缓冲（320×240 约 150 KB；ST7796 480×320 约 300 KB）放在 **8 MB Octal PSRAM（40 MHz）**，内部 DRAM 留给 WiFi（正常版 RAM 约 47%，调试版约 51%）。
-- 内部 16 MB Flash 单 app 布局（`CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y`，无 OTA）：`nvs` 64 KiB + `phy_init` 4 KiB + `factory/app` 4 MiB + `storage` 4 MiB（兜底）+ `staging` ~7.9 MiB（录制暂存）。调试台架版 app 约 70% / 2.95 MiB，RAM 约 45%。
+- 物理 RGB565 帧缓冲（320×240 约 150 KB；ST7796 480×320 约 300 KB）放在 **8 MB Octal PSRAM（80 MHz）**，内部 DRAM 留给 WiFi/BLE。正常版 RAM 约 44%，调试版约 47%。
+- 内部 16 MB Flash 单 app 布局（`CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y`，无 OTA）：`nvs` 64 KiB + `phy_init` 4 KiB + `factory/app` 4 MiB + `storage` 4 MiB（兜底）+ `staging` ~7.9 MiB（录制暂存）。调试台架版 app 约 72% / 3.0 MiB。
 - PSRAM 相关的坑已处理：UART/ADC/I2C/SPI/RMT 的 ISR 放进 IRAM，否则会在 PSRAM 存取时卡死 WDT。
-- **BLE 控制器内部 RAM**：内部 SRAM 被 app BSS / WiFi 占满时，BLE controller 初始化请求 4 KiB DMA 块会失败（`BLE_INIT: Malloc failed` / `emi.c assert 0x1000`）导致重启。固件用 `CONFIG_BT_CTRL_RUN_IN_FLASH_ONLY=y`（控制器代码放 flash，释放 >20 KiB 内部 RAM）+ `CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=65536`（64 KiB 内部/DMA 池）解决；调试/台架构建 app 占 4 MB 分区约 70%（16 MB 总 Flash，其余为 storage/staging）。
+- **BLE 控制器内部 RAM**：内部 SRAM 被 app BSS / WiFi 占满时，BLE controller 初始化请求 4 KiB DMA 块会失败（`BLE_INIT: Malloc failed` / `emi.c assert 0x1000`）导致重启。固件用 `CONFIG_BT_CTRL_RUN_IN_FLASH_ONLY=y`（控制器代码放 flash，释放 >20 KiB 内部 RAM）+ `CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=65536`（64 KiB 内部/DMA 池）解决。
+- **ML307C 4G 内存/栈权衡（`sdkconfig.defaults` / `sdkconfig.debug.defaults`）**：
+  - `CONFIG_ESP_MAIN_TASK_STACK_SIZE=12288`（TLS ECDSA 验签需要 >8 KiB；旧 8192 已改）。
+  - UART0 驱动因 `CONFIG_UART_ISR_IN_IRAM=y` 必须在内部 RAM 分配 16 KiB RX + 4 KiB TX（按要求 RX 不低于 16 KiB）；实测 boot `heap before BLE` `int_free≈59499`，BLE/WiFi 正常，`heapcheck ok`，启动后 `int_free≈23.3 KiB`，ML307C TLS 上下文/收发缓冲几乎不占内部 RAM（`CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y`，mbedtls 全部走 PSRAM；旧的 `MBEDTLS_INTERNAL_MEM_ALLOC` 会在 `mbedtls_ssl_setup` 报 `PSA_ERROR_INSUFFICIENT_MEMORY`）。
+  - ML307C worker 任务（16 KiB 栈）与 `nav` 任务（8 KiB 栈）用 `xTaskCreateWithCaps(..., MALLOC_CAP_SPIRAM)` 放在 PSRAM（`CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY=y`）；测速响应缓冲 128 KiB PSRAM 按需分配。
+  - `lcd.c` 的 DMA bounce buffer 从 `BOUNCE_LINES=16`（30 KiB internal）调整为 `BOUNCE_LINES=8`（15 KiB internal，40 strips/帧）；实测全屏 flush 35.7→39.1 ms，hash 5.77→5.52 ms，静态 bench 59fps；换出内部 RAM 给 UART0/主栈。若后续再拆缓冲需复测 BLE 初始化。
+  - 实测 WiFi nav TLS 会额外占用约 10 KiB 内部 RAM（`esp_http_client`/lwIP 既有行为），跑完 WiFi nav 后 `int_free≈13.4 KiB`（`heapcheck ok`）；ML307C 4G TLS 本身仅约 0.2 KiB 内部 RAM。
 
 ## LCD SPI / 帧率优化（6.0 ST7796）
 
 - **SPI 时钟**：`src/config.h` 的 `LCD_PCLK_HZ`（默认 **80 MHz**，可用 `-DLCD_PCLK_HZ=60000000` 回退）。启动日志 `ST7796 ready 480x320 SPI 80 MHz`。
-  - 80 MHz：全屏 flush 307200 B 约 **35.6 ms**（理论 30.7 ms + copy/事务开销）。
+  - 80 MHz：全屏 flush 307200 B 约 **35.6 ms**（`BOUNCE_LINES=16` 基准；改为 8 后约 **39.1 ms**，hash 约 5.5 ms）。
   - 60 MHz 请求：ESP32-S3 SPI2 以 80 MHz 源分频，60 MHz 实际落到约 40 MHz，实测约 66 ms，无优势；需要保守回退时建议直接用 40 MHz（旧默认）或改 `LCD_PCLK_HZ`。
   - 面板最终时序稳定性（60 vs 80 MHz、是否花屏/撕裂）需用户目视确认。
-- **整 band 传输**：`BOUNCE_LINES=16`，两个内部 DMA bounce buffer（各 480×16×2=15 KB，共约 30 KB internal）；`flush_bands()` 每个 16 行 band 单次 `draw_bitmap`，两个 buffer 排队让 PSRAM 拷贝与上一笔 DMA 重叠；不再把 16 行拆成两次 8 行传输。`copy_strip()` ST7796 字节交换用 32-bit 双像素批量 mask/shift。
+- **整 band 传输**：当前 `BOUNCE_LINES=8`（为 ML307C UART0 等让出 internal RAM；15 KiB 内部 DMA bounce buffer，两个 buffer 各 480×8×2=7.5 KB，40 strips/帧）；之前 16 行为 30 KiB / 20 strips/帧。`flush_bands()` 每个 band 单次 `draw_bitmap`，两个 buffer 排队让 PSRAM 拷贝与上一笔 DMA 重叠；`copy_strip()` ST7796 字节交换用 32-bit 双像素批量 mask/shift。
 - **刷新开销**：
   - band-hash delta 保留，hash 改为 4 路 32-bit 旋转/XOR 并行（约 5.4 ms/全屏扫描，仍受 PSRAM 读带宽限制）；主要节省来自只发变更 band。
   - Settings/Flash 等纯静态页面复用前一帧 framebuffer（状态 key 不变时跳过 `screens_render()`，overlay/toast 结束自动重绘一次），静态 render 从 ~28–30 ms 降到 1–2 ms。
@@ -133,6 +141,13 @@ pio device monitor -p /dev/cu.usbmodem* -b 115200         # USB 控制台日志�
 | `lcdbench` 全屏 rect / delta / hash | us/frame | 66458 / 72199 / 5838 | 35576 / 36600 / 5469 |
 
 - 台架调试命令（`-st7796-dbg`）：`lcdbench [n]`（rect/delta/hash 计时）、`textbench [n]`、`bench <screen> [ms]`、`benchscroll <screen> [ms]`；`bench` 输出 `render/flush/fps/bytes`。
+- **4G / ML307C 台架命令（`-st7796-dbg`）**：
+  - `4g status`：`state/online/csq/baud/AT/DTU/link/ip/err`、内部/PSRAM heap、`g` 中测速结果（状态/KB/s/TTFB/bytes/csq/msg）。
+  - `4g test`：同步等待并打印一次 Settings 同款测速（`health=状态/耗时 nav=状态/字节/TTFB/总耗时 dl=x.xKB/s csq`）；Settings PUSH 触发的是同一后台测速但主循环不阻塞。
+  - `4g nettest [nav]`：经 ML307C DTU TLS 发 `GET /healthz`（或 `nav` 参数走 nav pal16 帧请求）验证 4G/TLS；`4g navtest` 通过 `nav.c` 的 pal16 解码/帧缓存路径拉一帧并打印 `w/h/bytes/frames/navstatus`。
+  - `4g nav4g <0|1>`：切换强制 4G 导航路径（即使 WiFi 在线）并进入 nav 页；`navfake <lat> <lon> [hdg]` / `navfake off`（仅 `ROW_DEBUG`）注入导航用假 GPS，验证 `nav: frame ... net=4G/WIFI`。
+  - `4g navstatus`：打印 nav 状态/HTTP/frames/bytes/age/force4g；`4g reset` 触发后台 `AT+RESET`+20 s 重连；`4g at <cmd>` 原始 AT（拒绝 IMEI/ICCID/IMSI/SIMINFO；若 TLS 会话存在会关闭并后台 reset）；兼容别名 `ml307 <cmd>`。
+  - 驱动日志：`ml307c:` 前缀（波特率/APN/UARTQUE/DTU 配置/AT+RESET/上线 CSQ/TLS 握手/测速结果/失败原因）；不输出完整 SIM/IMEI 标识。
 - **ST7796 屏幕色彩（高亮 IPS 发白校准）**：背光 PWM 在 `lcd.c` 对 `LCD_PANEL_ST7796` 使用更柔和的感知曲线并限制上限 ~86%（设置 10→约 8% duty、60→约 40% duty 411/1023、100→880/1023；旧 NVS `bl=60` 自动兼容变柔和；320×240 默认 env 保持线性 0..100% 不变）。`panel_st7796.c` 默认 gamma 调为更低的低灰阶/更高的中高对比（POS `D0 03 06 07 06 14 32 52 4B 29 17 18 2C 30`，NEG `D0 03 07 07 06 14 31 53 4B 29 17 18 2C 30`；原厂值已在注释与 `lcdgamma` 保留）。运行时调色：`dbgcon` 的 `bl [0..100]` 打印/设置亮度与 duty，`lcdgamma [default|<28 hex>]` 改/恢复 gamma，`lcdreg <cmdhex> [params...]` 写寄存器（如 `lcdreg C5 22` 调 VCOM）。
 
 ## 计时精度
@@ -227,6 +242,7 @@ pio device monitor -p /dev/cu.usbmodem* -b 115200         # USB 控制台日志�
 - `chunklimit <race|row> <bytes>`、`poollimit <race|row> <bytes>`（测试用小阈值触发分块/满池）。
 - `genrace <laps> [per_lap]`、`genlogs <count> [laps]`、`genrowrec <count> [samples]`、`racedrop [samples]`、`rowdrop [samples]`、`deloldest <race|row>`、`recoverpending <race|row>`、`perfadd [n]`、`confirmtest`。
 - WiFi/LCD 台架：`wifi [status]`、`wifi [set] <ssid> <pass>`、`wifi off`、`wifi forget <ssid>`、`lcdbench [n]`、`textbench [n]`、`benchscroll <screen> [ms]`（密码不回显；日志仅打印 SSID 与长度）。
+- 4G 台架：`4g status|test|nettest [nav]|navtest|nav4g <0|1>|navstatus|reset|at <cmd>`、`navfake <lat> <lon>|off`（详见“6.0 新增外设 / ML307C 4G”与“4G / ML307C 台架命令”）。
 
 ## 真实 GNSS 赛道模式（进行中）
 
