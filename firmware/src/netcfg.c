@@ -87,12 +87,19 @@ static bool s_connecting = false;
 static bool s_connected = false;
 static bool s_connect_failed = false;
 static bool s_scanning = false;
+static bool s_sta_desired = false;   /* saved/manual STA should stay connected */
+static bool s_sta_inflight = false;  /* esp_wifi_connect() attempt outstanding */
+static bool s_ignore_next_disc = false;
+static int64_t s_next_retry_us = 0;
+static uint32_t s_retry_count = 0;
 static int64_t s_connect_t0 = 0;
 static char s_ip[20] = "";
 static char s_ap_ssid[24] = "RaceBrick";
 static char s_sta_ssid[33] = "";
 
 static void start_sta(const char *ssid, const char *pass);
+static void sta_connect_now(void);
+static void schedule_sta_retry(const char *why);
 
 #define SCAN_MAX 16
 static wifi_ap_record_t s_aps[SCAN_MAX];
@@ -110,6 +117,8 @@ void netcfg_set_low_latency(bool on) {
 }
 const char *netcfg_ip(void) { return s_ip; }
 const char *netcfg_ap_ssid(void) { return s_ap_ssid; }
+const char *netcfg_sta_ssid(void) { return s_sta_ssid; }
+bool netcfg_wifi_desired(void) { return s_sta_desired; }
 
 void netcfg_status(char *buf, int cap) {
     if (s_connected) {
@@ -119,8 +128,12 @@ void netcfg_status(char *buf, int cap) {
         snprintf(buf, cap, "SCANNING...");
     } else if (s_connecting) {
         int sec = (int)((esp_timer_get_time() - s_connect_t0) / 1000000);
-        if (sec > 20) snprintf(buf, cap, "FAILED - CHECK SSID/PASSWORD");
+        if (sec > 20) snprintf(buf, cap, "CONNECTING... RETRY");
         else snprintf(buf, cap, "CONNECTING... %ds", sec);
+    } else if (s_sta_desired && s_next_retry_us) {
+        int64_t left = s_next_retry_us - esp_timer_get_time();
+        int sec = left > 0 ? (int)((left + 999999) / 1000000) : 0;
+        snprintf(buf, cap, "FAILED - RETRY %ds", sec);
     } else if (s_connect_failed) {
         snprintf(buf, cap, "FAILED - CHECK SSID/PASSWORD");
     } else if (s_started) {
@@ -303,6 +316,24 @@ bool netcfg_wifi_forget(const char *ssid) {
         memcpy(p[i], p[i + 1], sizeof p[i]);
     }
     saved_write(s, p, n - 1);
+    if (s_sta_ssid[0] && !strcmp(s_sta_ssid, ssid)) netcfg_wifi_stop();
+    return true;
+}
+
+bool netcfg_wifi_stop(void) {
+    if (!s_started) return false;
+    s_sta_desired = false;
+    s_connecting = false;
+    s_connected = false;
+    s_connect_failed = false;
+    s_sta_inflight = false;
+    s_ignore_next_disc = false;
+    s_next_retry_us = 0;
+    s_retry_count = 0;
+    s_ip[0] = 0;
+    s_sta_ssid[0] = 0;
+    esp_wifi_disconnect();
+    ESP_LOGI(TAG, "STA disabled; SoftAP '%s' stays up", s_ap_ssid);
     return true;
 }
 
@@ -313,23 +344,97 @@ static void setstr(uint8_t *dst, size_t cap, const char *src) {
     dst[n] = 0;
 }
 
+static void sta_connect_now(void) {
+    if (!s_started || !s_sta_desired || s_connected) return;
+    s_connecting = true;
+    s_connect_failed = false;
+    s_next_retry_us = 0;
+    s_connect_t0 = esp_timer_get_time();
+    esp_err_t e = esp_wifi_connect();
+    if (e == ESP_OK) {
+        s_sta_inflight = true;
+        ESP_LOGI(TAG, "STA '%s' connect attempt #%u", s_sta_ssid,
+                 (unsigned)(s_retry_count + 1));
+    } else if (e == ESP_ERR_WIFI_STATE) {
+        s_sta_inflight = true;   /* already connecting */
+    } else {
+        s_sta_inflight = false;
+        s_connecting = false;
+        ESP_LOGW(TAG, "esp_wifi_connect failed: %s", esp_err_to_name(e));
+        schedule_sta_retry("connect error");
+    }
+}
+
+static void schedule_sta_retry(const char *why) {
+    s_connected = false;
+    s_ip[0] = 0;
+    s_connecting = false;
+    s_sta_inflight = false;
+    if (!s_sta_desired) return;
+    uint32_t shift = s_retry_count > 5 ? 5 : s_retry_count;
+    uint32_t delay_ms = 1000u << shift;
+    if (delay_ms > 30000u) delay_ms = 30000u;
+    s_next_retry_us = esp_timer_get_time() + (int64_t)delay_ms * 1000;
+    s_retry_count++;
+    s_connect_failed = true;
+    /* Throttle logs: first few attempts + every 5th, never tight-loop spam. */
+    if (s_retry_count <= 3 || (s_retry_count % 5) == 0)
+        ESP_LOGW(TAG, "STA '%s' %s; retry #%u in %u ms", s_sta_ssid,
+                 why ? why : "failed", (unsigned)s_retry_count, (unsigned)delay_ms);
+}
+
+void netcfg_poll(void) {
+    if (!s_started || !s_sta_desired || s_scanning) return;
+    int64_t now = esp_timer_get_time();
+    if (s_connecting) {
+        if (!s_sta_inflight && s_next_retry_us) {
+            if (now >= s_next_retry_us) sta_connect_now();
+            return;
+        }
+        if (s_sta_inflight && now - s_connect_t0 > 15000000) {
+            ESP_LOGW(TAG, "STA '%s' connect timeout", s_sta_ssid);
+            s_ignore_next_disc = true;
+            esp_wifi_disconnect();
+            schedule_sta_retry("timeout");
+        }
+        return;
+    }
+    if (!s_connected && s_next_retry_us && now >= s_next_retry_us) {
+        sta_connect_now();
+    }
+}
+
 static void start_sta(const char *ssid, const char *pass) {
     snprintf(s_sta_ssid, sizeof s_sta_ssid, "%s", ssid ? ssid : "");
-    /* A configured STA network needs AP+STA. In the no-credential fallback we
-     * run AP-only so the phone/AP portal remains stable. */
-    esp_wifi_set_mode(WIFI_MODE_APSTA);
+    /* A configured STA network needs AP+STA. The SoftAP stays up in every
+     * state; STA failures only affect the STA link, never the AP/UI/BLE. */
+    s_sta_desired = true;
     s_connect_failed = false;
+    s_retry_count = 0;
+    s_next_retry_us = 0;
+    s_ignore_next_disc = false;
+    s_connected = false;
+    s_ip[0] = 0;
+    s_connecting = true;
+    s_connect_t0 = esp_timer_get_time();
     wifi_config_t sta;
     memset(&sta, 0, sizeof(sta));
     setstr(sta.sta.ssid, sizeof(sta.sta.ssid), ssid);
     setstr(sta.sta.password, sizeof(sta.sta.password), pass);
     sta.sta.threshold.authmode = WIFI_AUTH_OPEN;  /* allow open/WPA/WPA2/WPA3 */
+    wifi_mode_t mode = WIFI_MODE_NULL;
+    esp_wifi_get_mode(&mode);
+    esp_wifi_set_mode(WIFI_MODE_APSTA);
     esp_wifi_set_config(WIFI_IF_STA, &sta);
-    s_connected = false;
-    s_connecting = true;
-    s_connect_t0 = esp_timer_get_time();
-    esp_wifi_connect();
-    ESP_LOGI(TAG, "connecting to '%s'...", ssid);
+    ESP_LOGI(TAG, "STA '%s' configured APSTA (pass len %u)",
+             s_sta_ssid, (unsigned)strlen(pass ? pass : ""));
+    if (mode == WIFI_MODE_APSTA) {
+        sta_connect_now();
+    } else {
+        /* Let the AP->APSTA mode switch settle, then connect from netcfg_poll
+         * so we never block the UI/main loop. */
+        s_next_retry_us = esp_timer_get_time() + 100000;
+    }
 }
 
 /* ---------------- events ---------------- */
@@ -337,17 +442,18 @@ static void wifi_evt(void *arg, esp_event_base_t base, int32_t id, void *data) {
     (void)arg;
     if (base == WIFI_EVENT) {
         if (id == WIFI_EVENT_STA_START) {
-            if (s_connecting) esp_wifi_connect();
+            /* Connection attempts are driven by netcfg_poll()/start_sta() so
+             * the WiFi event task never blocks and there are no duplicates. */
         } else if (id == WIFI_EVENT_STA_DISCONNECTED) {
             s_connected = false;
-            if (s_connecting) {
-                int sec = (int)((esp_timer_get_time() - s_connect_t0) / 1000000);
-                if (sec < 20) esp_wifi_connect();
-                else {
-                    s_connecting = false;
-                    s_connect_failed = true;
-                    ESP_LOGW(TAG, "STA connect timed out after %ds", sec);
-                }
+            s_ip[0] = 0;
+            s_sta_inflight = false;
+            if (s_ignore_next_disc) {
+                s_ignore_next_disc = false;
+            } else if (s_sta_desired) {
+                schedule_sta_retry("disconnected");
+            } else {
+                s_connecting = false;
             }
         } else if (id == WIFI_EVENT_AP_STACONNECTED) {
             ESP_LOGI(TAG, "phone joined AP");
@@ -359,8 +465,16 @@ static void wifi_evt(void *arg, esp_event_base_t base, int32_t id, void *data) {
         snprintf(s_ip, sizeof s_ip, IPSTR, IP2STR(&e->ip_info.ip));
         s_connected = true;
         s_connecting = false;
+        s_sta_inflight = false;
         s_connect_failed = false;
-        ESP_LOGI(TAG, "got IP %s", s_ip);
+        s_retry_count = 0;
+        s_next_retry_us = 0;
+        ESP_LOGI(TAG, "STA '%s' got IP %s (AP '%s' still up)",
+                 s_sta_ssid, s_ip, s_ap_ssid);
+    } else if (base == IP_EVENT && id == IP_EVENT_STA_LOST_IP) {
+        s_connected = false;
+        s_ip[0] = 0;
+        if (s_sta_desired && !s_connecting) schedule_sta_retry("lost IP");
     }
 }
 
@@ -382,7 +496,7 @@ static bool do_scan(void) {
         ESP_LOGW(TAG, "scan failed: %s (keeping %d cached APs)",
                  esp_err_to_name(err), s_naps);
         if (old_mode == WIFI_MODE_AP && !s_connected && !s_connecting &&
-            !netcfg_has_creds()) esp_wifi_set_mode(WIFI_MODE_AP);
+            !s_sta_desired) esp_wifi_set_mode(WIFI_MODE_AP);
         return false;
     }
     uint16_t num = 0;
@@ -393,7 +507,7 @@ static bool do_scan(void) {
     if (got && esp_wifi_scan_get_ap_records(&got, tmp) != ESP_OK) {
         ESP_LOGW(TAG, "scan records failed (keeping %d cached APs)", s_naps);
         if (old_mode == WIFI_MODE_AP && !s_connected && !s_connecting &&
-            !netcfg_has_creds()) esp_wifi_set_mode(WIFI_MODE_AP);
+            !s_sta_desired) esp_wifi_set_mode(WIFI_MODE_AP);
         return false;
     }
     if (got) memcpy(s_aps, tmp, sizeof(wifi_ap_record_t) * got);
@@ -1919,6 +2033,7 @@ void netcfg_start_ap(void) {
     ESP_ERROR_CHECK(esp_wifi_init(&ic));
     esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_evt, NULL, NULL);
     esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_evt, NULL, NULL);
+    esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_LOST_IP, &wifi_evt, NULL, NULL);
 
     uint8_t mac[6] = {0};
     esp_wifi_get_mac(WIFI_IF_AP, mac);
@@ -1936,14 +2051,28 @@ void netcfg_start_ap(void) {
 
     char ssid[33], pass[65];
     bool have_creds = load_creds(ssid, sizeof ssid, pass, sizeof pass);
+    wifi_config_t sta;
+    memset(&sta, 0, sizeof(sta));
 
-    /* Choose the mode before applying the AP config. With no saved STA
-     * network, stay AP-only; APSTA with a failing STA attempt can destabilize
-     * the AP/channel on this board. */
-    /* Boot AP-only. Do not auto-reconnect a stale STA network at boot;
-     * an explicit WiFi Setup connect switches to APSTA. */
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_AP));
+    /* SoftAP is always kept. If a saved STA network exists, boot APSTA and
+     * auto-connect it in the background (failures never stop the AP). */
+    if (have_creds) {
+        setstr(sta.sta.ssid, sizeof(sta.sta.ssid), ssid);
+        setstr(sta.sta.password, sizeof(sta.sta.password), pass);
+        sta.sta.threshold.authmode = WIFI_AUTH_OPEN;
+        snprintf(s_sta_ssid, sizeof s_sta_ssid, "%s", ssid);
+        s_sta_desired = true;
+        s_connect_failed = false;
+        s_retry_count = 0;
+        s_next_retry_us = 0;
+        s_connected = false;
+        s_ip[0] = 0;
+        s_connecting = true;
+        s_connect_t0 = esp_timer_get_time();
+    }
+    ESP_ERROR_CHECK(esp_wifi_set_mode(have_creds ? WIFI_MODE_APSTA : WIFI_MODE_AP));
     esp_wifi_set_config(WIFI_IF_AP, &ap);
+    if (have_creds) esp_wifi_set_config(WIFI_IF_STA, &sta);
     ESP_ERROR_CHECK(esp_wifi_start());
     s_started = true;
     esp_err_t tx = esp_wifi_set_max_tx_power(WIFI_AP_TX_POWER_QDBM);
@@ -1953,8 +2082,9 @@ void netcfg_start_ap(void) {
      * Scanning here blocked the first UI frame for ~3 s. */
     start_httpd();
     ESP_LOGI(TAG, "SoftAP '%s' up, open http://192.168.4.1 (scan: %d APs)", s_ap_ssid, s_naps);
-
     if (have_creds) {
-        ESP_LOGW(TAG, "saved STA '%s' kept, but boot starts AP-only; use WiFi Setup to connect", ssid);
+        ESP_LOGI(TAG, "boot STA saved '%s' connecting (pass len %u)",
+                 ssid, (unsigned)strlen(pass));
+        sta_connect_now();
     }
 }

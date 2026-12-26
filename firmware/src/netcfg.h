@@ -10,7 +10,10 @@ bool netcfg_running(void);
 bool netcfg_connected(void);
 const char *netcfg_ip(void);
 const char *netcfg_ap_ssid(void);
+const char *netcfg_sta_ssid(void);
+bool netcfg_wifi_desired(void);
 void netcfg_status(char *buf, int cap);
+void netcfg_poll(void);          /* non-blocking STA retry/timeout pump (main loop) */
 
 /* Phone/BLE WiFi provisioning helpers. All scan/connect calls are from the
  * main task; the BLE bridge queues commands to avoid running WiFi work inside
@@ -25,6 +28,7 @@ bool netcfg_wifi_connect(const char *ssid, const char *pass);
 bool netcfg_wifi_saved_has(const char *ssid);
 bool netcfg_wifi_connect_saved(const char *ssid);
 bool netcfg_wifi_forget(const char *ssid);
+bool netcfg_wifi_stop(void);     /* stop STA (SoftAP stays up); credentials remain */
 /* Disable/enable WiFi modem sleep for low-latency frame fetch (nav screen). */
 void netcfg_set_low_latency(bool on);
 void netcfg_transfer_begin(void);

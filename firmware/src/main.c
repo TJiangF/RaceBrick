@@ -165,7 +165,7 @@ void app_main(void) {
 #ifdef ROW_DEBUG
     dbgcon_init();
 #endif
-    const float target_dt = 1.0f / 40.0f;
+    const float target_dt = 1.0f / (float)UI_FRAME_HZ;
     int64_t last = esp_timer_get_time();
     int64_t last_gps_log = 0;
     int64_t fps_window_us = last;
@@ -181,6 +181,7 @@ void app_main(void) {
         dbgcon_poll();
 #endif
         gps_poll();
+        netcfg_poll();
         btmap_poll();
         battery_update();
         buzzer_update();

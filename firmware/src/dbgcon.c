@@ -38,6 +38,7 @@ typedef int dbgcon_unused_t;
 #include "mic.h"
 #include "ml307.h"
 #include "rf_switch.h"
+#include "netcfg.h"
 #include "driver/gpio.h"
 #include "speech_pcm.h"
 #include "freertos/FreeRTOS.h"
@@ -80,7 +81,8 @@ static void cmd_help(void) {
     printf("cmds (USB Serial/JTAG): help | key <up|down|left|right|push|back|home> | hold <btn> <ms>\n"
            "      goto <home|sports|rowing|train|records|detail|race|mode|newtrack|settings|gps|imu|flash|perf|history>\n"
            "      row | store | recdump <idx> | heap | sys | imu | shot | theme <0|1> | perfake [n]\n"
-           "      tour [dwell_ms] | bench <screen> [ms] | benchall [ms] | perf | fake [laps]\n"
+           "      tour [dwell_ms] | bench <screen> [ms] | benchscroll <screen> [ms] | benchall [ms] | perf | fake [laps]\n"
+      "      wifi [status] | wifi [set] <ssid> <pass> | wifi off | wifi forget <ssid> | lcdbench [n]\n"
            "      laplog | savelog | logdump | logdel <idx>\n"
            "      sdretry | sdprobe | nandprobe | sdtest | beep [hz] [ms] | song | voice [gain] | amp | mute <0|1>\n"
            "      mic [samples] | rfsw [0|1] | ml307 [at_cmd]\n"
@@ -252,8 +254,10 @@ static int     s_job_dwell_ms;
 static int     s_job_measure_ms;
 static int     s_job_stage;      /* 0 settle, 1 measure, 2 second tour dump */
 static bool    s_job_twice;
+static bool    s_job_scroll;
 static int     s_job_frames;
 static int64_t s_job_t0;
+static int64_t s_job_scroll_next;
 
 static void job_begin(int idx, int end, int dwell_ms, int measure_ms, job_t kind) {
     s_job = kind;
@@ -271,6 +275,11 @@ static void job_step(void) {
     int64_t now = esp_timer_get_time();
     int64_t elapsed_ms = (now - s_job_t0) / 1000;
     s_job_frames++;
+    if (s_job == JOB_BENCH && s_job_scroll && s_job_stage == 1 && now >= s_job_scroll_next) {
+        s_job_scroll_next = now + 150000;
+        input_press(BTN_DOWN);
+        input_release(BTN_DOWN);
+    }
     if (s_job_stage == 0) {
         if (elapsed_ms < s_job_dwell_ms || s_job_frames < 3) return;
         if (s_job == JOB_TOUR) {
@@ -289,6 +298,7 @@ static void job_step(void) {
             s_job_stage = 1;
             s_job_frames = 0;
             s_job_t0 = now;
+            if (s_job_scroll) s_job_scroll_next = now + 50000;
             return;
         }
     } else if (s_job_stage == 2) {
@@ -300,6 +310,7 @@ static void job_step(void) {
         printf("MAPDBG %s %s\n", lbl, mb);
         shot_labeled(lbl);
     } else {
+        if (s_job_stage == 1 && s_job_scroll && s_job_scroll_next == 0) s_job_scroll_next = now;
         if (elapsed_ms < s_job_measure_ms) return;
         perf_frame_t f;
         perf_snapshot_avg(&f);
@@ -328,6 +339,19 @@ static void cmd_tour(int dwell_ms, bool twice) {
 static void cmd_bench(const char *name, int ms) {
     for (unsigned i = 0; i < sizeof(TOUR) / sizeof(TOUR[0]); i++) {
         if (!strcmp(name, TOUR[i].name)) {
+            s_job_scroll = false;
+            job_begin((int)i, (int)i + 1, 250, ms, JOB_BENCH);
+            return;
+        }
+    }
+    printf("unknown screen '%s'\n", name);
+}
+
+static void cmd_bench_scroll(const char *name, int ms) {
+    for (unsigned i = 0; i < sizeof(TOUR) / sizeof(TOUR[0]); i++) {
+        if (!strcmp(name, TOUR[i].name)) {
+            s_job_scroll = true;
+            s_job_scroll_next = 0;
             job_begin((int)i, (int)i + 1, 250, ms, JOB_BENCH);
             return;
         }
@@ -336,6 +360,7 @@ static void cmd_bench(const char *name, int ms) {
 }
 
 static void cmd_bench_all(int ms) {
+    s_job_scroll = false;
     job_begin(0, (int)(sizeof(TOUR) / sizeof(TOUR[0])), 250, ms, JOB_BENCH);
 }
 
@@ -566,6 +591,84 @@ static void cmd_rowdrop(int samples) {
     esp_restart();
 }
 
+static int wifi_next_arg(char **pp, char *out, int cap) {
+    char *p = *pp;
+    while (*p == ' ' || *p == '\t') p++;
+    if (!*p) { *pp = p; if (cap > 0) out[0] = 0; return 0; }
+    int n = 0;
+    if (*p == '"' || *p == '\'') {
+        char q = *p++;
+        while (*p && *p != q) { if (n < cap - 1) out[n++] = *p; p++; }
+        if (*p == q) p++;
+        out[n] = 0;
+    } else {
+        while (*p && *p != ' ' && *p != '\t') { if (n < cap - 1) out[n++] = *p; p++; }
+        out[n] = 0;
+    }
+    *pp = p;
+    return n;
+}
+
+static void wifi_print_status(void) {
+    char st[96];
+    netcfg_status(st, sizeof st);
+    printf("WIFI status='%s' ap='%s' sta='%s' ip='%s' connected=%d desired=%d\n",
+           st, netcfg_ap_ssid(), netcfg_sta_ssid(), netcfg_ip(),
+           netcfg_connected() ? 1 : 0, netcfg_wifi_desired() ? 1 : 0);
+    int n = netcfg_wifi_saved_count();
+    printf("WIFI saved=%d", n);
+    for (int i = 0; i < n; i++) {
+        char ssid[33];
+        if (netcfg_wifi_saved_get(i, ssid, sizeof ssid)) printf(" '%s'", ssid);
+    }
+    printf("\n");
+}
+
+static void cmd_wifi(void) {
+    const char *raw = s_raw_line;
+    const char *p = raw;
+    while (*p == ' ' || *p == '\t') p++;
+    if (!strncmp(p, "wifi", 4)) p += 4; else p += strlen(p);
+    while (*p == ' ' || *p == '\t') p++;
+    char *pp = (char *)p;
+    char a1[33] = {0}, a2[65] = {0};
+    int n1 = wifi_next_arg(&pp, a1, sizeof a1);
+    if (n1 == 0 || !strcasecmp(a1, "status")) { wifi_print_status(); return; }
+    if (!strcasecmp(a1, "off")) {
+        bool ok = netcfg_wifi_stop();
+        printf("wifi off -> %d\n", ok ? 1 : 0);
+        wifi_print_status();
+        return;
+    }
+    if (!strcasecmp(a1, "forget")) {
+        char ss[33] = {0};
+        if (wifi_next_arg(&pp, ss, sizeof ss) == 0) {
+            printf("usage: wifi forget <ssid>\n");
+            return;
+        }
+        bool ok = netcfg_wifi_forget(ss);
+        printf("wifi forget '%s' -> %d\n", ss, ok ? 1 : 0);
+        wifi_print_status();
+        return;
+    }
+    if (!strcasecmp(a1, "set")) {
+        if (wifi_next_arg(&pp, a1, sizeof a1) == 0) {
+            printf("usage: wifi set <ssid> <pass>\n");
+            return;
+        }
+    }
+    int n2 = wifi_next_arg(&pp, a2, sizeof a2);
+    while (*pp == ' ' || *pp == '\t') pp++;
+    if (n2 == 0 || *pp) {
+        printf("usage: wifi [status] | wifi [set] <ssid> <pass> | wifi off | wifi forget <ssid>\n"
+               "       quote args with spaces: wifi set \"My SSID\" \"pass word\"\n");
+        return;
+    }
+    bool ok = netcfg_wifi_connect(a1, a2);
+    printf("wifi set ssid='%s' pass_len=%u started=%d\n", a1,
+           (unsigned)strlen(a2), ok ? 1 : 0);
+}
+
 static void cb_dbg_confirm_yes(void) { app_toast("CONFIRM YES"); }
 static void cb_dbg_confirm_no(void) { app_toast("CONFIRM NO"); }
 
@@ -632,6 +735,7 @@ static void cmd_imu(void) {
 
 static void dispatch(char *cmd) {
     if (!strcmp(cmd, "help")) { cmd_help(); return; }
+    if (!strcmp(cmd, "wifi")) { cmd_wifi(); return; }
     if (!strcmp(cmd, "key") || !strcmp(cmd, "hold")) {
         char *b = strtok(NULL, " \t");
         if (!b) { printf("usage: %s <btn> [ms]\n", cmd); return; }
@@ -696,6 +800,13 @@ static void dispatch(char *cmd) {
     if (!strcmp(cmd, "benchall")) {
         char *a = strtok(NULL, " \t");
         cmd_bench_all(a ? atoi(a) : 1500);
+        return;
+    }
+    if (!strcmp(cmd, "benchscroll")) {
+        char *a = strtok(NULL, " \t");
+        char *b = strtok(NULL, " \t");
+        if (!a) { printf("usage: benchscroll <screen> [ms]\n"); return; }
+        cmd_bench_scroll(a, b ? atoi(b) : 1500);
         return;
     }
     if (!strcmp(cmd, "perf")) { cmd_perf(); return; }
@@ -965,6 +1076,62 @@ static void dispatch(char *cmd) {
         app_push_confirm("TEST CONFIRM\nPUSH OK BACK NO", "YES", "NO",
                          cb_dbg_confirm_yes, cb_dbg_confirm_no);
         printf("confirmtest pushed\n");
+        return;
+    }
+    if (!strcmp(cmd, "textbench")) {
+        char *a = strtok(NULL, " \t");
+        int n = a ? atoi(a) : 100;
+        if (n < 1) n = 1;
+        if (n > 2000) n = 2000;
+        gfx_reset_view();
+        gfx_set_scale(UI_SCALE);
+        gfx_set_clip(0, 0, UI_W, UI_H);
+        const char *str = "SETTINGS 1234567890 ABCDEFGHIJ";
+        int64_t t0 = esp_timer_get_time();
+        for (int i = 0; i < n; i++) gfx_text(10, 20, str, 0xFFFF, 2);
+        int64_t t1 = esp_timer_get_time();
+        int64_t t2 = esp_timer_get_time();
+        for (int i = 0; i < n; i++) gfx_fill(0, 0, 360, 240, 0x1234);
+        int64_t t3 = esp_timer_get_time();
+        printf("TEXTBENCH f1=%d scale=%.6f text_us/str=%lld fill_us=%lld\n",
+               gfx_font_is_f1(), (double)UI_SCALE,
+               (long long)((t1 - t0) / n), (long long)((t3 - t2) / n));
+        return;
+    }
+    if (!strcmp(cmd, "lcdbench")) {
+        char *a = strtok(NULL, " \t");
+        int n = a ? atoi(a) : 5;
+        if (n < 1) n = 1;
+        if (n > 50) n = 50;
+        const uint16_t *fb = gfx_fb();
+        lcd_last_flush_bytes();
+        int64_t t0 = esp_timer_get_time();
+        for (int i = 0; i < n; i++) lcd_flush_rect(fb, 0, 0, LCD_W, LCD_H);
+        int64_t t1 = esp_timer_get_time();
+        int brect = lcd_last_flush_bytes();
+        lcd_flush(fb);
+        lcd_flush(fb);   /* settle all band hashes before timing static path */
+        lcd_last_flush_bytes();
+        int64_t t2 = esp_timer_get_time();
+        for (int i = 0; i < n; i++) {
+            lcd_delta_invalidate();
+            lcd_flush(fb);
+        }
+        int64_t t3 = esp_timer_get_time();
+        int bdelta = lcd_last_flush_bytes();
+        lcd_flush(fb);
+        lcd_flush(fb);   /* settle hashes again after invalidate loop */
+        lcd_last_flush_bytes();
+        int64_t t4 = esp_timer_get_time();
+        for (int i = 0; i < n; i++) lcd_flush(fb);
+        int64_t t5 = esp_timer_get_time();
+        int bstatic = lcd_last_flush_bytes();
+        printf("LCDBENCH pclk=%d rect=%lldus/frame delta=%lldus/frame hash=%lldus/frame "
+               "bytes_rect=%d bytes_delta=%d bytes_static=%d\n",
+               (int)LCD_PCLK_HZ,
+               (long long)((t1 - t0) / n), (long long)((t3 - t2) / n),
+               (long long)((t5 - t4) / n),
+               brect / (n ? n : 1), bdelta / (n ? n : 1), bstatic / (n ? n : 1));
         return;
     }
     if (!strcmp(cmd, "storinfo")) { cmd_storinfo(); return; }

@@ -43,7 +43,7 @@ pio device monitor -p /dev/cu.usbmodem* -b 115200         # USB 控制台日志�
 ## 已实现
 
 - 像素 UI（原始帧缓冲）：HOME / 赛道 / 设置 / 历史 / 定位 / 调试等页面与状态机。
-- ST7789（40 MHz）、WS2812（RMT）灯效、蜂鸣器（无源 PWM 旋律，默认静音）。
+- LCD 硬件 SPI2+DMA（ST7796 480×320：默认 **80 MHz**，可用 `-DLCD_PCLK_HZ=...` 配置；ST7789 240×320 保持 80 MHz）、WS2812（RMT）灯效、蜂鸣器（无源 PWM 旋律，默认静音）。
 - NEO-M9N：UART（自动扫描波特率找到模块），UBX 配置 1/5/10/25 Hz（Settings → GPS RATE）。
 - **按页自动节能**：只有需要实时 GNSS 的页面（导航/性能/定位/比赛/录制/GPS 调试）使用设定速率，其余页面自动降到 **1 Hz**（进页即切换，切换仅发 CFG-RATE/CFG-MSG，不做波特率扫描）。
 - **1PPS 时间脉冲**：CFG-TP5 配置 1 Hz/100 ms 脉冲，6.0 的 NEO TP 接 **GPIO18**（`PIN_GPS_TP`），上升沿 ISR（IRAM，`esp_timer_get_time`）测周期；调试页/导航页显示 `PPS` 状态。
@@ -53,7 +53,8 @@ pio device monitor -p /dev/cu.usbmodem* -b 115200         # USB 控制台日志�
 - 性能测试页（RACE 菜单进入，旋转选择 0-100 / 100-0 / CUSTOM，PUSH 进入）：**0-100 km/h** 与 **100-0 km/h** 计时，水平加速度模值超过阈值触发开始，GPS 速度判定完成。无 GPS fix 时无法 arm，会提示并可直接跳到 GPS 调试页。
   - 触发不再依赖单一 Z 轴的正负号，而是排除重力轴后的水平加速度模值；PERF 页显示实时 `G x.xx / 阈值`。
   - 没有防抖：单次采样超过阈值即触发（阈值可在 Settings → LAUNCH G 调整，如 0.10G）。
-- WiFi 配网（Settings → **WIFI SETUP**）：ESP32 开 SoftAP `RaceBrick-xxxx`（密码 `racebrick`），手机连上后浏览器打开 `http://192.168.4.1`。
+- WiFi 配网（Settings → **WIFI SETUP**）：ESP32 常开 SoftAP `RaceBrick-xxxx`（密码 `racebrick`），手机连上后浏览器打开 `http://192.168.4.1`。
+- **开机 APSTA 自动连接**：NVS 有保存的 STA 凭据时，开机会同时启动 SoftAP 与 STA（APSTA）并后台自动连接（有限退避 1/2/4/8/16/30 s，不阻塞主循环；STA 失败不影响 SoftAP/UI/BLE）；无凭据时保持 AP-only。可在 `-st7796-dbg` / `-debug` 的 USB 命令台用 `wifi status`、`wifi [set] <ssid> <pass>`、`wifi off`、`wifi forget <ssid>` 配置/查询（支持引号含空格；日志只打印 SSID/密码长度，不打印明文密码）。
 
 - **PHONE MAP**：BLE 接收 NavBridge 发来的 320×240 整帧并按物理屏幕全屏最近邻缩放显示；设备名 `RaceBrick`，服务 `6e400001...`，协议与 App 见仓库根 README。
 - **MEDIA**：三个圆形按钮（上一首 / 播放暂停 / 下一首），通过 BLE 的 `M,PREV` / `M,TOGGLE` / `M,NEXT` 控制手机当前媒体会话；`M,STATE,0/1` 回传播放状态。6.0 交互：旋转=音量、PUSH=播放/暂停、长按 PUSH 打开媒体菜单（歌词源 / 歌词偏移编辑 / 上一首 / 下一首）、BACK 退出；HOME+旋转 仍是上一首/下一首快捷。
@@ -104,6 +105,34 @@ pio device monitor -p /dev/cu.usbmodem* -b 115200         # USB 控制台日志�
 - 内部 16 MB Flash 单 app 布局（`CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y`，无 OTA）：`nvs` 64 KiB + `phy_init` 4 KiB + `factory/app` 4 MiB + `storage` 4 MiB（兜底）+ `staging` ~7.9 MiB（录制暂存）。调试台架版 app 约 70% / 2.95 MiB，RAM 约 45%。
 - PSRAM 相关的坑已处理：UART/ADC/I2C/SPI/RMT 的 ISR 放进 IRAM，否则会在 PSRAM 存取时卡死 WDT。
 - **BLE 控制器内部 RAM**：内部 SRAM 被 app BSS / WiFi 占满时，BLE controller 初始化请求 4 KiB DMA 块会失败（`BLE_INIT: Malloc failed` / `emi.c assert 0x1000`）导致重启。固件用 `CONFIG_BT_CTRL_RUN_IN_FLASH_ONLY=y`（控制器代码放 flash，释放 >20 KiB 内部 RAM）+ `CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=65536`（64 KiB 内部/DMA 池）解决；调试/台架构建 app 占 4 MB 分区约 70%（16 MB 总 Flash，其余为 storage/staging）。
+
+## LCD SPI / 帧率优化（6.0 ST7796）
+
+- **SPI 时钟**：`src/config.h` 的 `LCD_PCLK_HZ`（默认 **80 MHz**，可用 `-DLCD_PCLK_HZ=60000000` 回退）。启动日志 `ST7796 ready 480x320 SPI 80 MHz`。
+  - 80 MHz：全屏 flush 307200 B 约 **35.6 ms**（理论 30.7 ms + copy/事务开销）。
+  - 60 MHz 请求：ESP32-S3 SPI2 以 80 MHz 源分频，60 MHz 实际落到约 40 MHz，实测约 66 ms，无优势；需要保守回退时建议直接用 40 MHz（旧默认）或改 `LCD_PCLK_HZ`。
+  - 面板最终时序稳定性（60 vs 80 MHz、是否花屏/撕裂）需用户目视确认。
+- **整 band 传输**：`BOUNCE_LINES=16`，两个内部 DMA bounce buffer（各 480×16×2=15 KB，共约 30 KB internal）；`flush_bands()` 每个 16 行 band 单次 `draw_bitmap`，两个 buffer 排队让 PSRAM 拷贝与上一笔 DMA 重叠；不再把 16 行拆成两次 8 行传输。`copy_strip()` ST7796 字节交换用 32-bit 双像素批量 mask/shift。
+- **刷新开销**：
+  - band-hash delta 保留，hash 改为 4 路 32-bit 旋转/XOR 并行（约 5.4 ms/全屏扫描，仍受 PSRAM 读带宽限制）；主要节省来自只发变更 band。
+  - Settings/Flash 等纯静态页面复用前一帧 framebuffer（状态 key 不变时跳过 `screens_render()`，overlay/toast 结束自动重绘一次），静态 render 从 ~28–30 ms 降到 1–2 ms。
+  - 4/3 缩放的 F1/像素字体绘制增加物理像素快速路径；`gfx_reset_view()` 同步清除 4/3 标志。
+  - 主循环 `UI_FRAME_HZ` 默认 60（`config.h` 可配）；台架实测受 1 ms tick 限制约 57–59 fps 上限。
+- **优化前后台架数据**（`-st7796-dbg`，USB `bench` 1.5 s 平均；baseline = 40 MHz + 旧拆分传输/旧文本，final = 80 MHz + 整 band + 文本/缓存优化 + 60 fps 目标）：
+
+| 页面 | 指标 | 旧（40 MHz） | 新（80 MHz） |
+|---|---|---|---|
+| home 静态 | fps/render/flush/bytes | 40 / 2 / 6 / 256 | 59 / 1 / 5 / 174 |
+| settings 静态 | fps/render/flush/bytes | 28 / 28 / 6 / 365 | 58 / 2 / 5 / 176 |
+| settings 滚动 | fps/render/flush/bytes | 19 / 28 / 25 / 85028 | 42 / 5 / 11 / 54857 |
+| tracklist | fps/render/flush/bytes | 36 / 20 / 6 / 284 | 41 / 17 / 5 / 247 |
+| GPS Debug | fps/render/flush/bytes | 24 / 30 / 10 / 14080 | 34 / 21 / 7 / 10842 |
+| Racing | fps/render/flush/bytes | 30 / 25 / 6 / 341 | 33 / 22 / 6 / 313 |
+| Media | fps/render/flush/bytes | 39 / 15 / 6 / 794 | 51 / 12 / 6 / 202 |
+| Flash Map | fps/render/flush/bytes | 26 / 30 / 6 / 384 | 57 / 2 / 5 / 357 |
+| `lcdbench` 全屏 rect / delta / hash | us/frame | 66458 / 72199 / 5838 | 35576 / 36600 / 5469 |
+
+- 台架调试命令（`-st7796-dbg`）：`lcdbench [n]`（rect/delta/hash 计时）、`textbench [n]`、`bench <screen> [ms]`、`benchscroll <screen> [ms]`；`bench` 输出 `render/flush/fps/bytes`。
 
 ## 计时精度
 - MCU 侧：`esp_timer` **1 µs** 分辨率、单调递增，时间戳足够精确。
@@ -182,6 +211,7 @@ pio device monitor -p /dev/cu.usbmodem* -b 115200         # USB 控制台日志�
 - `storinfo`（内部/外置/staging/各池容量与 pending）、`rawwalk`（raw 目录与 active header）、`storwipe`（重置外置布局与 staging）。
 - `chunklimit <race|row> <bytes>`、`poollimit <race|row> <bytes>`（测试用小阈值触发分块/满池）。
 - `genrace <laps> [per_lap]`、`genlogs <count> [laps]`、`genrowrec <count> [samples]`、`racedrop [samples]`、`rowdrop [samples]`、`deloldest <race|row>`、`recoverpending <race|row>`、`perfadd [n]`、`confirmtest`。
+- WiFi/LCD 台架：`wifi [status]`、`wifi [set] <ssid> <pass>`、`wifi off`、`wifi forget <ssid>`、`lcdbench [n]`、`textbench [n]`、`benchscroll <screen> [ms]`（密码不回显；日志仅打印 SSID 与长度）。
 
 ## 真实 GNSS 赛道模式（进行中）
 
@@ -234,7 +264,8 @@ lat/lon ──geo_meters()──▶ 局部米制 (x=东, y=北)
 ## 手机直连
 
 - 固件默认常开 `RaceBrick-XXXX` SoftAP，密码 `racebrick`，地址 `http://192.168.4.1`。
-- 没有保存家庭 WiFi 也能直接连接；保存了则同时以 STA 连接家庭 WiFi（APSTA）。
+- 保存过家庭/路由器 WiFi 后，重启自动以 **APSTA** 连接保存的 STA（默认最近/最后使用的网络），连接成功后在 `/api/status`、`netcfg_status` 与日志显示 STA IP；断线后台自动退避重连，AP 始终保留。
+- 无保存凭据或 STA 失败时保持 SoftAP 可用；可用 USB dbgcon `wifi ...` 配置/清理（不依赖手机连 AP）。
 - App RACE 页点“直连 ESP WiFi”，Android 10+ 自动匹配该 AP；直连期间手机可能没有互联网，离开 RACE 页自动解绑。
 
 ## F1 UI theme

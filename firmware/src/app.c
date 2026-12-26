@@ -681,11 +681,55 @@ static void render_overlay(void) {
     gfx_text_center(UI_W / 2, y + h - 14, "ROTATE SELECT - PUSH OK - BACK NO", PAL.dim, 0);
 }
 
+static uint32_t static_screen_key(scid_t id, bool *cacheable) {
+    uint32_t h = 2166136261u;
+    #define KH(v) do { h ^= (uint32_t)(v); h *= 16777619u; } while (0)
+    if (id == SC_SETTINGS) {
+        *cacheable = true;
+        KH(g.sel); KH(g.entered); KH(g.set_edit);
+        KH(g.set_brightness); KH(g.set_ledcolor); KH(g.set_ledbright);
+        KH(g.set_bt); KH(g.gps_rate_hz); KH(g.perf_trig_g100);
+        KH(g.theme_light); KH(g.ui_style); KH(g.set_lang);
+        KH(rf_switch_get());
+        return h;
+    }
+    if (id == SC_FLASH) {
+        *cacheable = true;
+        KH(g.theme_light); KH(g.ui_style); KH(g.set_lang);
+        KH(tstore_count()); KH(tstore_capacity()); KH(tstore_using_ext());
+        KH(perf_store_count());
+        KH(race_store_count()); KH(race_store_used_bytes());
+        KH(row_store_count()); KH(row_store_used_bytes());
+        KH(storage_layout_ready()); KH(storage_layout_ext_size());
+        KH(storage_layout_moto_bytes());
+        return h;
+    }
+    #undef KH
+    *cacheable = false;
+    return 0;
+}
+
 void app_render(void) {
     static scid_t last_screen = SC_COUNT;
+    static bool s_static_valid;
+    static scid_t s_static_id = SC_COUNT;
+    static uint32_t s_static_key;
+    static bool s_static_overlay_prev;
+    static bool s_static_toast_prev;
     bool home_static = (g.cur == SC_HOME && last_screen == SC_HOME &&
                         screens_home_cache_valid());
-    if (!home_static) {
+    bool had_toast = (g.toastT > 0 && g.toastMsg[0]);
+    bool key_ok = false;
+    uint32_t skey = static_screen_key(g.cur, &key_ok);
+    bool static_skip = (!home_static && key_ok && s_static_valid &&
+                        s_static_id == g.cur && s_static_key == skey &&
+                        !g.overlay_active && !s_static_overlay_prev &&
+                        !had_toast && !s_static_toast_prev &&
+                        !netcfg_transfer_active());
+    if (static_skip) {
+        app_perf_clear_ms = 0;
+        app_perf_screens_ms = 0;
+    } else if (!home_static) {
         int64_t t0 = esp_timer_get_time();
         gfx_reset_view();
         gfx_clear(PAL.stage);
@@ -710,6 +754,15 @@ void app_render(void) {
             render_overlay();
         }
     }
+    if (!static_skip && key_ok) {
+        s_static_valid = true;
+        s_static_id = g.cur;
+        s_static_key = skey;
+    } else if (!key_ok) {
+        s_static_valid = false;
+    }
+    s_static_overlay_prev = g.overlay_active;
+    s_static_toast_prev = had_toast;
 
     int64_t t2 = esp_timer_get_time();
     gfx_reset_view();

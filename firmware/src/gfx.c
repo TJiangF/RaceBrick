@@ -19,6 +19,7 @@ static uint16_t *s_fb = NULL;
 static int s_dx = 0, s_dy = 0;
 static int s_cx0 = 0, s_cy0 = 0, s_cx1 = LCD_W, s_cy1 = LCD_H;
 static float s_scale = 1.0f;
+static bool s_scale_43;   /* fast integer path for the 480/360 = 4/3 UI scale */
 static int s_f1 = 0;
 static bool s_in_i18n = false;
 
@@ -51,6 +52,30 @@ void gfx_flush_pending(void) { flush_clear(); }
 void gfx_set_font(int f1) { s_f1 = f1 ? 1 : 0; }
 int gfx_font_is_f1(void) { return s_f1; }
 
+static inline void blit_logical_px(int x, int y, uint16_t c);
+static inline int ceil_mul_43(int x);
+static inline int floor_mul_34(int v);
+
+/* Fast physical write for a scaled logical pixel block (all in-bounds). */
+static inline void fb_put_block(int x0, int x1, int y0, int y1, uint16_t c) {
+    int w = x1 - x0;
+    if (w <= 0 || y1 <= y0) return;
+    if (w == 1) {
+        for (int yy = y0; yy < y1; yy++)
+            s_fb[(size_t)yy * LCD_W + x0] = c;
+    } else if (w == 2) {
+        for (int yy = y0; yy < y1; yy++) {
+            uint16_t *d = &s_fb[(size_t)yy * LCD_W + x0];
+            d[0] = c; d[1] = c;
+        }
+    } else {
+        for (int yy = y0; yy < y1; yy++) {
+            uint16_t *d = &s_fb[(size_t)yy * LCD_W + x0];
+            for (int k = 0; k < w; k++) d[k] = c;
+        }
+    }
+}
+
 static const f1font_t *f1_font_for_scale(int scale) {
     if (scale <= 0) return &F1_8;
     if (scale == 1) return &F1_12;
@@ -62,8 +87,53 @@ static const f1font_t *f1_font_for_scale(int scale) {
 }
 
 static void f1_draw_text(int x, int y, const char *s, uint16_t c, int scale) {
+    flush_clear();
     const f1font_t *f = f1_font_for_scale(scale);
     int cx = x;
+    if (s_scale_43) {
+        int string_y0 = ceil_mul_43(y) + s_dy;
+        int string_y1 = ceil_mul_43(y + f->h) + s_dy;
+        bool y_inside = (string_y0 >= s_cy0 && string_y1 <= s_cy1);
+        for (; *s; s++) {
+            unsigned char ch = (unsigned char)up(*s);
+            int idx = ch - 32;
+            if (idx < 0 || idx >= 96) { cx += f->h / 2; continue; }
+            const f1glyph_t *g = &f->glyphs[idx];
+            if (g->w == 0) { cx += g->adv; continue; }
+            int rowbytes = (g->w + 7) / 8;
+            const uint8_t *p = f->bits + g->off;
+            int px0 = ceil_mul_43(cx) + s_dx;
+            int px1 = ceil_mul_43(cx + g->w) + s_dx;
+            if (px1 <= s_cx0 || px0 >= s_cx1 || string_y1 <= s_cy0 ||
+                string_y0 >= s_cy1) {
+                cx += g->adv;
+                continue;
+            }
+            if (y_inside && px0 >= s_cx0 && px1 <= s_cx1) {
+                for (int ty = 0; ty < f->h; ty++) {
+                    const uint8_t *row = p + ty * rowbytes;
+                    int y0 = ceil_mul_43(y + ty) + s_dy;
+                    int y1 = ceil_mul_43(y + ty + 1) + s_dy;
+                    for (int tx = 0; tx < g->w; tx++) {
+                        if (!(row[tx >> 3] & (0x80 >> (tx & 7)))) continue;
+                        int x0 = ceil_mul_43(cx + tx) + s_dx;
+                        int x1 = ceil_mul_43(cx + tx + 1) + s_dx;
+                        fb_put_block(x0, x1, y0, y1, c);
+                    }
+                }
+            } else {
+                for (int ty = 0; ty < f->h; ty++) {
+                    const uint8_t *row = p + ty * rowbytes;
+                    for (int tx = 0; tx < g->w; tx++) {
+                        if (row[tx >> 3] & (0x80 >> (tx & 7)))
+                            blit_logical_px(cx + tx, y + ty, c);
+                    }
+                }
+            }
+            cx += g->adv;
+        }
+        return;
+    }
     for (; *s; s++) {
         unsigned char ch = (unsigned char)up(*s);
         int idx = ch - 32;
@@ -73,9 +143,10 @@ static void f1_draw_text(int x, int y, const char *s, uint16_t c, int scale) {
         int rowbytes = (g->w + 7) / 8;
         const uint8_t *p = f->bits + g->off;
         for (int ty = 0; ty < f->h; ty++) {
+            const uint8_t *row = p + ty * rowbytes;
             for (int tx = 0; tx < g->w; tx++) {
-                uint8_t b = p[ty * rowbytes + tx / 8];
-                if (b & (0x80 >> (tx & 7))) gfx_pixel(cx + tx, y + ty, c);
+                if (row[tx >> 3] & (0x80 >> (tx & 7)))
+                    blit_logical_px(cx + tx, y + ty, c);
             }
         }
         cx += g->adv;
@@ -107,13 +178,29 @@ static inline void put_px(int x, int y, uint16_t c) {
 }
 
 void gfx_reset_view(void) {
-    s_dx = 0; s_dy = 0; s_scale = 1.0f;
+    s_dx = 0; s_dy = 0; s_scale = 1.0f; s_scale_43 = false;
     s_cx0 = 0; s_cy0 = 0; s_cx1 = LCD_W; s_cy1 = LCD_H;
 }
 void gfx_set_offset(int dx, int dy) { s_dx = dx; s_dy = dy; }
-void gfx_set_scale(float s) { s_scale = s > 0.01f ? s : 1.0f; }
-static inline int vx(int x) { return (int)lroundf((float)x * s_scale) + s_dx; }
-static inline int vy(int y) { return (int)lroundf((float)y * s_scale) + s_dy; }
+void gfx_set_scale(float s) {
+    s_scale = s > 0.01f ? s : 1.0f;
+    s_scale_43 = fabsf(s_scale - (4.0f / 3.0f)) < 1e-4f;
+}
+static inline int round_mul_43(int x) {
+    return x >= 0 ? (x * 8 + 3) / 6 : -(((-x) * 8 + 3) / 6);
+}
+static inline int ceil_mul_43(int x) {
+    return x >= 0 ? (x * 4 + 2) / 3 : -(((-x) * 4) / 3);
+}
+static inline int floor_mul_34(int v) {
+    return v >= 0 ? (v * 3) / 4 : -(((-v) * 3 + 3) / 4);
+}
+static inline int vx(int x) {
+    return (s_scale_43 ? round_mul_43(x) : (int)lroundf((float)x * s_scale)) + s_dx;
+}
+static inline int vy(int y) {
+    return (s_scale_43 ? round_mul_43(y) : (int)lroundf((float)y * s_scale)) + s_dy;
+}
 /* clip rect is specified in the active logical coordinate space */
 void gfx_set_clip(int x, int y, int w, int h) {
     int x0 = vx(x), y0 = vy(y), x1 = vx(x + w), y1 = vy(y + h);
@@ -148,7 +235,7 @@ static inline void flush_clear(void) {
     do_clear(s_clear_color);
 }
 
-#if defined(ROW_DEBUG)
+#if defined(ROW_DEBUG) && defined(GFX_DEBUG_WATCH)
 /* Bench-only: catch the fill that paints a full-panel block with a non-palette
  * colour (the stray band seen in the tour dumps). */
 static void gfx_dbg_watch(const char *fn, int x, int y, int w, int h, uint16_t c) {
@@ -165,10 +252,18 @@ static void gfx_dbg_watch(const char *fn, int x, int y, int w, int h, uint16_t c
  * contiguous, no skipped columns (unlike rounding each pixel independently),
  * so scaled bitmap fonts keep unbroken strokes. */
 static inline void blit_logical_px(int x, int y, uint16_t c) {
-    int x0 = (int)ceilf((float)x * s_scale) + s_dx;
-    int y0 = (int)ceilf((float)y * s_scale) + s_dy;
-    int x1 = (int)ceilf((float)(x + 1) * s_scale) + s_dx;
-    int y1 = (int)ceilf((float)(y + 1) * s_scale) + s_dy;
+    int x0, y0, x1, y1;
+    if (s_scale_43) {
+        x0 = ceil_mul_43(x) + s_dx;
+        y0 = ceil_mul_43(y) + s_dy;
+        x1 = ceil_mul_43(x + 1) + s_dx;
+        y1 = ceil_mul_43(y + 1) + s_dy;
+    } else {
+        x0 = (int)ceilf((float)x * s_scale) + s_dx;
+        y0 = (int)ceilf((float)y * s_scale) + s_dy;
+        x1 = (int)ceilf((float)(x + 1) * s_scale) + s_dx;
+        y1 = (int)ceilf((float)(y + 1) * s_scale) + s_dy;
+    }
     if (x1 <= x0) x1 = x0 + 1;
     if (y1 <= y0) y1 = y0 + 1;
     if (x0 < s_cx0) x0 = s_cx0;
@@ -176,15 +271,27 @@ static inline void blit_logical_px(int x, int y, uint16_t c) {
     if (x1 > s_cx1) x1 = s_cx1;
     if (y1 > s_cy1) y1 = s_cy1;
     if (x1 <= x0 || y1 <= y0) return;
+    int w = x1 - x0;
     for (int yy = y0; yy < y1; yy++) {
-        uint16_t *row = &s_fb[(size_t)yy * LCD_W];
-        for (int xx = x0; xx < x1; xx++) row[xx] = c;
+        uint16_t *row = &s_fb[(size_t)yy * LCD_W + x0];
+        if (w == 1) row[0] = c;
+        else if (w == 2) { row[0] = c; row[1] = c; }
+        else {
+            int xx = 0;
+            if ((uintptr_t)row & 2u) row[xx++] = c;
+            uint32_t v = (uint32_t)c | ((uint32_t)c << 16);
+            if ((((uintptr_t)(row + xx)) & 3u) == 0) {
+                uint32_t *wp = (uint32_t *)(row + xx);
+                while (xx + 1 < w) { *wp++ = v; xx += 2; }
+            }
+            while (xx < w) row[xx++] = c;
+        }
     }
 }
 
 void gfx_pixel(int x, int y, uint16_t c) {
     flush_clear();
-#if defined(ROW_DEBUG)
+#if defined(ROW_DEBUG) && defined(GFX_DEBUG_WATCH)
     if (c == 0xDFF7) {
         static int s_hits;
         if (s_hits++ < 8)
@@ -206,7 +313,7 @@ void gfx_blit_rect(int x, int y, const uint16_t *src, int sw, int sh, int stride
                    int dw, int dh) {
     if (!src || sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return;
     flush_clear();
-#if defined(ROW_DEBUG)
+#if defined(ROW_DEBUG) && defined(GFX_DEBUG_WATCH)
     if ((int64_t)sw * sh > 2000)
         ESP_LOGW("gfxwatch", "blit x=%d y=%d w=%d h=%d stride=%d src=%p c0=%04x caller=%p",
                  x, y, dw, dh, stride, (const void *)src, src[0],
@@ -261,7 +368,7 @@ void gfx_blit_indexed_rect(int x, int y, const uint8_t *idx, const uint16_t *pal
                            int sw, int sh, int stride, int dw, int dh) {
     if (!idx || !pal || sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return;
     flush_clear();
-#if defined(ROW_DEBUG)
+#if defined(ROW_DEBUG) && defined(GFX_DEBUG_WATCH)
     if ((int64_t)sw * sh > 2000)
         ESP_LOGW("gfxwatch", "blitidx x=%d y=%d w=%d h=%d stride=%d src=%p caller=%p",
                  x, y, dw, dh, stride, (const void *)idx, __builtin_return_address(0));
@@ -405,7 +512,7 @@ void gfx_disc(int cx, int cy, int r, uint16_t c) {
 }
 
 void gfx_poly_fill(const int *xs, const int *ys, int n, uint16_t c) {
-#if defined(ROW_DEBUG)
+#if defined(ROW_DEBUG) && defined(GFX_DEBUG_WATCH)
     if (n >= 3) {
         int minx = xs[0], maxx = xs[0], miny = ys[0], maxy = ys[0];
         for (int i = 1; i < n; i++) {
@@ -491,7 +598,53 @@ void gfx_text(int x, int y, const char *s, uint16_t c, int scale) {
     glyph_metrics(scale, &W, &H, &adv);
     int cx = x;
     bool fast = view_identity();
-    if (fast) flush_clear();
+    flush_clear();
+    if (s_scale_43) {
+        int string_y0 = ceil_mul_43(y) + s_dy;
+        int string_y1 = ceil_mul_43(y + H) + s_dy;
+        bool y_inside = (string_y0 >= s_cy0 && string_y1 <= s_cy1);
+        for (; *s; s++) {
+            char ch = up(*s);
+            if (ch == ' ') { cx += adv; continue; }
+            int idx = ch - 32;
+            if (idx < 0 || idx >= 96) { cx += adv; continue; }
+            const uint8_t *g = FONT5X7[idx];
+            int px0 = ceil_mul_43(cx) + s_dx;
+            int px1 = ceil_mul_43(cx + W) + s_dx;
+            if (px1 <= s_cx0 || px0 >= s_cx1 || string_y1 <= s_cy0 ||
+                string_y0 >= s_cy1) {
+                cx += adv;
+                continue;
+            }
+            bool inside = y_inside && px0 >= s_cx0 && px1 <= s_cx1;
+            for (int ty = 0; ty < H; ty++) {
+                uint8_t bits;
+                if (scale <= 0) bits = g[ty];
+                else if (scale == 1) bits = g[ty * 7 / H];
+                else bits = g[(ty / scale) > 6 ? 6 : (ty / scale)];
+                if (!bits) continue;
+                int y0 = ceil_mul_43(y + ty) + s_dy;
+                int y1 = ceil_mul_43(y + ty + 1) + s_dy;
+                for (int tx = 0; tx < W; tx++) {
+                    int col;
+                    if (scale <= 0) col = tx;
+                    else if (scale == 1) col = tx * 5 / W;
+                    else col = tx / scale;
+                    if (col > 4) col = 4;
+                    if (!(bits & (1 << (4 - col)))) continue;
+                    if (inside) {
+                        int x0 = ceil_mul_43(cx + tx) + s_dx;
+                        int x1 = ceil_mul_43(cx + tx + 1) + s_dx;
+                        fb_put_block(x0, x1, y0, y1, c);
+                    } else {
+                        blit_logical_px(cx + tx, y + ty, c);
+                    }
+                }
+            }
+            cx += adv;
+        }
+        return;
+    }
     for (; *s; s++) {
         char ch = up(*s);
         if (ch == ' ') { cx += adv; continue; }
@@ -517,14 +670,14 @@ void gfx_text(int x, int y, const char *s, uint16_t c, int scale) {
                 uint8_t bits = g[r];
                 if (!bits) continue;
                 for (int col = 0; col < 5; col++)
-                    if (bits & (1 << (4 - col))) gfx_pixel(cx + col, y + r, c);
+                    if (bits & (1 << (4 - col))) blit_logical_px(cx + col, y + r, c);
             }
         } else if (scale == 1) {
             for (int ty = 0; ty < H; ty++) {
                 uint8_t bits = g[ty * 7 / H];
                 if (!bits) continue;
                 for (int tx = 0; tx < W; tx++)
-                    if (bits & (1 << (4 - (tx * 5 / W)))) gfx_pixel(cx + tx, y + ty, c);
+                    if (bits & (1 << (4 - (tx * 5 / W)))) blit_logical_px(cx + tx, y + ty, c);
             }
         } else {
             for (int r = 0; r < 7; r++) {
@@ -548,6 +701,7 @@ static int ext_px(int v, int from, int to) {
 void gfx_text_ext(int x, int y, const char *s, uint16_t c, int scale, int extra_h) {
     scale = eff_font_scale(scale);
     if (extra_h < 0) extra_h = 0;
+    flush_clear();
     if (!s_in_i18n) {
         const char *tr = i18n_tr(s);
         if (tr != s || has_utf8(s)) {
@@ -577,7 +731,7 @@ void gfx_text_ext(int x, int y, const char *s, uint16_t c, int scale, int extra_
                     int sx = tx * g->w / gw;
                     if (sx >= g->w) sx = g->w - 1;
                     uint8_t b = p[sy * rowbytes + sx / 8];
-                    if (b & (0x80 >> (sx & 7))) gfx_pixel(cx + tx, y + ty, c);
+                    if (b & (0x80 >> (sx & 7))) blit_logical_px(cx + tx, y + ty, c);
                 }
             }
             cx += ga;
@@ -606,7 +760,7 @@ void gfx_text_ext(int x, int y, const char *s, uint16_t c, int scale, int extra_
             for (int tx = 0; tx < gw; tx++) {
                 int sx = tx * 5 / gw;
                 if (sx > 4) sx = 4;
-                if (bits & (1 << (4 - sx))) gfx_pixel(cx + tx, y + ty, c);
+                if (bits & (1 << (4 - sx))) blit_logical_px(cx + tx, y + ty, c);
             }
         }
         cx += adv;
@@ -721,7 +875,7 @@ static void draw_extra_glyph(int x, int y, int box, const uint8_t bits[32], uint
             int sx = px * 16 / box;
             int bit = sy * 16 + sx;
             if (bits[bit >> 3] & (0x80 >> (bit & 7)))
-                gfx_pixel_raw(x + px, y + py, c);
+                blit_logical_px(x + px, y + py, c);
         }
     }
 }
@@ -767,6 +921,7 @@ int gfx_text_i18n_w(const char *s, int scale) {
 
 void gfx_text_i18n(int x, int y, const char *s, uint16_t c, int scale) {
     scale = eff_font_scale(scale);
+    flush_clear();
     bool prev = s_in_i18n;
     s_in_i18n = true;
     int cx = x;
@@ -800,7 +955,7 @@ void gfx_text_i18n(int x, int y, const char *s, uint16_t c, int scale) {
             for (int px = 0; px < f.box; px++) {
                 int bit = py * f.box + px;
                 if (g[bit >> 3] & (0x80 >> (bit & 7)))
-                    gfx_pixel_raw(cx + px, y + py, c);
+                    blit_logical_px(cx + px, y + py, c);
             }
         cx += f.box;
     }

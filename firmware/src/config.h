@@ -18,15 +18,16 @@
 #define LCD_BL     14
 
 #define LCD_HOST    SPI2_HOST
-#if defined(LCD_PANEL_ST7796)
-/* 好钜润's ESP32 example runs this module at 20 MHz; 40 MHz doubles the flush
- * bandwidth and still keeps the adapter's flying leads happy. Drop back to
- * 20 MHz (or try 80 MHz) if the panel shows tearing or garbage. */
+/* ST7796 on the 6.0 board: SPI2 IO_MUX pins (MOSI 11 / SCLK 12) with DMA.
+ * Configurable at build time: -DLCD_PCLK_HZ=60000000 for fallback testing.
+ * 80 MHz is the preferred setting; 60 MHz is the conservative fallback if the
+ * flying-lead adapter shows tearing/garbage on a particular panel. */
 #ifndef LCD_PCLK_HZ
-#define LCD_PCLK_HZ (40 * 1000 * 1000)
-#endif
+#if defined(LCD_PANEL_ST7796)
+#define LCD_PCLK_HZ (80 * 1000 * 1000)
 #else
 #define LCD_PCLK_HZ (80 * 1000 * 1000)
+#endif
 #endif
 
 /* 1 = boot straight into a color/geometry test pattern instead of the UI */
@@ -69,6 +70,12 @@
 
 /* boot backlight level, 0..100 (0 = backlight off) */
 #define START_BRIGHTNESS 60
+
+/* Main-loop frame pacing target (Hz). 60 Hz with the fast LCD delta flush
+ * gives smoother scrolling; heavy pages naturally run below this cap. */
+#ifndef UI_FRAME_HZ
+#define UI_FRAME_HZ 60
+#endif
 
 /* WS2812 LED strip: DI on GPIO48 (6.0 LED_DI), first LED = leftmost. 14 LEDs. */
 #define LED_GPIO 48
