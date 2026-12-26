@@ -134,47 +134,33 @@ static uint16_t row_sub_color(bool on) {
     return theme_is_light() ? RGB565(0, 0, 0) : PAL.white;
 }
 
-/* Home menu 5-item order: 0 SPORTS, 1 NAVIGATION, 2 MEDIA, 3 RACING, 4 SETTINGS.
- * The old logo arrays keep their artwork order: [0]=race flag, [1]=nav,
- * [2]=media, [3]=set. */
-static int home_logo_slot(int idx) {
-    switch (idx) {
-    case 1: return 1;   /* NAVIGATION */
-    case 2: return 2;   /* MEDIA */
-    case 3: return 0;   /* RACING */
-    case 4: return 3;   /* SETTINGS */
-    default: return -1;
-    }
-}
-
+/* Home menu order: 0 SPORTS, 1 NAVIGATION, 2 MEDIA, 3 SETTINGS.
+ * HOME_LOGOS/F1_HOME_LOGOS: [0]=race flag (used by Sports RACING),
+ * [1]=nav, [2]=media, [3]=set. */
 /* 主页/菜单图标统一在这里绘制：数据只在本编译单元出现一次，
  * 避免 home_logos.h / f1_home_logos.h / sport_logos.h 被多个 .c 重复包含。
  * 保持原像素/矢量图稿，按目标逻辑尺寸最近邻缩放（480x320 再整体放大）。 */
 void row_ui_draw_home_icon_rect(int x, int y, int idx, int dw, int dh) {
-    if (idx < 0 || idx > 4) return;
+    if (idx < 0 || idx > 3) return;
     if (idx == 0) { draw_sport_icon_rect(x, y, 0, dw, dh); return; }
-    int slot = home_logo_slot(idx);
-    if (slot < 0) return;
     if (f1_ui()) {
-        const f1_logo_t *l = &F1_HOME_LOGOS[slot];
+        const f1_logo_t *l = &F1_HOME_LOGOS[idx];
         gfx_blit_indexed_rect(x, y, l->idx, l->pal,
                               F1_LOGO_SIZE, F1_LOGO_SIZE, F1_LOGO_SIZE, dw, dh);
     } else {
-        const home_logo_t *l = &HOME_LOGOS[slot];
+        const home_logo_t *l = &HOME_LOGOS[idx];
         gfx_blit_indexed_rect(x, y, l->idx, l->pal, 64, 64, 64, dw, dh);
     }
 }
 
 void row_ui_draw_home_icon(int x, int y, int idx) {
-    if (idx < 0 || idx > 4) return;
+    if (idx < 0 || idx > 3) return;
     if (idx == 0) { draw_sport_icon(x, y, 0); return; }
-    int slot = home_logo_slot(idx);
-    if (slot < 0) return;
     if (f1_ui()) {
-        const f1_logo_t *l = &F1_HOME_LOGOS[slot];
+        const f1_logo_t *l = &F1_HOME_LOGOS[idx];
         gfx_blit_indexed(x, y, l->idx, l->pal, F1_LOGO_SIZE, F1_LOGO_SIZE, F1_LOGO_SIZE);
     } else {
-        const home_logo_t *l = &HOME_LOGOS[slot];
+        const home_logo_t *l = &HOME_LOGOS[idx];
         gfx_blit_indexed(x, y, l->idx, l->pal, 64, 64, 64);
     }
 }
@@ -217,7 +203,7 @@ static void draw_racing_icon(int x, int y) {
 }
 
 /* ================= Sports 菜单 ================= */
-/* RACING moved to the home menu; Sports keeps a single ROWING card. */
+/* Two enlarged cards: ROWING (training/records) + RACING (race menu). */
 static void render_sports_menu(void) {
     gfx_fill(0, 0, CW, CH, PAL.stage);
     if (f1_ui()) {
@@ -226,33 +212,42 @@ static void render_sports_menu(void) {
     } else {
         title_c("SPORTS", 6);
     }
-    const uint16_t acc = RGB565(0x27, 0xf4, 0xd2);
-    const int margin = 14;
+    static const char *items[2] = {"ROWING", "RACING"};
+    static const char *subs[2] = {"TRAINING / RECORDS", "RACE / LOG / TRACKS"};
+    static const uint16_t acc[2] = {RGB565(0x27, 0xf4, 0xd2), RGB565(0xe1, 0x06, 0x00)};
+    const int margin = 14, gap = 6;
     const int top = f1_ui() ? 34 : 30;
     const int bottom = HINT_Y - 2;
-    const int h = bottom - top;
+    const int h = (bottom - top - gap) / 2;
     const int w = CW - margin * 2;
-    const int x = margin, y = top;
-    const int ph = h;
-    int isz = ph - 34;
-    if (isz < 40) isz = 40;
-    if (isz > 104) isz = 104;
-    int tx = x + 14 + isz + 18;
-    int ny = y + ph / 2 - 22;
-    if (f1_ui()) {
-        f1_panel(x, y, w, ph, true, acc);
-        draw_sport_icon_rect(x + 14, y + (ph - isz) / 2, 1, isz, isz);
-        gfx_text(tx, ny, "ROWING", PAL.white, 3);
-        gfx_text(tx, ny + 30, "TRAINING / RECORDS", row_sub_color(true), 1);
-    } else {
-        panel_box(x, y, w, ph, true);
-        gfx_fill(x + 3, y + 3, 4, ph - 6, PAL.cyan);
-        gfx_fill(x + 3, y + 3, w - 6, 3, PAL.cyan);
-        draw_sport_icon_rect(x + 14, y + (ph - isz) / 2, 1, isz, isz);
-        gfx_text(tx, ny, "ROWING", PAL.cyan, 3);
-        gfx_text(tx, ny + 30, "TRAINING / RECORDS", row_sub_color(true), 1);
+    for (int i = 0; i < 2; i++) {
+        int x = margin, y = top + i * (h + gap);
+        int ph = h;
+        bool on = (g.sel == i);
+        int isz = ph - 20;
+        if (isz < 40) isz = 40;
+        if (isz > 80) isz = 80;
+        int tx = x + 14 + isz + 18;
+        int ny = y + (ph - 46) / 2;
+        if (f1_ui()) {
+            f1_panel(x, y, w, ph, on, acc[i]);
+            if (i == 0) draw_sport_icon_rect(x + 14, y + (ph - isz) / 2, 1, isz, isz);
+            else draw_racing_icon_rect(x + 14, y + (ph - isz) / 2, isz, isz);
+            gfx_text(tx, ny, items[i], on ? PAL.white : PAL.text, 3);
+            gfx_text(tx, ny + 33, subs[i], row_sub_color(on), 1);
+        } else {
+            panel_box(x, y, w, ph, on);
+            if (on) {
+                gfx_fill(x + 3, y + 3, 4, ph - 6, PAL.cyan);
+                gfx_fill(x + 3, y + 3, w - 6, 3, PAL.cyan);
+            }
+            if (i == 0) draw_sport_icon_rect(x + 14, y + (ph - isz) / 2, 1, isz, isz);
+            else draw_racing_icon_rect(x + 14, y + (ph - isz) / 2, isz, isz);
+            gfx_text(tx, ny, items[i], on ? PAL.cyan : PAL.white, 3);
+            gfx_text(tx, ny + 33, subs[i], row_sub_color(on), 1);
+        }
     }
-    hint_c("PUSH OPEN - BACK", HINT_Y);
+    hint_c("ROTATE SELECT - PUSH OPEN - BACK", HINT_Y);
 }
 
 /* ================= 赛艇菜单 ================= */
@@ -1232,11 +1227,13 @@ bool row_ui_handle(const event_t *ev) {
     int d = nav_dir(ev), lr = lr_dir(ev);
     switch (g.cur) {
     case SC_SPORTS_MENU:
-        g.sel = 0;
-        if (ev->type != EV_PRESS) return true;
-        if (ev->button == BTN_PUSH || ev->button == BTN_OK)
-            app_go(SC_ROWING_MENU, 1);
-        else if (ev->button == BTN_BACK) app_back();
+        if (ev->type != EV_PRESS && !d && !lr) return true;
+        if (d) { g.sel = (g.sel + d + 2) % 2; return true; }
+        if (lr) { g.sel = (g.sel + lr + 2) % 2; return true; }
+        if (ev->button == BTN_PUSH || ev->button == BTN_OK) {
+            if (g.sel == 0) app_go(SC_ROWING_MENU, 1);
+            else app_go(SC_RACE_MENU, 1);
+        } else if (ev->button == BTN_BACK) app_back();
         return true;
 
     case SC_ROWING_MENU:

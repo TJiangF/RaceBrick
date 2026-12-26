@@ -291,7 +291,7 @@ static void f1_icon(int kind, int x, int y, uint16_t accent) {
 }
 
 static int home_index_clamped(void) {
-    if (g.homeIndex < 0 || g.homeIndex >= 5) {
+    if (g.homeIndex < 0 || g.homeIndex >= 4) {
         g.homeIndex = 0;
     }
     return g.homeIndex;
@@ -299,7 +299,7 @@ static int home_index_clamped(void) {
 
 static int home_cache_key(void) {
     int idx = g.homeIndex;
-    if (idx < 0 || idx >= 5) idx = 0;
+    if (idx < 0 || idx >= 4) idx = 0;
     return (idx & 7) | ((g.ui_style & 1) << 3) |
            ((g.theme_light & 1) << 4) | ((g.set_lang & 1) << 5);
 }
@@ -316,15 +316,15 @@ static void render_home_f1(void) {
     int brand_w = gfx_text_w("RACEBRICK", 2);
     f1_checker(8 + brand_w + 10, 8, 20, 12, 4, PAL.white, PAL.stage);
 
-    static const char *items[5] = {"SPORTS", "NAVIGATION", "MEDIA", "RACING", "SETTINGS"};
-    static const char *nums[5] = {"01", "02", "03", "04", "05"};
-    static const uint16_t accents[5] = {HOMEF1_RED, HOMEF1_TEAL, HOMEF1_ORANGE,
-                                        HOMEF1_RED, HOMEF1_SILVER};
+    static const char *items[4] = {"SPORTS", "NAVIGATION", "MEDIA", "SETTINGS"};
+    static const char *nums[4] = {"01", "02", "03", "04"};
+    static const uint16_t accents[4] = {HOMEF1_RED, HOMEF1_TEAL,
+                                        HOMEF1_ORANGE, HOMEF1_SILVER};
     int sel = home_index_clamped();
     const int margin = 8, gap = 2;
     const int top = 27, bottom = CH - 6;
-    const int h = (bottom - top - gap * 4) / 5;
-    for (int i = 0; i < 5; i++) {
+    const int h = (bottom - top - gap * 3) / 4;
+    for (int i = 0; i < 4; i++) {
         int y = top + i * (h + gap);
         bool on = i == sel;
         f1_panel(margin, y, CW - margin * 2, h, on, accents[i]);
@@ -346,13 +346,13 @@ static void render_home_draw(void) {
     gfx_fill(10, 20, 102, 3, PAL.cyan);
     gfx_fill(114, 20, 18, 3, PAL.dim);
 
-    static const char *items[5] = {"SPORTS", "NAVIGATION", "MEDIA", "RACING", "SETTINGS"};
-    static const char *nums[5] = {"01", "02", "03", "04", "05"};
+    static const char *items[4] = {"SPORTS", "NAVIGATION", "MEDIA", "SETTINGS"};
+    static const char *nums[4] = {"01", "02", "03", "04"};
     int sel = home_index_clamped();
     const int margin = 8, gap = 2;
     const int top = 27, bottom = CH - 1;
-    const int h = (bottom - top - gap * 4) / 5;
-    for (int i = 0; i < 5; i++) {
+    const int h = (bottom - top - gap * 3) / 4;
+    for (int i = 0; i < 4; i++) {
         int y = top + i * (h + gap);
         bool on = i == sel;
         panel_box(margin + 6, y, CW - (margin + 6) * 2, h, on, false);
@@ -1016,7 +1016,7 @@ static void track_grid_move(int *idx, int n, int d, int lr) {
     *idx = ((*idx + step) % n + n) % n;
 }
 
-/* Tracks / Track Edit: 3 large cards per page spanning the full logical
+/* Tracks / Track Edit: 2 very large cards per page spanning the full logical
  * height (rotary encoder moves across pages; all tracks stay reachable). */
 static void render_track_grid(const char *title, int sel, bool edit_mode,
                               const char *right_info) {
@@ -1030,15 +1030,15 @@ static void render_track_grid(const char *title, int sel, bool edit_mode,
     }
     if (sel < 0) sel = 0;
     if (sel >= g.ntracks) sel = g.ntracks - 1;
-    const int K = 3;
+    const int K = 2;
     int start, end;
     windowed(g.ntracks, sel, K, &start, &end);
     const int top = 22;
-    const int bottom = CH - 12;
+    const int bottom = CH - 18;
     const int gap = 4;
     const int stride = (bottom - top) / K;
     const int ph = stride - gap;
-    const int iw = (CW > 330) ? 132 : 124;
+    const int iw = (CW > 330) ? 168 : 144;
     const int ih = ph - 6;
     for (int i = start; i < end; i++) {
         track_t *t = &g.tracks[i];
@@ -1049,12 +1049,14 @@ static void render_track_grid(const char *title, int sel, bool edit_mode,
         int ix = 10, iy = y + (ph - ih) / 2;
         map_draw_thumb(ix, iy, iw, ih, t, on ? PAL.yellow : PAL.curtrace);
         int tx = ix + iw + 10;
-        int ty = y + (ph - 29) / 2;
+        int ty = y + 16;
         gfx_text(tx, ty, t->name, on ? PAL.white : PAL.text, 2);
         char line[48];
-        snprintf(line, sizeof line, "%s  %.0fm%s", t->geo ? "GPS" : "LOCAL",
-                 (double)t->lengthM, t->reverse ? "  CCW" : "");
-        gfx_text(tx, ty + 18, line, on ? PAL.text : PAL.dim, 1);
+        snprintf(line, sizeof line, "%s %.0fm", t->geo ? "GPS" : "LOCAL",
+                 (double)t->lengthM);
+        gfx_text(tx, ty + 24, line, on ? PAL.text : PAL.dim, 2);
+        gfx_text(tx, ty + 46, t->reverse ? "CCW" : "CW",
+                 on ? PAL.text : PAL.dim, 2);
         if (on) gfx_text_right(CW - 14, y + (ph - 11) / 2, ">", PAL.cyan, 1);
     }
     /* Compact bottom strip: dim hints on the left, page + scroll marks right.
@@ -3743,7 +3745,7 @@ void screens_enter(scid_t id) {
     nav_set_active(false);
     switch (id) {
     case SC_HOME:
-        if (g.homeIndex < 0 || g.homeIndex >= 5) g.homeIndex = 0;
+        if (g.homeIndex < 0 || g.homeIndex >= 4) g.homeIndex = 0;
         break;
     case SC_IMU_CALIB:
         g.imu_phase = 0; g.imu_ns = 0; g.imu_progress = 0; g.imu_stable = false;
@@ -4412,16 +4414,15 @@ void screens_handle(const event_t *ev) {
     switch (g.cur) {
     case SC_HOME:
         if (ev->type != EV_PRESS) return;
-        if (g.homeIndex < 0 || g.homeIndex >= 5) g.homeIndex = 0;
+        if (g.homeIndex < 0 || g.homeIndex >= 4) g.homeIndex = 0;
         if (ev->button == BTN_UP || ev->button == BTN_LEFT) {
-            g.homeIndex = (g.homeIndex + 4) % 5;
+            g.homeIndex = (g.homeIndex + 3) % 4;
         } else if (ev->button == BTN_DOWN || ev->button == BTN_RIGHT) {
-            g.homeIndex = (g.homeIndex + 1) % 5;
+            g.homeIndex = (g.homeIndex + 1) % 4;
         } else if (ev->button == BTN_PUSH || ev->button == BTN_OK) {
             if (g.homeIndex == 0) app_go(SC_SPORTS_MENU, 1);
             else if (g.homeIndex == 1) app_go(SC_NAV_MENU, 1);
             else if (g.homeIndex == 2) { app_go(SC_MEDIA, 1); g.entered = true; }
-            else if (g.homeIndex == 3) app_go(SC_RACE_MENU, 1);
             else { app_go(SC_SETTINGS, 1); g.entered = true; }
         }
         break;

@@ -198,11 +198,11 @@ void app_back(void) {
 }
 
 void app_go_home_to(int idx) {
-    /* Home is a single-column 5-item list
-     * (SPORTS / NAVIGATION / MEDIA / RACING / SETTINGS).
+    /* Home is a single-column 4-item list
+     * (SPORTS / NAVIGATION / MEDIA / SETTINGS); RACING lives in Sports.
      * Returning to the navigation root selects item `idx` and clears the
      * back stack so no finished workflow stays underneath it. */
-    g.homeIndex = (idx >= 0 && idx < 5) ? idx : 0;
+    g.homeIndex = (idx >= 0 && idx < 4) ? idx : 0;
     app_go(SC_HOME, 1);
     g.back_n = 0;
 }
