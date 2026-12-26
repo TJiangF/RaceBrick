@@ -201,11 +201,25 @@ pio device monitor -p /dev/cu.usbmodem* -b 115200         # USB 控制台日志�
 - 池满：不自动覆盖、不删除当前录制；停止录制并保存已录部分，UI 提示 `STORAGE FULL` 并弹确认框让用户删除最旧已完成记录（`race_store_delete_oldest` / `row_store_delete_oldest`），清理索引后重试/恢复 pending（`race_store_recover_pending` / `row_store_recover_pending`）。
 
 ### 设备 HTTP API（兼容 Android/云同步）
-- `/api/status`、`/api/tracks`、`/api/track`（GET/POST/DELETE）、`/api/track/import`（POST 二进制 480×2 float 点 + 可选 sections，写入新赛道区）、`/api/track/image`。
+- `/api/status`、`/api/tracks`、`/api/track`（GET/POST/DELETE）、`/api/track/import`（POST 二进制点列 + 可选 sections：`npts=360|480`，默认 480；`id=-1` 或不带 `id` 自动选首个空闲槽并按 UUID 幂等；保留 UUID/revision/版本/geo/start/sections）、`/api/track/image`。
 - `/api/sessions`、`/api/session`（GET/DELETE）、`/api/session/lap`（DELETE）、`/api/session/laps`、`/api/session/file`、`/api/session/chunk`、`/api/session/traces`。
 - `/api/logs`、`/api/log`、`/api/log/rename`、`/api/v2/manifest`、`/api/perf/records`、`/api/perf/rename`。
 - 响应缓冲区扩展到 64 KiB PSRAM；`/api/logs` 等 lap_times 不再受 64 圈限制。`cloud_sync.c` 已适配新 raw/lap API，直连云端保持退役（410）。
-- 后续旧数据回迁预留：`POST /api/track/import` 已可用；session 旧数据导入建议接口/字段见任务卡汇报（未在本卡实现）。
+
+### 旧数据回迁导入接口（admin 赛道 / raw session / legacy log）
+- **赛道**：继续用 `POST /api/track/import`；`npts=360|480`（360 点按与旧格式一致的方式重采样到 480 点），`id=-1` 自动分配空闲槽，按 `uuid` 幂等（已存在同 UUID 返回 `exists:1`，不会重复建槽）。
+- **Session**：`POST /api/session/import?session_uuid=...&track_uuid=...&track_revision_id=...&track_version=...&track_name=...&start_epoch=...&duration_ms=...&content_hash=<64hex>&lap_times=...`，请求体为原始 `Format,3` CSV 文本（最大 2 MiB，PSRAM 缓冲）。固件解析 `timestamp,fragment_id,lap_number,elapsed_time,latitude,longitude,speed,gps_accuracy_m,satellites,fix_type` 行，转换为 24B v3 样本 + 可变 lap 表（CSV 样本数与圈时间；未传 `lap_times` 时按每圈首末 `elapsed_time` 推导），经内部 `staging` 暂存后原子提交到外置 raw racing v4 池。`session_uuid` + `content_hash` 幂等；同 UUID 不同 hash 返回 409；池满返回 507 `storage_full`；录制中返回 409 `race_active`；源 hash 保存在 header `source_hash[32]` 并在 `/api/sessions`、`/api/session`、`/api/logs` 派生项中可查询；`/api/sessions`、`/api/session/file`、`/api/session/chunk`、`/api/session/laps`、`/api/session/traces` 全部可读回。
+- **Legacy race log**：`POST /api/log/import?index=...&hash=<64hex>&track_name=...&date=...&mode=...&duration=...&laps=...&best=...&best_index=...&has_best=...&vehicle=...&lap_times=...&npts=...`，请求体为 `npts` 个归一化 `(x,y)` float32 点（最多 160 点）。以 summary-only 形式持久化到赛车区 summary 尾部 64 KiB（4K SB + 30×2K 槽），不伪造 GPS 样本；`/api/logs`、`/api/log?id=`、History 列表/详情均可读（`legacy:1` 标记，`/api/log?id=` 返回保存的 trace；无 raw 时 UI 提示 ONLY BEST TRACE）。按 `hash` 幂等。
+- **迁移脚本**：`tools/migrate_admin_to_device.py`（仅 Python 标准库）：
+  ```bash
+  # 离线 snapshot（不提交，不入库）
+  python3 tools/migrate_admin_to_device.py --snapshot-json /tmp/admin_snapshot_32D0A8.json \
+      --device http://192.168.5.26 --prune-extra-tracks
+  # 线上拉取（凭据走参数或环境变量，不打印/不落盘）
+  RACEBRICK_PORTAL_USER=... RACEBRICK_PORTAL_PASSWORD=... \
+      python3 tools/migrate_admin_to_device.py --device http://192.168.5.26
+  ```
+  脚本默认校验设备 UID `esp32s3-774ED0`，只通过当前 Mac 的局域网访问设备（不切 WiFi/不连设备 AP），依次导入 tracks/sessions/legacy logs，可重复运行（已存在跳过/`exists:1`）并校验 `/api/tracks`、`/api/sessions`、`/api/session?id=`、抽样 `/api/session/file`、`/api/logs`、`/api/log?id=`。`--verify-only` 仅校验。
 
 ### dbgcon 存储测试命令（`-st7796-dbg` / `-debug`）
 - `storinfo`（内部/外置/staging/各池容量与 pending）、`rawwalk`（raw 目录与 active header）、`storwipe`（重置外置布局与 staging）。

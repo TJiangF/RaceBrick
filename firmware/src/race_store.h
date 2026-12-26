@@ -51,6 +51,7 @@ typedef struct {
     uint32_t hash;          /* legacy field kept for structure compatibility */
     uint32_t hash2;
     uint8_t  data_hash[32];
+    uint8_t  source_hash[32]; /* imported source hash (admin/cloud content_hash), 0 = none */
 } race_hdr_t;
 
 _Static_assert(sizeof(race_hdr_t) <= RACE_HDR_SIZE, "race header too large");
@@ -119,6 +120,9 @@ bool race_store_has_pending(void);
 bool race_store_info(int slot, race_hdr_t *out);
 bool race_store_read_sample(int slot, int index, race_sample_t *out);
 bool race_store_read_sample_v2(int slot, int index, race_sample_v2_t *out);
+/* Bulk contiguous read (avoids per-sample SD transactions on long sessions). */
+uint32_t race_store_read_samples(int slot, uint32_t start, uint32_t count,
+                                 race_sample_v2_t *out);
 uint32_t race_store_lap_count(const race_hdr_t *h);
 void race_store_set_vehicle(const rb_uuid_t *session_id, int vehicle_code);
 void race_store_set_active_vehicle(int vehicle_code);
@@ -133,3 +137,25 @@ bool race_store_delete_lap(int slot, int lap);
 bool race_store_recover_pending(void);
 void race_store_set_test_chunk_limit(uint32_t bytes);
 void race_store_set_test_pool_limit(uint32_t bytes);
+
+/* ---- legacy data migration import (session CSV -> raw racing v4) ---- */
+typedef enum {
+    RACE_IMPORT_OK = 0,
+    RACE_IMPORT_EXISTS,
+    RACE_IMPORT_CONFLICT,
+    RACE_IMPORT_FULL,
+    RACE_IMPORT_BUSY,
+    RACE_IMPORT_INVALID,
+    RACE_IMPORT_IO,
+} race_import_result_t;
+
+/* Look up a raw session by its stable session UUID. */
+bool race_store_find_session(const rb_uuid_t *session_id, int *out_slot, race_hdr_t *out_hdr);
+/* Stage samples via the internal staging partition, then atomically commit a
+ * complete raw v4 record (header + sample stream + lap table + index). */
+race_import_result_t race_store_import_session(const race_hdr_t *tpl,
+                                               const race_sample_v2_t *samples,
+                                               uint32_t sample_count,
+                                               const race_lap_t *laps,
+                                               uint32_t lap_count,
+                                               int *out_slot);

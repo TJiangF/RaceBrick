@@ -83,6 +83,7 @@ static void cmd_help(void) {
            "      row | store | recdump <idx> | heap | sys | imu | shot | theme <0|1> | perfake [n]\n"
            "      tour [dwell_ms] | bench <screen> [ms] | benchscroll <screen> [ms] | benchall [ms] | perf | fake [laps]\n"
       "      wifi [status] | wifi [set] <ssid> <pass> | wifi off | wifi forget <ssid> | lcdbench [n]\n"
+      "      reboot\n"
            "      laplog | savelog | logdump | logdel <idx>\n"
            "      sdretry | sdprobe | nandprobe | sdtest | beep [hz] [ms] | song | voice [gain] | amp | mute <0|1>\n"
            "      mic [samples] | rfsw [0|1] | ml307 [at_cmd]\n"
@@ -777,6 +778,12 @@ static void dispatch(char *cmd) {
         return;
     }
     if (!strcmp(cmd, "row")) { cmd_row(); return; }
+    if (!strcmp(cmd, "reboot")) {
+        printf("rebooting...\n");
+        vTaskDelay(pdMS_TO_TICKS(120));
+        esp_restart();
+        return;
+    }
     if (!strcmp(cmd, "store")) { cmd_store(); return; }
     if (!strcmp(cmd, "heap")) { cmd_heap(); return; }
     if (!strcmp(cmd, "shot")) {

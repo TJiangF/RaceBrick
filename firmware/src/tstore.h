@@ -21,3 +21,5 @@ bool tstore_commit(int *slot_io, track_t *t); /* create a new revision */
 int  tstore_head_slots(int *out, int cap);    /* current track heads only */
 bool tstore_delete(int slot);
 bool tstore_using_ext(void);
+/* Find the current head slot (and optionally its track) for a track UUID. */
+int  tstore_find_slot_by_uuid(const rb_uuid_t *id, track_t *out);

@@ -495,6 +495,25 @@ bool race_store_read_sample(int slot, int index, race_sample_t *out) {
     return true;
 }
 
+uint32_t race_store_read_samples(int slot, uint32_t start, uint32_t count,
+                                 race_sample_v2_t *out) {
+    if (!out || !count || !raw_init() || slot < 0 || slot >= (int)s_sb.count)
+        return 0;
+    lock();
+    race_hdr_t h;
+    if (!hdr_cached(slot, &h) || start >= h.sample_count) { unlock(); return 0; }
+    uint32_t n = h.sample_count - start;
+    if (n > count) n = count;
+    if (!ext_flash_read(s_idx[slot].off + h.samples_off +
+                        start * RACE_SAMPLE_V3_SIZE,
+                        out, (int)(n * RACE_SAMPLE_V3_SIZE))) {
+        unlock();
+        return 0;
+    }
+    unlock();
+    return n;
+}
+
 /* ---------------- staging chunk/finalize helpers ---------------- */
 
 static bool lap_ram_ensure(int lap) {
@@ -1081,6 +1100,171 @@ bool race_store_delete_lap(int slot, int lap) {
     s_hdr_cache_slot = -1;
     unlock();
     return ok;
+}
+
+/* ---------------- migration import (CSV -> raw racing v4) ---------------- */
+static bool bytes_all_zero(const uint8_t *p, int n) {
+    for (int i = 0; i < n; i++) if (p[i]) return false;
+    return true;
+}
+
+bool race_store_find_session(const rb_uuid_t *session_id, int *out_slot, race_hdr_t *out_hdr) {
+    if (!session_id || rb_uuid_is_zero(session_id) || !raw_init()) return false;
+    lock();
+    bool found = false;
+    for (int i = 0; i < (int)s_sb.count; i++) {
+        race_hdr_t h;
+        if (!read_hdr_at(s_idx[i].off, &h) || h.valid != 1) continue;
+        if (!rb_uuid_equal(&h.session_id, session_id)) continue;
+        if (out_slot) *out_slot = i;
+        if (out_hdr) *out_hdr = h;
+        found = true;
+        break;
+    }
+    unlock();
+    return found;
+}
+
+race_import_result_t race_store_import_session(const race_hdr_t *tpl,
+                                               const race_sample_v2_t *samples,
+                                               uint32_t sample_count,
+                                               const race_lap_t *laps,
+                                               uint32_t lap_count,
+                                               int *out_slot) {
+    if (!tpl || !samples || sample_count == 0 || (lap_count && !laps))
+        return RACE_IMPORT_INVALID;
+    if (!raw_init()) return RACE_IMPORT_IO;
+    lock();
+    race_import_result_t res = RACE_IMPORT_IO;
+    uint32_t rec_off = 0;
+    uint32_t reserved_blocks = 0;
+    uint32_t b = 0;
+    bool blocks_alloc = false;
+    bool staged = false;
+    uint8_t *buf = NULL;
+
+    /* idempotency: same session UUID already stored? */
+    for (int i = 0; i < (int)s_sb.count; i++) {
+        race_hdr_t h;
+        if (!read_hdr_at(s_idx[i].off, &h) || h.valid != 1) continue;
+        if (!rb_uuid_equal(&h.session_id, &tpl->session_id)) continue;
+        bool same = (memcmp(h.source_hash, tpl->source_hash, 32) == 0);
+        bool both_none = bytes_all_zero(h.source_hash, 32) &&
+                         bytes_all_zero(tpl->source_hash, 32);
+        if (same || both_none) {
+            if (out_slot) *out_slot = i;
+            res = RACE_IMPORT_EXISTS;
+        } else {
+            if (out_slot) *out_slot = i;
+            res = RACE_IMPORT_CONFLICT;
+        }
+        goto done;
+    }
+
+    if (s_active || s_pending || s_sb.active_off) { res = RACE_IMPORT_BUSY; goto done; }
+    if (!staging_init()) { res = RACE_IMPORT_IO; goto done; }
+    {
+        uint8_t pool = 0; uint16_t st = 0;
+        if (!staging_state(&pool, &st, NULL) || st != STG_STATE_EMPTY) {
+            res = RACE_IMPORT_BUSY; goto done;
+        }
+    }
+    {
+        uint64_t sample_bytes64 = (uint64_t)sample_count * RACE_SAMPLE_V3_SIZE;
+        uint64_t lap_bytes64 = (uint64_t)lap_count * sizeof(race_lap_t);
+        if (sample_bytes64 > 0x00FFFFFFu || lap_bytes64 > 0x00FFFFFFu) {
+            res = RACE_IMPORT_INVALID; goto done;
+        }
+        uint32_t sample_bytes = (uint32_t)sample_bytes64;
+        uint32_t lap_bytes = (uint32_t)lap_bytes64;
+        uint64_t raw_span = (uint64_t)RACE_HDR_SIZE + sample_bytes + lap_bytes;
+        uint32_t span = align4k((uint32_t)raw_span);
+        if (span < raw_span || span < RACE_HDR_SIZE + sample_bytes + lap_bytes) {
+            res = RACE_IMPORT_INVALID; goto done;
+        }
+        uint32_t need_blocks = span / RAW_BLOCK;
+        if (span > s_free_blocks * RAW_BLOCK) { res = RACE_IMPORT_FULL; goto done; }
+        if (sample_bytes + 4096u > staging_capacity()) { res = RACE_IMPORT_FULL; goto done; }
+
+        race_hdr_t h = *tpl;
+        h.magic = RACE_MAGIC;
+        h.ver = 4;
+        h.valid = 2;
+        h.samples_off = RACE_HDR_SIZE;
+        h.sample_size = RACE_SAMPLE_V3_SIZE;
+        h.sample_count = sample_count;
+        h.lap_count = lap_count;
+        h.lap_tbl_bytes = lap_bytes;
+        h.lap_tbl_off = RACE_HDR_SIZE + sample_bytes;
+        h.record_span = span;
+        if (!h.sample_rate_hz && h.duration_ms)
+            h.sample_rate_hz = (uint16_t)(((uint64_t)sample_count * 1000u) / h.duration_ms);
+        if (!h.end_epoch)
+            h.end_epoch = h.start_epoch + h.duration_ms / 1000u;
+
+        if (!staging_begin(STG_POOL_RACE, &h, sizeof(h))) { res = RACE_IMPORT_IO; goto done; }
+        staged = true;
+        if (!staging_append(samples, sample_bytes) || !staging_finish()) {
+            res = RACE_IMPORT_IO; goto done;
+        }
+        if (!alloc_first_fit(need_blocks, &b)) { res = RACE_IMPORT_FULL; goto done; }
+        blocks_alloc = true;
+        rec_off = blk_to_off(b);
+        reserved_blocks = need_blocks;
+        if (!write_hdr_at(rec_off, &h)) { res = RACE_IMPORT_IO; goto done; }
+
+        buf = (uint8_t *)heap_caps_malloc(RAW_BLOCK, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!buf) { res = RACE_IMPORT_IO; goto done; }
+        bool ok = true;
+        for (uint32_t off = 0; off < sample_bytes && ok; ) {
+            uint32_t chunk = sample_bytes - off;
+            if (chunk > RAW_BLOCK) chunk = RAW_BLOCK;
+            ok = staging_read(off, buf, chunk) &&
+                 ext_flash_write(rec_off + RACE_HDR_SIZE + off, buf, (int)chunk);
+            off += chunk;
+        }
+        if (ok) ok = ext_flash_flush();
+        if (ok && lap_bytes) {
+            ok = ext_flash_write(rec_off + RACE_HDR_SIZE + sample_bytes, laps, (int)lap_bytes) &&
+                 ext_flash_flush();
+        }
+        if (!ok) { res = RACE_IMPORT_IO; goto done; }
+
+        h.valid = 1;
+        uint8_t dh[32];
+        if (!hash_header_and_samples(&h, rec_off, sample_bytes, 0, dh)) {
+            res = RACE_IMPORT_IO; goto done;
+        }
+        memcpy(h.data_hash, dh, 32);
+        if (!write_hdr_at(rec_off, &h)) { res = RACE_IMPORT_IO; goto done; }
+        if (!idx_append(rec_off, span, h.start_epoch)) { res = RACE_IMPORT_FULL; goto done; }
+        s_sb.active_off = 0; s_sb.active_blocks = 0; s_sb.active_bytes = 0; s_sb.active_samples = 0;
+        s_sb.used_blocks = RAW_BLOCKS - s_free_blocks;
+        bool commit = idx_persist_all() && sb_write();
+        if (!commit) { res = RACE_IMPORT_IO; goto done; }
+        if (out_slot) *out_slot = (int)s_sb.count - 1;
+        s_hdr_cache_slot = -1;
+        ESP_LOGI(TAG, "import raw session samples=%u laps=%u span=%u off=0x%06X",
+                 (unsigned)sample_count, (unsigned)lap_count, (unsigned)span,
+                 (unsigned)rec_off);
+        res = RACE_IMPORT_OK;
+    }
+
+done:
+    if (res != RACE_IMPORT_OK) {
+        if (blocks_alloc && rec_off) {
+            uint32_t ob = 0;
+            if (off_to_blk(rec_off, &ob)) free_run(ob, reserved_blocks);
+            s_sb.used_blocks = RAW_BLOCKS - s_free_blocks;
+        }
+        if (staged) staging_clear();
+        s_hdr_cache_slot = -1;
+    } else if (staged) {
+        staging_clear();
+    }
+    if (buf) free(buf);
+    unlock();
+    return res;
 }
 
 /* Recover an active session left by power loss (staging meta + external active). */

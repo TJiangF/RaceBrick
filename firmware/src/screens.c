@@ -2366,12 +2366,28 @@ static void render_history(void) {
     map_init(&s_map, 0, 0, mapw, CH);
     if (g.hist_sel < 0) g.hist_sel = 0;
     if (g.nlog && g.hist_sel >= g.nlog) g.hist_sel = g.nlog - 1;
-    histrec_t *rec = g.nlog ? &g.log[g.nlog - 1 - g.hist_sel] : NULL;
+    int rec_idx = g.nlog ? g.nlog - 1 - g.hist_sel : -1;
+    histrec_t *rec = g.nlog ? &g.log[rec_idx] : NULL;
     static pt_t s_hist_sel_trace[TRACE_MAX];
+    static histrec_t *s_hist_sel_trace_ptr;
+    static int s_hist_sel_trace_rec = -1;
+    static int s_hist_sel_trace_n;
     int sel_nt = 0;
     if (rec) {
         s_map.track = find_track_by_name(rec->trackName);
-        sel_nt = log_store_build_trace(rec->raw_slot, s_hist_sel_trace, TRACE_MAX);
+        if (rec != s_hist_sel_trace_ptr || rec_idx != s_hist_sel_trace_rec) {
+            s_hist_sel_trace_ptr = rec;
+            s_hist_sel_trace_rec = rec_idx;
+            s_hist_sel_trace_n = 0;
+            if (rec->raw_slot >= 0) {
+                s_hist_sel_trace_n = log_store_build_trace(rec->raw_slot, s_hist_sel_trace, TRACE_MAX);
+            } else if (rec->trace && rec->nTrace > 0) {
+                int n = rec->nTrace > TRACE_MAX ? TRACE_MAX : rec->nTrace;
+                memcpy(s_hist_sel_trace, rec->trace, sizeof(pt_t) * (size_t)n);
+                s_hist_sel_trace_n = n;
+            }
+        }
+        sel_nt = s_hist_sel_trace_n;
         map_fit_points(&s_map, s_hist_sel_trace, sel_nt, 0.3f);
     }
     map_begin(&s_map);
@@ -2425,10 +2441,11 @@ static void history_build_preview(int rec_idx, histrec_t *r) {
     race_lap_t lap1;
     if (h.lap_count > 0 && race_store_get_lap(slot, 1, &lap1) && lap1.time > 0.0f) {
         int64_t last = -1;
-        for (uint32_t i = 0; i < h.sample_count; i++) {
-            race_sample_t sm;
-            if (!race_store_read_sample(slot, (int)i, &sm)) break;
-            if (sm.lap == 1 && (sm.flags & 1)) last = sm.t_ms;
+        if (lap1.sample_end < h.sample_count && lap1.samples > 0) {
+            race_sample_v2_t sm;
+            if (race_store_read_sample_v2(slot, (int)lap1.sample_end, &sm) &&
+                sm.lap == 1 && (sm.flags & 1))
+                last = sm.t_ms;
         }
         if (last >= 0) {
             int64_t cut = last - (int64_t)(lap1.time * 1000.0f);
@@ -2438,34 +2455,74 @@ static void history_build_preview(int rec_idx, histrec_t *r) {
     track_t *tr = (track_t *)heap_caps_malloc(sizeof(track_t),
                                               MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     bool have_tr = tr && tstore_load(h.track_slot, tr) && tr->geo;
+    const uint32_t CHUNK = 512;
+    race_sample_v2_t *buf = (race_sample_v2_t *)heap_caps_malloc(
+        sizeof(race_sample_v2_t) * CHUNK, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf) { free(tr); return; }
+    race_sample_v2_t *all = NULL;
+    if (h.sample_count > 0 && h.sample_count <= 30000) {
+        all = (race_sample_v2_t *)heap_caps_malloc(
+            sizeof(race_sample_v2_t) * h.sample_count,
+            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (all && race_store_read_samples(slot, 0, h.sample_count, all) != h.sample_count) {
+            free(all);
+            all = NULL;
+        }
+    }
     uint32_t cnt[8] = {0};
-    for (uint32_t i = 0; i < h.sample_count; i++) {
-        race_sample_t sm;
-        if (!race_store_read_sample(slot, (int)i, &sm)) break;
-        if (sm.lap < 1 || sm.lap > 8 || sm.lap > h.lap_count) continue;
-        if (!(sm.flags & 1)) continue;
-        if (sm.lap == 1 && (int64_t)sm.t_ms < l1cut) continue;
-        cnt[sm.lap - 1]++;
+    for (uint32_t off = 0; off < h.sample_count; ) {
+        uint32_t want = h.sample_count - off;
+        if (want > CHUNK) want = CHUNK;
+        uint32_t got;
+        race_sample_v2_t *chunk;
+        if (all) { got = want; chunk = all + off; }
+        else {
+            got = race_store_read_samples(slot, off, want, buf);
+            if (!got) break;
+            chunk = buf;
+        }
+        for (uint32_t k = 0; k < got; k++) {
+            race_sample_v2_t *sm = &chunk[k];
+            if (sm->lap < 1 || sm->lap > 8 || sm->lap > h.lap_count) continue;
+            if (!(sm->flags & 1)) continue;
+            if (sm->lap == 1 && (int64_t)sm->t_ms < l1cut) continue;
+            cnt[sm->lap - 1]++;
+        }
+        off += got;
     }
     int seen[8] = {0};
-    for (uint32_t i = 0; i < h.sample_count; i++) {
-        race_sample_t sm;
-        if (!race_store_read_sample(slot, (int)i, &sm)) break;
-        if (sm.lap < 1 || sm.lap > 8 || sm.lap > h.lap_count) continue;
-        if (!(sm.flags & 1)) continue;
-        if (sm.lap == 1 && (int64_t)sm.t_ms < l1cut) continue;
-        int li = sm.lap - 1;
-        int step = cnt[li] > HIST_PREVIEW_PTS ? (int)((cnt[li] + HIST_PREVIEW_PTS - 1) / HIST_PREVIEW_PTS) : 1;
-        if ((seen[li]++ % step) != 0) continue;
-        if (s_hist_prev_n[li] >= HIST_PREVIEW_PTS) continue;
-        double lat = sm.lat_e7 / 1e7, lon = sm.lon_e7 / 1e7;
-        pt_t q;
-        if (have_tr) q = track_geo_to_norm(tr, lat, lon);
-        else q = (pt_t){ (float)lon, (float)lat };
-        s_hist_prev[li][s_hist_prev_n[li]++] = q;
-        if (li + 1 > s_hist_prev_laps) s_hist_prev_laps = li + 1;
+    for (uint32_t off = 0; off < h.sample_count; ) {
+        uint32_t want = h.sample_count - off;
+        if (want > CHUNK) want = CHUNK;
+        uint32_t got;
+        race_sample_v2_t *chunk;
+        if (all) { got = want; chunk = all + off; }
+        else {
+            got = race_store_read_samples(slot, off, want, buf);
+            if (!got) break;
+            chunk = buf;
+        }
+        for (uint32_t k = 0; k < got; k++) {
+            race_sample_v2_t *sm = &chunk[k];
+            if (sm->lap < 1 || sm->lap > 8 || sm->lap > h.lap_count) continue;
+            if (!(sm->flags & 1)) continue;
+            if (sm->lap == 1 && (int64_t)sm->t_ms < l1cut) continue;
+            int li = sm->lap - 1;
+            int step = cnt[li] > HIST_PREVIEW_PTS ? (int)((cnt[li] + HIST_PREVIEW_PTS - 1) / HIST_PREVIEW_PTS) : 1;
+            if ((seen[li]++ % step) != 0) continue;
+            if (s_hist_prev_n[li] >= HIST_PREVIEW_PTS) continue;
+            double lat = sm->lat_e7 / 1e7, lon = sm->lon_e7 / 1e7;
+            pt_t q;
+            if (have_tr) q = track_geo_to_norm(tr, lat, lon);
+            else q = (pt_t){ (float)lon, (float)lat };
+            s_hist_prev[li][s_hist_prev_n[li]++] = q;
+            if (li + 1 > s_hist_prev_laps) s_hist_prev_laps = li + 1;
+        }
+        off += got;
     }
     s_hist_prev_raw = s_hist_prev_laps > 0;
+    free(all);
+    free(buf);
     free(tr);
 }
 

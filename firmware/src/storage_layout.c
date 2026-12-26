@@ -131,7 +131,7 @@ bool storage_layout_format_all(void) {
     uint8_t zero[16] = {0};
     static const uint32_t sbases[] = {
         EXT_TRACK_BASE, EXT_IMG_BASE, EXT_SUMMARY_BASE,
-        EXT_RAW_BASE, EXT_ROW_BASE, EXT_MOTO_BASE,
+        EXT_LEGACY_LOG_BASE, EXT_RAW_BASE, EXT_ROW_BASE, EXT_MOTO_BASE,
     };
     bool ok = true;
     for (unsigned i = 0; i < sizeof(sbases) / sizeof(sbases[0]); i++) {

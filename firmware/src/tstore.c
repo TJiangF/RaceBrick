@@ -404,6 +404,22 @@ bool tstore_begin(void) {
 }
 
 bool tstore_using_ext(void) { return s_ext; }
+
+int tstore_find_slot_by_uuid(const rb_uuid_t *id, track_t *out) {
+    if (!id || rb_uuid_is_zero(id)) return -1;
+    tstore_lock();
+    int found = -1;
+    for (int i = 0; i < s_nheads; i++) {
+        if (!rb_uuid_equal(&s_heads[i].id, id)) continue;
+        found = (int)s_heads[i].slot;
+        break;
+    }
+    if (found >= 0 && out) {
+        if (!tstore_load(found, out)) found = -1;
+    }
+    tstore_unlock();
+    return found;
+}
 int tstore_count(void) { return s_count; }
 int tstore_capacity(void) { return s_cap; }
 

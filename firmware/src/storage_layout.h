@@ -75,6 +75,14 @@
 #define EXT_PERF_SLOT_SIZE  1024u
 #define EXT_PERF_DATA_OFF   (EXT_SUMMARY_BASE + 0x00085000u)
 
+/* legacy summary-only race logs (from device migration): 64 KiB tail of the
+ * 2 MiB summary region, 4 KiB superblock + 30 x 2 KiB records */
+#define EXT_LEGACY_LOG_BASE (EXT_PERF_DATA_OFF + EXT_PERF_SLOTS * EXT_PERF_SLOT_SIZE)
+#define EXT_LEGACY_LOG_SIZE 0x00010000u
+#define EXT_LEGACY_LOG_SB_SIZE 0x00001000u
+#define EXT_LEGACY_LOG_SLOT_SIZE 2048u
+#define EXT_LEGACY_LOG_SLOTS 30u
+
 /* raw racing sessions 114 MiB */
 #define EXT_RAW_BASE        (EXT_SUMMARY_BASE + EXT_SUMMARY_SIZE) /* 0x00E00000 */
 #define EXT_RAW_SIZE        0x07200000u /* 114 MiB */

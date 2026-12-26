@@ -39,6 +39,8 @@ typedef struct {
     pt_t *trace;                /* optional preview (dynamic) */
     int   nTrace;
     int   raw_slot;             /* source raw session slot, -1 if none */
+    bool  legacy;               /* summary-only legacy log (no raw samples) */
+    int   legacy_index;         /* original legacy local_index, -1 for raw */
 } histrec_t;
 
 typedef struct {
