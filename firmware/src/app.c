@@ -5,6 +5,7 @@
 #include "battery.h"
 #include "gps.h"
 #include "buzzer.h"
+#include "audio.h"
 #include "speech_pcm.h"
 #include "i18n.h"
 #include "font_extra.h"
@@ -297,6 +298,24 @@ void app_update(float dt) {
     g.now += dt * 1000.0f;
     g.screenT += dt;
     if (g.toastT > 0) g.toastT -= dt;
+    /* MIC TEST workflow (SOUND item 5): poll engine, toast phase changes. */
+    {
+        static int s_mic_prev = 0;
+        int ph = audio_mic_test_phase();
+        float prog = audio_mic_test_progress();
+        int pct = (int)(prog * 20.0f + 0.5f) * 5;
+        if (pct < 0) pct = 0;
+        if (pct > 100) pct = 100;
+        g.mic_test_phase = ph;
+        g.mic_test_pct = pct;
+        if (ph != s_mic_prev) {
+            if (ph == AUDIO_TEST_REC) app_toast("MIC TEST REC");
+            else if (ph == AUDIO_TEST_PLAY) app_toast("MIC TEST PLAY");
+            else if (ph == AUDIO_TEST_DONE) app_toast("MIC TEST DONE");
+            else if (ph == AUDIO_TEST_FAIL) app_toast("MIC TEST FAIL");
+            s_mic_prev = ph;
+        }
+    }
     /* Latch new 4G speed-test results into app state (worker task computes). */
     static uint32_t s_4g_seq;
     ml307c_speedtest_t tr;
@@ -782,6 +801,15 @@ static uint32_t static_screen_key(scid_t id, bool *cacheable) {
         KH(storage_layout_moto_bytes());
         return h;
     }
+    if (id == SC_SOUND) {
+        *cacheable = true;
+        KH(g.sel); KH(screens_sound_edit_active());
+        KH(g.set_sound_vol); KH(g.set_snd_confirm);
+        KH(g.set_snd_calib); KH(g.set_snd_fix);
+        KH(g.theme_light); KH(g.ui_style); KH(g.set_lang);
+        KH(g.mic_test_phase); KH(g.mic_test_pct);
+        return h;
+    }
     if (id == SC_TRACK_LIST || id == SC_TRACK_EDIT) {
         /* Static cache while the Tracks page is idle (only re-render when the
          * selection, track table, satellite generation or theme changes). */
@@ -1151,9 +1179,13 @@ void app_init(void) {
     gps_set_rate(1);
     app_go(SC_IMU_CALIB, 1);
 #if RB_BOOT_VOICE
-    /* bench: play the test phrase once at boot so the amp/speaker path can be
-     * checked without a console. Set RB_BOOT_VOICE to 0 in config.h to drop it. */
-    buzzer_play_pcm8(kSpeechPcm, SPEECH_PCM_LEN, SPEECH_PCM_RATE, 1.0f);
+    /* Non-blocking boot voice: silent when stored volume is 0 (safe default
+     * for plugged-in earphones), otherwise plays at the user's volume capped
+     * to 60% via the playback task (no 3.9 s main-loop block). */
+    if (g.set_sound_vol > 0) {
+        float cap = g.set_sound_vol > 60 ? 60.0f / (float)g.set_sound_vol : 1.0f;
+        buzzer_play_pcm8(kSpeechPcm, SPEECH_PCM_LEN, SPEECH_PCM_RATE, cap);
+    }
 #endif
 }
 

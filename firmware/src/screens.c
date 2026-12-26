@@ -18,6 +18,7 @@
 #include "gps.h"
 #include "ws2812.h"
 #include "buzzer.h"
+#include "audio.h"
 #include "rf_switch.h"
 #include "mpu6050.h"
 #include "geo.h"
@@ -1299,24 +1300,39 @@ static void render_flash(void) {
 }
 
 /* ================= SOUND ================= */
+bool screens_sound_edit_active(void) { return s_sound_edit; }
+
 static void render_sound(void) {
     gfx_fill(0, 0, CW, CH, PAL.stage);
     title_c("SOUND", 2);
-    static const char *keys[5] = {"VOLUME", "CONFIRM", "CALIB", "3D FIX", "MAX DUDUDU"};
+    static const char *keys[6] = {"VOLUME", "CONFIRM", "CALIB", "3D FIX",
+                                  "MAX DUDUDU", "MIC TEST"};
     const int y0 = 26;
-    const int h = (HINT_Y - 4 - y0) / 5;
+    const int K = 6;
+    const int h = (HINT_Y - 4 - y0) / K;
     int y = y0;
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < K; i++) {
         bool on = i == g.sel;
         bool ed = on && s_sound_edit;
         int ph = h - 4;
         panel_box(10, y, CW - 20, ph, on, false);
         if (ed) gfx_rect(9, y - 1, CW - 18, ph + 2, PAL.cyan);
         gfx_text(20, y + (ph - 14) / 2, keys[i], PAL.text, 2);
-        char v[16];
+        char v[20];
         if (i == 0) snprintf(v, sizeof v, "%d%%", g.set_sound_vol);
         else if (i == 4) strcpy(v, "PLAY");
-        else {
+        else if (i == 5) {
+            switch (g.mic_test_phase) {
+            case AUDIO_TEST_REC:
+                if (i18n_is_zh()) snprintf(v, sizeof v, "录音 %d%%", g.mic_test_pct);
+                else snprintf(v, sizeof v, "MIC REC %d%%", g.mic_test_pct);
+                break;
+            case AUDIO_TEST_PLAY: strcpy(v, "MIC PLAY"); break;
+            case AUDIO_TEST_DONE: strcpy(v, "MIC DONE"); break;
+            case AUDIO_TEST_FAIL: strcpy(v, "MIC FAIL"); break;
+            default: strcpy(v, "MIC READY"); break;
+            }
+        } else {
             bool b = i == 1 ? g.set_snd_confirm : (i == 2 ? g.set_snd_calib : g.set_snd_fix);
             strcpy(v, b ? "ON" : "OFF");
         }
@@ -1506,8 +1522,15 @@ static int rec_selected_count(void) {
 static bool rec_build_fusion(void) {
     int nsel = rec_selected_count();
     if (!nsel) return false;
-    static pt_t avg[TRK_N];
-    memset(avg, 0, sizeof(avg));
+    /* Scratch array in PSRAM: keeps ~3.8 KB of internal DRAM free for the
+     * audio DMA ring and WiFi TLS/SHA/AES DMA buffers. */
+    static pt_t *avg;
+    if (!avg) {
+        avg = (pt_t *)heap_caps_malloc(sizeof(pt_t) * TRK_N,
+                                       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!avg) return false;
+    }
+    memset(avg, 0, sizeof(pt_t) * TRK_N);
     for (int i = 0; i < g.rec_lap_n; i++) {
         if (!rec_lap_selected(i) || !g.rec_lap_data[i].valid) continue;
         for (int k = 0; k < TRK_N; k++) {
@@ -1662,13 +1685,16 @@ static void render_rec_lap_select(void) {
         s_map_ready = true;
     }
     map_begin(&s_map);
-    static pt_t tmp[TRK_N];
+    static pt_t *tmp;
+    if (!tmp)
+        tmp = (pt_t *)heap_caps_malloc(sizeof(pt_t) * TRK_N,
+                                       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     int first = -1;
     for (int i = 0; i < g.rec_lap_n; i++) {
         if (rec_lap_selected(i)) { first = i; break; }
     }
     if (first < 0 && g.rec_lap_n) first = 0;
-    if (first >= 0) {
+    if (first >= 0 && tmp) {
         for (int i = 0; i < TRK_N; i++) tmp[i] = rec_norm_point(g.rec_lap_data[first].points[i]);
         map_fit_points(&s_map, tmp, TRK_N, 0.2f);
         for (int l = 0; l < g.rec_lap_n; l++) {
@@ -5492,9 +5518,14 @@ void screens_handle(const event_t *ev) {
             }
             return;
         }
-        if (d) { g.sel = (g.sel + d + 5) % 5; return; }
+        if (d) { g.sel = (g.sel + d + 6) % 6; return; }
         if (ev->type != EV_PRESS) return;
         if (ev->button == BTN_PUSH) {
+            if (g.sel == 5) {
+                if (!audio_mic_test_start(AUDIO_MIC_TEST_SEC))
+                    app_toast("MIC TEST BUSY");
+                return;
+            }
             if (g.sel == 4) {
                 buzzer_play_id(SND_MAX_DUDUDU);
                 app_toast("MAX DUDUDU");
@@ -5697,9 +5728,34 @@ void screens_chrome(void) {
         break;
     }
     case SC_SOUND:
-        snprintf(g.status, sizeof g.status, "SOUND  VOL %d%%  %s", g.set_sound_vol,
-                 g.set_sound_vol ? "ON" : "MUTED");
-        g.statusColor = g.set_sound_vol ? PAL.green : PAL.dim;
+        if (i18n_is_zh()) {
+            if (g.mic_test_phase == AUDIO_TEST_REC)
+                snprintf(g.status, sizeof g.status, "声音 录音测试 录音中 %d%%", g.mic_test_pct);
+            else if (g.mic_test_phase == AUDIO_TEST_PLAY)
+                snprintf(g.status, sizeof g.status, "声音 录音测试 回放");
+            else if (g.mic_test_phase == AUDIO_TEST_DONE)
+                snprintf(g.status, sizeof g.status, "声音 录音测试 完成");
+            else if (g.mic_test_phase == AUDIO_TEST_FAIL)
+                snprintf(g.status, sizeof g.status, "声音 录音测试 失败");
+            else
+                snprintf(g.status, sizeof g.status, "声音 音量 %d%%  %s", g.set_sound_vol,
+                         g.set_sound_vol ? "开" : "静音");
+        } else {
+            if (g.mic_test_phase == AUDIO_TEST_REC)
+                snprintf(g.status, sizeof g.status, "SOUND MIC TEST REC %d%%", g.mic_test_pct);
+            else if (g.mic_test_phase == AUDIO_TEST_PLAY)
+                snprintf(g.status, sizeof g.status, "SOUND MIC TEST PLAY");
+            else if (g.mic_test_phase == AUDIO_TEST_DONE)
+                snprintf(g.status, sizeof g.status, "SOUND MIC TEST DONE");
+            else if (g.mic_test_phase == AUDIO_TEST_FAIL)
+                snprintf(g.status, sizeof g.status, "SOUND MIC TEST FAIL");
+            else
+                snprintf(g.status, sizeof g.status, "SOUND  VOL %d%%  %s", g.set_sound_vol,
+                         g.set_sound_vol ? "ON" : "MUTED");
+        }
+        g.statusColor = (g.mic_test_phase == AUDIO_TEST_PLAY) ? PAL.yellow
+                      : (g.mic_test_phase == AUDIO_TEST_FAIL) ? PAL.red
+                      : (g.set_sound_vol ? PAL.green : PAL.dim);
         break;
     case SC_BTN_DEBUG:
         snprintf(g.status, sizeof g.status, i18n_is_zh() ? "按键调试" : "BUTTON DEBUG");

@@ -33,6 +33,10 @@ CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
 CONFIG_UART_ISR_IN_IRAM=y
 # Same PSRAM issue for the ADC oneshot driver (allocates/uses internal state).
 CONFIG_ADC_ONESHOT_CTRL_FUNC_IN_IRAM=y
+CONFIG_ADC_CONTINUOUS_ISR_IRAM_SAFE=y
+# Audio out timer ISR runs in IRAM with DRAM-only state so playback keeps its
+# 8 kHz cadence while NVS/SPI-flash writes disable the cache.
+CONFIG_GPTIMER_ISR_CACHE_SAFE=y
 # Keep small heap allocations in internal RAM (peripheral driver state).
 CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=4096
 # Enlarge the dedicated internal/DMA pool (default 32 KiB) so WiFi, drivers and

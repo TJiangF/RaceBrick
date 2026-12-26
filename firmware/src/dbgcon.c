@@ -38,6 +38,7 @@ typedef int dbgcon_unused_t;
 #include "esp_partition.h"
 #include "extflash.h"
 #include "buzzer.h"
+#include "audio.h"
 #include "mic.h"
 #include "ml307c.h"
 #include "nav.h"
@@ -77,13 +78,14 @@ static const struct { const char *name; scid_t id; } SCREENS[] = {
     { "train", SC_ROWING_TRAIN }, { "records", SC_ROWING_RECORDS },
     { "detail", SC_ROWING_RECORD_DETAIL }, { "race", SC_RACE_MENU },
     { "mode", SC_MODE_SELECT }, { "newtrack", SC_NEW_TRACK_MARK_START },
-    { "settings", SC_SETTINGS }, { "gps", SC_GPS_DEBUG }, { "imu", SC_IMU_DEBUG },
-    { "flash", SC_FLASH }, { "perf", SC_PERF }, { "history", SC_HISTORY },
+    { "settings", SC_SETTINGS }, { "sound", SC_SOUND }, { "gps", SC_GPS_DEBUG },
+    { "imu", SC_IMU_DEBUG }, { "flash", SC_FLASH }, { "perf", SC_PERF },
+    { "history", SC_HISTORY },
 };
 
 static void cmd_help(void) {
     printf("cmds (USB Serial/JTAG): help | key <up|down|left|right|push|back|home> | hold <btn> <ms>\n"
-           "      goto <home|sports|rowing|train|records|detail|race|mode|newtrack|settings|gps|imu|flash|perf|history>\n"
+           "      goto <home|sports|rowing|train|records|detail|race|mode|newtrack|settings|sound|gps|imu|flash|perf|history>\n"
            "      row | store | recdump <idx> | heap | sys | imu | shot | theme <0|1> | perfake [n]\n"
            "      tour [dwell_ms] | bench <screen> [ms] | benchscroll <screen> [ms] | benchall [ms] | perf | fake [laps]\n"
       "      wifi [status] | wifi [set] <ssid> <pass> | wifi off | wifi forget <ssid> | lcdbench [n]\n"
@@ -96,7 +98,9 @@ static void cmd_help(void) {
       "      4g navstatus | 4g reset | 4g at <cmd> | navfake <lat> <lon> | navfake off\n"
            "      simrow <spm> [ratio] [yaw_deg] | simrow off\n"
            "      gpsfake <lat> <lon> <kmh> [turn_deg_s] | gpsfake off\n"
-           "      fix <0|1|2>\n");
+           "      fix <0|1|2>\n"
+           "      micstat | audio | micrec [sec] | micplay [gain] | micloop [sec] | micdump [off] [cnt]\n"
+           "      tone <hz> <ms> [vol] | vol [0..100]\n");
 }
 
 static void cmd_row(void) {
@@ -1060,14 +1064,22 @@ static void dispatch(char *cmd) {
             printf("MUTE idle level=%d (now %d)\n", lvl, gpio_get_level(PIN_MUTE));
         return;
     }
-    if (!strncmp(cmd, "voice", 5)) {
-        float g = 1.0f;
-        if (cmd[5] == ' ') g = (float)atof(cmd + 6);
+    if (!strcmp(cmd, "voice")) {
+        char *a = strtok(NULL, " \t");
+        float vgain = a ? (float)atof(a) : 1.0f;
         char ms[16];
-        printf("VOICE %d samples @ %d Hz gain=%.2f\n", SPEECH_PCM_LEN, SPEECH_PCM_RATE, g);
-        buzzer_play_pcm8(kSpeechPcm, SPEECH_PCM_LEN, SPEECH_PCM_RATE, g);
+        printf("VOICE %d samples @ %d Hz gain=%.2f vol=%d\n",
+               SPEECH_PCM_LEN, SPEECH_PCM_RATE, vgain, g.set_sound_vol);
+        int64_t t0 = esp_timer_get_time();
+        buzzer_play_pcm8(kSpeechPcm, SPEECH_PCM_LEN, SPEECH_PCM_RATE, vgain);
+        while (buzzer_busy() && esp_timer_get_time() - t0 < 10000000LL)
+            vTaskDelay(pdMS_TO_TICKS(10));
+        buzzer_stats_t bs;
+        buzzer_get_stats(&bs);
         mute_level_str(ms, sizeof ms);
-        printf("VOICE done, mute=%s\n", ms);
+        printf("VOICE done busy=%d max_update=%dus max_late=%dus late=%d underrun=%d peak=%d mute=%s\n",
+               buzzer_busy() ? 1 : 0, bs.max_update_us, bs.max_late_us,
+               bs.late_count, bs.underrun, bs.peak, ms);
         return;
     }
     if (!strcmp(cmd, "song")) {
@@ -1086,17 +1098,18 @@ static void dispatch(char *cmd) {
         int n = (int)(sizeof(ode) / sizeof(ode[0]));
         int total = 0;
         for (int i = 0; i < n; i++) total += ode[i].ms;
-        buzzer_set_volume(60);
         buzzer_play(ode, n);
         int64_t t0 = esp_timer_get_time();
-        while (esp_timer_get_time() - t0 < (int64_t)total * 1000 + 300000) {
-            buzzer_update();
+        while (buzzer_busy() && esp_timer_get_time() - t0 < (int64_t)total * 1000 + 3000000LL)
             vTaskDelay(pdMS_TO_TICKS(10));
-        }
-        buzzer_off();
+        if (buzzer_busy()) buzzer_off();
+        buzzer_stats_t bs;
+        buzzer_get_stats(&bs);
         char mstr[16];
         mute_level_str(mstr, sizeof mstr);
-        printf("SONG done: %d notes, %d ms, mute=%s\n", n, total, mstr);
+        printf("SONG done: %d notes, %d ms, vol=%d peak=%d max_late=%dus late=%d underrun=%d mute=%s\n",
+               n, total, g.set_sound_vol, bs.peak, bs.max_late_us,
+               bs.late_count, bs.underrun, mstr);
         return;
     }
     if (!strcmp(cmd, "beep")) {
@@ -1104,14 +1117,25 @@ static void dispatch(char *cmd) {
         char *b = strtok(NULL, " \t");
         int f = a ? atoi(a) : 2000;
         int ms = b ? atoi(b) : 300;
+        if (f < 40) f = 40;
+        if (f > 3500) f = 3500;
+        if (ms < 10) ms = 10;
+        if (ms > 5000) ms = 5000;
+        if ((int)g.set_sound_vol <= 0) {
+            printf("BEEP %d Hz %d ms muted (vol=0)\n", f, ms);
+            return;
+        }
         char mstr[16];
-        buzzer_tone(f, 60);
-        vTaskDelay(pdMS_TO_TICKS(ms));
+        buzzer_play_tone_ms(f, ms, g.set_sound_vol);
+        int64_t t0 = esp_timer_get_time();
+        while (buzzer_busy() && esp_timer_get_time() - t0 < (int64_t)ms * 1000 + 1500000LL)
+            vTaskDelay(pdMS_TO_TICKS(5));
+        buzzer_stats_t bs;
+        buzzer_get_stats(&bs);
         mute_level_str(mstr, sizeof mstr);
-        printf("BEEP %d Hz %d ms mute=%s\n", f, ms, mstr);
-        buzzer_off();
-        mute_level_str(mstr, sizeof mstr);
-        printf("BEEP off mute=%s\n", mstr);
+        printf("BEEP %d Hz %d ms vol=%d out=%d peak=%d max_update=%dus max_late=%dus late=%d underrun=%d mute=%s\n",
+               f, ms, g.set_sound_vol, bs.samples, bs.peak, bs.max_update_us,
+               bs.max_late_us, bs.late_count, bs.underrun, mstr);
         return;
     }
     if (!strcmp(cmd, "amp")) {
@@ -1133,6 +1157,149 @@ static void dispatch(char *cmd) {
         int raw = mic_read_raw(n);
         int mv = mic_read_mv(n);
         printf("MIC GPIO%d raw=%d mv=%d (avg %d)\n", PIN_MIC_ADC, raw, mv, n);
+        return;
+    }
+    if (!strcmp(cmd, "micstat") || !strcmp(cmd, "audio")) {
+        audio_stats_t as;
+        buzzer_stats_t bs;
+        audio_get_stats(&as);
+        buzzer_get_stats(&bs);
+        printf("MICSTAT ready=%d rate=%d meas=%.1f dc_raw=%d dc_mv=%d noise_rms=%.1f noise_peak=%.0f last=%d\n",
+               as.ready ? 1 : 0, as.sample_rate, (double)as.measured_rate,
+               as.dc_raw, as.dc_mv, (double)as.noise_rms, (double)as.noise_peak,
+               as.last_sample);
+        printf("    samples=%u lost=%u pool_ovf=%u bad=%u max_frame_late=%uus max_proc=%uus last_gap=%uus\n",
+               (unsigned)as.samples, (unsigned)as.lost_samples,
+               (unsigned)as.pool_ovf, (unsigned)as.bad_results,
+               (unsigned)as.max_frame_late_us, (unsigned)as.max_proc_us,
+               (unsigned)as.last_gap_us);
+        printf("    reads=%u partial=%u timeouts=%u max_read=%uus prio=%d/%d pb_prio=%d\n",
+               (unsigned)as.reads, (unsigned)as.partial_reads,
+               (unsigned)as.timeouts, (unsigned)as.max_read_us,
+               as.task_prio, as.main_prio, buzzer_task_prio());
+        printf("    REC active=%d n=%u %.2fs %.0f%% peak=%d rms=%.1f clip=%d %.2f%% snr=%.1fdB dc=%dmV\n",
+               as.recording ? 1 : 0, (unsigned)as.rec_samples, (double)as.rec_sec,
+               (double)(as.rec_progress * 100.0f), (int)as.rec_peak, (double)as.rec_rms,
+               (int)as.rec_clip_count, (double)as.rec_clip_pct,
+               (double)as.rec_snr_db, as.rec_dc_mv);
+        printf("    TEST phase=%d %.0f%% msg='%s'\n", as.test_phase,
+               (double)(as.test_progress * 100.0f), as.msg);
+        printf("    PLAY busy=%d type=%d out=%d src=%d vol=%d gain=%.2f max_update=%dus max_late=%dus late=%d underrun=%d clip=%d peak=%d rms=%.1f done=%u\n",
+               bs.busy ? 1 : 0, bs.type, bs.samples, bs.source_samples, bs.vol,
+               (double)bs.gain, bs.max_update_us, bs.max_late_us, bs.late_count,
+               bs.underrun, bs.clip_out, bs.peak, (double)bs.rms,
+               (unsigned)bs.done_count);
+        return;
+    }
+    if (!strcmp(cmd, "micrec")) {
+        char *a = strtok(NULL, " \t");
+        float sec = a ? (float)atof(a) : (float)AUDIO_DEFAULT_REC_SEC;
+        if (sec < 0.1f) sec = 0.1f;
+        if (sec > (float)AUDIO_MAX_REC_SEC) sec = (float)AUDIO_MAX_REC_SEC;
+        if (audio_record_start(sec))
+            printf("MICREC started %.2fs (use micstat/micdump)\n", (double)sec);
+        else
+            printf("MICREC failed (busy/not ready)\n");
+        return;
+    }
+    if (!strcmp(cmd, "micplay")) {
+        char *a = strtok(NULL, " \t");
+        float mult = a ? (float)atof(a) : 1.0f;
+        if (mult <= 0.0f) mult = 1.0f;
+        if (!audio_has_recording()) { printf("MICPLAY failed: no recording\n"); return; }
+        if (audio_play_last(mult, 60)) {
+            int64_t t0 = esp_timer_get_time();
+            while (buzzer_busy() && esp_timer_get_time() - t0 < 15000000LL)
+                vTaskDelay(pdMS_TO_TICKS(10));
+            buzzer_stats_t bs;
+            buzzer_get_stats(&bs);
+            printf("MICPLAY done busy=%d out=%d src=%d vol=%d gain=%.2f peak=%d rms=%.1f max_update=%dus max_late=%dus late=%d underrun=%d clip=%d\n",
+                   buzzer_busy() ? 1 : 0, bs.samples, bs.source_samples, bs.vol,
+                   (double)bs.gain, bs.peak, (double)bs.rms, bs.max_update_us,
+                   bs.max_late_us, bs.late_count, bs.underrun, bs.clip_out);
+        } else {
+            printf("MICPLAY failed (busy/not ready)\n");
+        }
+        return;
+    }
+    if (!strcmp(cmd, "micloop")) {
+        char *a = strtok(NULL, " \t");
+        float sec = a ? (float)atof(a) : (float)AUDIO_MIC_TEST_SEC;
+        if (sec < 0.5f) sec = 0.5f;
+        if (sec > (float)AUDIO_MAX_REC_SEC) sec = (float)AUDIO_MAX_REC_SEC;
+        if (audio_mic_test_start(sec))
+            printf("MICLOOP started %.2fs rec+play\n", (double)sec);
+        else
+            printf("MICLOOP failed (busy/not ready)\n");
+        return;
+    }
+    if (!strcmp(cmd, "micdump")) {
+        char *a = strtok(NULL, " \t");
+        char *b = strtok(NULL, " \t");
+        int off = a ? atoi(a) : 0;
+        int cnt = b ? atoi(b) : 256;
+        if (off < 0) off = 0;
+        if (cnt < 1) cnt = 1;
+        if (cnt > 4096) cnt = 4096;
+        int16_t chunk[64];
+        printf("MICDUMP offset=%d count=%d\n", off, cnt);
+        int done = 0;
+        while (done < cnt) {
+            int n = cnt - done > 64 ? 64 : cnt - done;
+            int got = audio_rec_dump(off + done, n, chunk);
+            if (got <= 0) break;
+            for (int i = 0; i < got; i += 16) {
+                printf("H ");
+                for (int j = 0; j < 16 && i + j < got; j++)
+                    printf("%04X ", (uint16_t)chunk[i + j]);
+                printf("\n");
+            }
+            done += got;
+            if (got < n) break;
+        }
+        printf("MICDUMP end=%d\n", done);
+        return;
+    }
+    if (!strcmp(cmd, "tone")) {
+        char *a = strtok(NULL, " \t");
+        char *b = strtok(NULL, " \t");
+        char *c = strtok(NULL, " \t");
+        int f = a ? atoi(a) : 1000;
+        int ms = b ? atoi(b) : 300;
+        int vol = c ? atoi(c) : g.set_sound_vol;
+        if (f < 40) f = 40;
+        if (f > 3500) f = 3500;
+        if (ms < 10) ms = 10;
+        if (ms > 5000) ms = 5000;
+        if (vol < 0) vol = 0;
+        if (vol > 100) vol = 100;
+        if (vol <= 0) {
+            buzzer_off();
+            printf("TONE %d Hz %d ms vol=0 muted\n", f, ms);
+            return;
+        }
+        buzzer_play_tone_ms(f, ms, vol);
+        int64_t t0 = esp_timer_get_time();
+        while (buzzer_busy() && esp_timer_get_time() - t0 < (int64_t)ms * 1000 + 2000000LL)
+            vTaskDelay(pdMS_TO_TICKS(5));
+        buzzer_stats_t bs;
+        buzzer_get_stats(&bs);
+        printf("TONE %d Hz %d ms vol=%d peak=%d max_update=%dus max_late=%dus late=%d underrun=%d clip=%d\n",
+               f, ms, vol, bs.peak, bs.max_update_us, bs.max_late_us,
+               bs.late_count, bs.underrun, bs.clip_out);
+        return;
+    }
+    if (!strcmp(cmd, "vol")) {
+        char *a = strtok(NULL, " \t");
+        if (a) {
+            int v = atoi(a);
+            if (v < 0) v = 0;
+            if (v > 100) v = 100;
+            g.set_sound_vol = v;
+            buzzer_set_volume(v);
+            app_save_settings();
+        }
+        printf("VOL set=%d buzzer_busy=%d\n", g.set_sound_vol, buzzer_busy() ? 1 : 0);
         return;
     }
     if (!strcmp(cmd, "rfsw")) {
@@ -1192,8 +1359,16 @@ static void dispatch(char *cmd) {
         printf("heapcheck ok=%d int_free=%u psram_free=%u\n", ok ? 1 : 0,
                (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+        printf("          int_min=%u psram_min=%u int_maxblk=%u dma_free=%u dma_maxblk=%u psram_maxblk=%u\n",
+               (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
+               (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM),
+               (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+               (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA),
+               (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA),
+               (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
         return;
     }
+
     if (!strcmp(cmd, "deloldest")) {
         char *a = strtok(NULL, " \t");
         bool ok = false;

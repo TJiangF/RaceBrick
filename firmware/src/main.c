@@ -12,6 +12,7 @@
 #include "gps.h"
 #include "battery.h"
 #include "mic.h"
+#include "audio.h"
 #include "ml307c.h"
 #include "rf_switch.h"
 #include "esp_system.h"
@@ -104,6 +105,7 @@ void app_main(void) {
     gps_begin();
     for (int i = 0; i < 5; i++) { gps_poll(); vTaskDelay(pdMS_TO_TICKS(20)); }
 
+    audio_init();   /* continuous MIC + VBAT ADC1 stream (before oneshot fallback) */
     battery_init();
     mic_init();
     rf_switch_init();

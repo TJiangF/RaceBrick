@@ -84,8 +84,10 @@
 #define START_LED_BRIGHT 60   /* global LED brightness 0..100 */
 
 /* buzzer (PIN_BEE) global volume 0..100 at boot */
-/* bench: speak the test phrase once at boot (0 = silent boot) */
-#define RB_BOOT_VOICE 1
+/* bench: speak the test phrase once at boot (0 = silent boot). Default 0 so
+ * plugging earphones does not blast a voice prompt at boot; when enabled the
+ * playback is non-blocking and respects saved volume (capped at 60%). */
+#define RB_BOOT_VOICE 0
 
 #define START_SOUND_VOL 0
 

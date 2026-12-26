@@ -1,5 +1,6 @@
 #include "battery.h"
 #include "adc1.h"
+#include "audio.h"
 #include "config.h"
 #include "driver/gpio.h"
 #include "esp_timer.h"
@@ -14,8 +15,11 @@ static const char *TAG = "batt";
 #define VBAT_ATTEN    ADC_ATTEN_DB_12 /* ~0..3.3V full scale */
 
 static bool s_ok = false;
+static bool s_use_audio = false;
 static int  s_mv = 0;
 static int64_t s_last = 0;
+static int64_t s_win_t0 = 0;
+static int  s_win_phase = 0;
 
 void battery_init(void) {
     gpio_config_t io = {
@@ -27,14 +31,50 @@ void battery_init(void) {
     };
     gpio_config(&io);
     gpio_set_level(VBAT_EN_GPIO, 0);   /* normally low */
-    s_ok = board_adc1_config_channel(VBAT_ADC_CH, VBAT_ATTEN);
-    ESP_LOGI(TAG, "battery sense ready (GPIO%d ADC1_CH1, %s)", PIN_VBAT_ADC,
-             s_ok ? "ok" : "FAILED");
+    s_use_audio = audio_ready();
+    if (!s_use_audio) {
+        s_ok = board_adc1_config_channel(VBAT_ADC_CH, VBAT_ATTEN);
+        ESP_LOGI(TAG, "battery sense ready (GPIO%d ADC1_CH1 oneshot, %s)",
+                 PIN_VBAT_ADC, s_ok ? "ok" : "FAILED");
+    } else {
+        s_ok = true;
+        ESP_LOGI(TAG, "battery sense ready (GPIO%d ADC1_CH1 audio stream)",
+                 PIN_VBAT_ADC);
+    }
 }
 
 void battery_update(void) {
     if (!s_ok) return;
     int64_t now = esp_timer_get_time();
+    if (s_use_audio) {
+        /* Non-blocking window: enable divider and arm a sample-counted
+         * capture. The audio worker skips 32 ms (divider settle + any stale
+         * DMA backlog) then averages 12 ms of VBAT samples. We poll back after
+         * 80 ms to close the window/disconnect, so the main loop never waits
+         * for the ADC and heavy UI frames cannot produce stale readings. */
+        if (s_win_phase == 0) {
+            if (now - s_last < 1000000) return;
+            s_last = now;
+            s_win_t0 = now;
+            gpio_set_level(VBAT_EN_GPIO, 1);
+            audio_bat_window_start(now);
+            s_win_phase = 1;
+            return;
+        }
+        if (now - s_win_t0 < 80000) return;
+        int raw = 0;
+        int n = audio_bat_window_end(&raw);
+        gpio_set_level(VBAT_EN_GPIO, 0);
+        s_win_phase = 0;
+        if (n < 64) return;   /* incomplete / stale window: keep old value */
+        int mv = 0;
+        if (!board_adc1_raw_to_mv(VBAT_ATTEN, raw, &mv)) mv = raw * 3300 / 4095;
+        s_mv = mv * 2;
+        ESP_LOGI(TAG, "VBAT %d mV (raw=%d, pin=%d mV, n=%d audio)",
+                 s_mv, raw, mv, n);
+        return;
+    }
+
     if (now - s_last < 1000000) return;   /* ~1 Hz */
     s_last = now;
 
