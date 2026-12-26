@@ -67,6 +67,7 @@ _Static_assert(sizeof(sat_hdr_t) <= SAT_HDR_BYTES, "satellite header too large")
 _Static_assert(sizeof(sat_hdr_v2_t) == 36, "legacy satellite header layout changed");
 
 static bool s_ready, s_store_ok;
+static uint32_t s_gen;
 static SemaphoreHandle_t s_lock;
 static sat_hdr_t s_idx[SAT_SLOTS];
 static uint8_t s_idx_state[SAT_SLOTS];   /* 1 = valid, 2 = empty/invalid */
@@ -360,6 +361,8 @@ static bool decode_pal16(const uint8_t *b, int len, uint16_t **out_px,
 }
 
 /* ---------------- public API ---------------- */
+uint32_t track_img_generation(void) { return s_gen; }
+
 void track_img_invalidate(void) {
     lock();
     cache_clear_locked();
@@ -380,7 +383,7 @@ bool track_img_clear_legacy_slot(int track_slot) {
         s_idx_state[i] = 2;
         any = true;
     }
-    if (any) ext_flash_flush();
+    if (any) { ext_flash_flush(); s_gen++; }
     cache_remove_legacy_slot_locked(track_slot);
     unlock();
     if (any) ESP_LOGI(TAG, "cleared legacy satellite image track=%d", track_slot);
@@ -412,7 +415,7 @@ bool track_img_clear_for(int track_slot, const rb_uuid_t *uuid) {
         s_idx_state[i] = 2;
         any = true;
     }
-    if (any) ext_flash_flush();
+    if (any) { ext_flash_flush(); s_gen++; }
     cache_remove_locked(track_slot, uuid);
     unlock();
     if (any) ESP_LOGI(TAG, "cleared satellite track=%d uuid_bound=%d",
@@ -449,6 +452,7 @@ static bool reassign_locked(const rb_uuid_t *uuid, int old_track_slot,
             return false;
         s_idx[phys] = nh;
         s_idx_state[phys] = 1;
+        s_gen++;
         cache_remove_locked(old_track_slot, uuid);
         cache_remove_locked(new_track_slot, uuid);
         ESP_LOGI(TAG, "reassigned satellite uuid track %d -> %d (slot %d)",
@@ -469,6 +473,7 @@ static bool reassign_locked(const rb_uuid_t *uuid, int old_track_slot,
         !ext_flash_flush())
         return false;
     s_idx[phys] = nh;
+    s_gen++;
     cache_remove_locked(old_track_slot, NULL);
     cache_remove_locked(new_track_slot, NULL);
     ESP_LOGI(TAG, "reassigned satellite track %d -> %d (slot %d)",
@@ -506,6 +511,7 @@ bool track_img_clear_all(void) {
     }
     ext_flash_flush();
     cache_clear_locked();
+    s_gen++;
     unlock();
     ESP_LOGI(TAG, "cleared all satellite slots ok=%d", ok);
     return ok;
@@ -554,6 +560,7 @@ static bool save_locked(int track_slot, const rb_uuid_t *uuid,
     }
     s_idx[slot] = hd;
     s_idx_state[slot] = 1;
+    s_gen++;
     if (old_slot >= 0 && old_slot != slot) {
         if (ext_flash_erase_sector(slot_off(old_slot))) {
             s_idx_state[old_slot] = 2;

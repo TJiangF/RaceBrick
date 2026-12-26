@@ -290,75 +290,90 @@ static void f1_icon(int kind, int x, int y, uint16_t accent) {
     }
 }
 
+static int home_index_clamped(void) {
+    if (g.homeIndex < 0 || g.homeIndex >= 5) {
+        g.homeIndex = 0;
+    }
+    return g.homeIndex;
+}
+
+static int home_cache_key(void) {
+    int idx = g.homeIndex;
+    if (idx < 0 || idx >= 5) idx = 0;
+    return (idx & 7) | ((g.ui_style & 1) << 3) |
+           ((g.theme_light & 1) << 4) | ((g.set_lang & 1) << 5);
+}
+
 static void render_home_f1(void) {
     gfx_fill(0, 0, CW, CH, PAL.stage);
     /* carbon diagonal texture, intentionally very low contrast */
     for (int i = -CH; i < CW; i += 12) {
         gfx_line(i, 0, i + CH, CH, PAL.line2);
     }
-    f1_header("RACEBRICK");
-    gfx_text(10, 27, "MAIN MENU", PAL.dim, 1);
+    /* Brand header (no MAIN MENU subtitle); checker kept clear of battery pill. */
+    gfx_fill(0, 0, CW, 4, PAL.cyan);
+    gfx_text(8, 8, "RACEBRICK", PAL.white, 2);
+    int brand_w = gfx_text_w("RACEBRICK", 2);
+    f1_checker(8 + brand_w + 10, 8, 20, 12, 4, PAL.white, PAL.stage);
 
-    static const char *items[4] = {"SPORTS", "NAV", "MEDIA", "SET"};
-    static const char *nums[4] = {"01", "02", "03", "04"};
-    static const uint16_t accents[4] = {HOMEF1_RED, HOMEF1_TEAL, HOMEF1_ORANGE, HOMEF1_SILVER};
-    const int margin = 8, gap = 3;
-    const int top = 42, bottom = HINT_Y - 2;
-    const int h = (bottom - top - gap * 3) / 4;
-    for (int i = 0; i < 4; i++) {
+    static const char *items[5] = {"SPORTS", "NAVIGATION", "MEDIA", "RACING", "SETTINGS"};
+    static const char *nums[5] = {"01", "02", "03", "04", "05"};
+    static const uint16_t accents[5] = {HOMEF1_RED, HOMEF1_TEAL, HOMEF1_ORANGE,
+                                        HOMEF1_RED, HOMEF1_SILVER};
+    int sel = home_index_clamped();
+    const int margin = 8, gap = 2;
+    const int top = 27, bottom = CH - 6;
+    const int h = (bottom - top - gap * 4) / 5;
+    for (int i = 0; i < 5; i++) {
         int y = top + i * (h + gap);
-        bool on = i == g.homeIndex;
+        bool on = i == sel;
         f1_panel(margin, y, CW - margin * 2, h, on, accents[i]);
-        int isz = h - 4;
+        int isz = h - 2;
         if (isz < 20) isz = 20;
-        row_ui_draw_home_icon_rect(margin + 7, y + (h - isz) / 2, i, isz, isz);
-        int tx = margin + 7 + isz + 10;
-        int ty = y + (h - 14) / 2;
-        gfx_text(tx, ty, nums[i], accents[i], 1);
-        gfx_text(tx + 26, ty, items[i], on ? PAL.white : PAL.text, 2);
-        gfx_text_right(CW - margin - 10, ty,
-                       on ? "SELECTED" : "STANDBY", on ? accents[i] : PAL.dim, 0);
+        row_ui_draw_home_icon_rect(margin + 8, y + (h - isz) / 2, i, isz, isz);
+        int tx = margin + 8 + isz + 10;
+        int ty = y + (h - 25) / 2;
+        gfx_text(tx, ty, items[i], on ? PAL.white : PAL.text, 3);
+        gfx_text_right(CW - margin - 10, y + (h - 9) / 2, nums[i],
+                       on ? accents[i] : PAL.dim, 0);
     }
-    gfx_text_center(CW / 2, HINT_Y, "ROTATE SELECT - PUSH OPEN", PAL.dim, 0);
 }
 
 static void render_home_draw(void) {
     if (f1_ui()) { render_home_f1(); return; }
     gfx_fill(0, 0, CW, CH, PAL.stage);
-    gfx_text(10, 7, "RACEBRICK", PAL.white, 2);
-    gfx_fill(10, 27, 102, 3, PAL.cyan);
-    gfx_fill(114, 27, 18, 3, PAL.dim);
+    gfx_text(10, 2, "RACEBRICK", PAL.white, 2);
+    gfx_fill(10, 20, 102, 3, PAL.cyan);
+    gfx_fill(114, 20, 18, 3, PAL.dim);
 
-    static const char *items[4] = {"SPORTS", "NAV", "MEDIA", "SET"};
-    static const char *nums[4] = {"01", "02", "03", "04"};
-    const int margin = 8, gap = 3;
-    const int top = 34, bottom = HINT_Y - 2;
-    const int h = (bottom - top - gap * 3) / 4;
-    for (int i = 0; i < 4; i++) {
+    static const char *items[5] = {"SPORTS", "NAVIGATION", "MEDIA", "RACING", "SETTINGS"};
+    static const char *nums[5] = {"01", "02", "03", "04", "05"};
+    int sel = home_index_clamped();
+    const int margin = 8, gap = 2;
+    const int top = 27, bottom = CH - 1;
+    const int h = (bottom - top - gap * 4) / 5;
+    for (int i = 0; i < 5; i++) {
         int y = top + i * (h + gap);
-        bool on = i == g.homeIndex;
+        bool on = i == sel;
         panel_box(margin + 6, y, CW - (margin + 6) * 2, h, on, false);
         if (on) {
             gfx_fill(margin + 9, y + 3, 4, h - 6, PAL.cyan);
             gfx_fill(margin + 9, y + 3, CW - (margin + 6) * 2 - 6, 3, PAL.cyan);
         }
-        int isz = h - 4;
+        int isz = h - 2;
         if (isz < 20) isz = 20;
         row_ui_draw_home_icon_rect(margin + 14, y + (h - isz) / 2, i, isz, isz);
         int tx = margin + 14 + isz + 12;
-        int ty = y + (h - 14) / 2;
-        gfx_text(tx, ty, nums[i], on ? PAL.cyan : PAL.dim, 1);
-        gfx_text(tx + 28, ty, items[i], on ? PAL.cyan : PAL.white, 2);
+        gfx_text(tx, y + (h - 11) / 2, nums[i], on ? PAL.cyan : PAL.dim, 1);
+        gfx_text(tx + 26, y + (h - 21) / 2, items[i], on ? PAL.cyan : PAL.white, 3);
     }
-    gfx_text_center(CW / 2, HINT_Y, "ROTATE SELECT - PUSH OPEN", PAL.dim, 0);
 }
 
 static uint16_t *s_home_cache;
 static int s_home_cache_key = -1;
 
 static void render_home(void) {
-    int key = (g.homeIndex & 3) | ((g.ui_style & 1) << 2) |
-              ((g.theme_light & 1) << 3) | ((g.set_lang & 1) << 4);
+    int key = home_cache_key();
     size_t fb_bytes = (size_t)LCD_W * LCD_H * sizeof(uint16_t);
     if (s_home_cache && s_home_cache_key == key) {
         /* gfx_clear() defers the full-screen clear until the next draw call;
@@ -380,8 +395,7 @@ static void render_home(void) {
 
 bool screens_home_cache_valid(void) {
     if (!s_home_cache) return false;
-    int key = (g.homeIndex & 3) | ((g.ui_style & 1) << 2) |
-              ((g.theme_light & 1) << 3) | ((g.set_lang & 1) << 4);
+    int key = home_cache_key();
     return s_home_cache_key == key;
 }
 
@@ -1002,51 +1016,61 @@ static void track_grid_move(int *idx, int n, int d, int lr) {
     *idx = ((*idx + step) % n + n) % n;
 }
 
-/* Tracks / Track Edit are a single-column list on 6.0 so the rotary encoder
- * can step through every track with UP/DOWN. */
+/* Tracks / Track Edit: 3 large cards per page spanning the full logical
+ * height (rotary encoder moves across pages; all tracks stay reachable). */
 static void render_track_grid(const char *title, int sel, bool edit_mode,
                               const char *right_info) {
     gfx_fill(0, 0, CW, CH, PAL.stage);
-    title_c(title, 2);
+    if (UI_W > 320) gfx_text(8, 2, title, PAL.cyan, 2);
+    else gfx_text(8, 2, title, PAL.cyan, 1);
     if (right_info && right_info[0]) gfx_text_right(TOP_R, 4, right_info, PAL.dim, 0);
     if (!g.ntracks) {
-        hint_c("(NO TRACKS)", 80);
-        hint_c("BACK EXIT", HINT_Y);
+        hint_c("(NO TRACKS)", 100);
         return;
     }
     if (sel < 0) sel = 0;
     if (sel >= g.ntracks) sel = g.ntracks - 1;
-    const int K = (CH >= 300) ? 5 : 4;
+    const int K = 3;
     int start, end;
     windowed(g.ntracks, sel, K, &start, &end);
-    const int top = 24, bottom = HINT_Y - 4;
-    const int rh = (bottom - top) / K;
+    const int top = 22;
+    const int bottom = CH - 12;
+    const int gap = 4;
+    const int stride = (bottom - top) / K;
+    const int ph = stride - gap;
+    const int iw = (CW > 330) ? 132 : 124;
+    const int ih = ph - 6;
     for (int i = start; i < end; i++) {
         track_t *t = &g.tracks[i];
-        int y = top + (i - start) * rh;
-        int ph = rh - 4;
+        int y = top + (i - start) * stride;
         bool on = i == sel;
-        panel_box(8, y, CW - 16, ph, on, false);
-        if (on) gfx_rect(7, y - 1, CW - 14, ph + 2, PAL.cyan);
-        int tw = 48, th = ph - 8;
-        if (th > 44) th = 44;
-        if (th < 12) th = 12;
-        map_draw_thumb(14, y + 4, tw, th, t, on ? PAL.yellow : PAL.curtrace);
-        int tx = 14 + tw + 10;
-        gfx_text(tx, y + 6, t->name, on ? PAL.white : PAL.text, 1);
+        panel_box(6, y, CW - 12, ph, on, false);
+        if (on) gfx_rect(5, y - 1, CW - 10, ph + 2, PAL.cyan);
+        int ix = 10, iy = y + (ph - ih) / 2;
+        map_draw_thumb(ix, iy, iw, ih, t, on ? PAL.yellow : PAL.curtrace);
+        int tx = ix + iw + 10;
+        int ty = y + (ph - 29) / 2;
+        gfx_text(tx, ty, t->name, on ? PAL.white : PAL.text, 2);
         char line[48];
         snprintf(line, sizeof line, "%s  %.0fm%s", t->geo ? "GPS" : "LOCAL",
                  (double)t->lengthM, t->reverse ? "  CCW" : "");
-        gfx_text(tx, y + ph - 15, line, PAL.dim, 0);
-        if (on) gfx_text_right(CW - 16, y + 6, ">", PAL.cyan, 1);
+        gfx_text(tx, ty + 18, line, on ? PAL.text : PAL.dim, 1);
+        if (on) gfx_text_right(CW - 14, y + (ph - 11) / 2, ">", PAL.cyan, 1);
     }
-    if (start > 0) gfx_text(CW - 12, top + 2, "^", PAL.cyan, 1);
-    if (end < g.ntracks) gfx_text(CW - 12, bottom - 13, "v", PAL.cyan, 1);
+    /* Compact bottom strip: dim hints on the left, page + scroll marks right.
+     * Keep the right side clear of the fixed bench FPS counter at the very
+     * bottom-right corner (debug builds; 44 px on 480, same logical ratio). */
+    const int by = CH - 15;
+    gfx_text(6, by, edit_mode ? "ROTATE  PUSH EDIT  BACK" : "ROTATE  PUSH OPEN  BACK",
+             PAL.dim, 0);
     char page[16];
     snprintf(page, sizeof page, "%d/%d", sel + 1, g.ntracks);
-    gfx_text_right(CW - 8, HINT_Y, page, PAL.cyan, 0);
-    hint_c(edit_mode ? "ROTATE SELECT - PUSH EDIT - BACK"
-                     : "ROTATE SELECT - PUSH OPEN - BACK", HINT_Y);
+    int pw = gfx_text_w(page, 0);
+    int safe_r = CW - (UI_W > 320 ? 38 : 48);
+    int px = safe_r - pw;
+    gfx_text_right(safe_r, by, page, PAL.cyan, 0);
+    if (start > 0) gfx_text(px - 14, by, "^", PAL.cyan, 0);
+    if (end < g.ntracks) gfx_text(px - 26, by, "v", PAL.cyan, 0);
 }
 
 /* ================= TRACK EDIT ================= */
@@ -2135,7 +2159,7 @@ static void render_naming(void) {
 static void render_track_list(void) {
     char info[32];
     int used = tstore_count(), cap = tstore_capacity();
-    snprintf(info, sizeof info, "%d/%d  %dK FREE", used, cap, (cap - used) * 4);
+    snprintf(info, sizeof info, "%d/%d", used, cap);
     render_track_grid("TRACKS", g.cursor, false, info);
 }
 
@@ -3718,6 +3742,9 @@ void screens_enter(scid_t id) {
     s_map_ready = false;
     nav_set_active(false);
     switch (id) {
+    case SC_HOME:
+        if (g.homeIndex < 0 || g.homeIndex >= 5) g.homeIndex = 0;
+        break;
     case SC_IMU_CALIB:
         g.imu_phase = 0; g.imu_ns = 0; g.imu_progress = 0; g.imu_stable = false;
         g.imu_doneTimer = 0;
@@ -4385,14 +4412,16 @@ void screens_handle(const event_t *ev) {
     switch (g.cur) {
     case SC_HOME:
         if (ev->type != EV_PRESS) return;
+        if (g.homeIndex < 0 || g.homeIndex >= 5) g.homeIndex = 0;
         if (ev->button == BTN_UP || ev->button == BTN_LEFT) {
-            g.homeIndex = (g.homeIndex + 3) % 4;
+            g.homeIndex = (g.homeIndex + 4) % 5;
         } else if (ev->button == BTN_DOWN || ev->button == BTN_RIGHT) {
-            g.homeIndex = (g.homeIndex + 1) % 4;
+            g.homeIndex = (g.homeIndex + 1) % 5;
         } else if (ev->button == BTN_PUSH || ev->button == BTN_OK) {
             if (g.homeIndex == 0) app_go(SC_SPORTS_MENU, 1);
             else if (g.homeIndex == 1) app_go(SC_NAV_MENU, 1);
             else if (g.homeIndex == 2) { app_go(SC_MEDIA, 1); g.entered = true; }
+            else if (g.homeIndex == 3) app_go(SC_RACE_MENU, 1);
             else { app_go(SC_SETTINGS, 1); g.entered = true; }
         }
         break;
@@ -5534,7 +5563,7 @@ void screens_chrome(void) {
     g.statusColor = PAL.dim;
     for (int i = 0; i < LED_COUNT; i++) g.leds[i] = 0;
     switch (g.cur) {
-    case SC_HOME: snprintf(g.status, sizeof g.status, i18n_is_zh() ? "主菜单" : "MAIN MENU"); break;
+    case SC_HOME: g.status[0] = 0; break;   /* full-page home has no status pill */
     case SC_SPORTS_MENU: case SC_ROWING_MENU: case SC_ROWING_TRAIN:
     case SC_ROWING_RECORDS: case SC_ROWING_RECORD_DETAIL:
         row_ui_chrome(g.status, sizeof g.status, &g.statusColor);

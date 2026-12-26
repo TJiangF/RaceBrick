@@ -36,3 +36,5 @@ bool track_img_info_for(int track_slot, const rb_uuid_t *uuid,
                         int *w, int *h,
                         float *x0, float *y0, float *x1, float *y1);
 void track_img_invalidate(void);
+/* Monotonic generation bumped on save/clear/reassign/clear_all (thumb cache key). */
+uint32_t track_img_generation(void);

@@ -3,8 +3,10 @@
 #include "theme.h"
 #include "util.h"
 #include "track_img.h"
+#include "esp_heap_caps.h"
 #include <math.h>
 #include <string.h>
+#include <stdlib.h>
 
 #define GRID 8
 
@@ -406,8 +408,69 @@ void map_jitter_dot(tmap_t *m, float seed, uint16_t color) {
 
 /* ---------- thumbnails / meters / icons ---------- */
 
-void map_draw_thumb(int x, int y, int w, int h, const track_t *t, uint16_t color) {
-    gfx_fill(x, y, w, h, PAL.mapbg);
+/* ---- rendered thumbnail cache (full card map: satellite + track line) ----
+ * Rebuilding a 130x58 satellite-blended thumbnail every frame was ~44 ms for
+ * 3 rows on ST7796; cache the finished logical RGB565 thumbnail per track and
+ * color, invalidated by geometry hash / satellite generation / palette. */
+#define THUMB_CACHE_N 32
+typedef struct {
+    bool valid;
+    uint16_t *px;
+    int w, h;
+    uint32_t pts_hash;
+    uint32_t img_gen;
+    uint16_t mapbg;
+    uint16_t color;
+    int track_slot;
+    rb_uuid_t track_id;
+    uint32_t used;
+} thumb_entry_t;
+
+static thumb_entry_t s_thumbs[THUMB_CACHE_N];
+static uint32_t s_thumb_tick;
+
+static uint32_t thumb_pts_hash(const track_t *t) {
+    uint32_t h = 2166136261u;
+    const uint8_t *p = (const uint8_t *)t->points;
+    size_t n = sizeof(pt_t) * (size_t)t->N;
+    for (size_t i = 0; i < n; i++) { h ^= p[i]; h *= 16777619u; }
+    return h;
+}
+
+static void thumb_put(uint16_t *buf, int w, int h, int x, int y, uint16_t c) {
+    if (x < 0 || y < 0 || x >= w || y >= h) return;
+    buf[(size_t)y * w + x] = c;
+}
+
+static void thumb_fill(uint16_t *buf, int w, int h, int x, int y,
+                       int bw, int bh, uint16_t c) {
+    int x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y;
+    int x1 = x + bw > w ? w : x + bw, y1 = y + bh > h ? h : y + bh;
+    if (x1 <= x0 || y1 <= y0) return;
+    for (int yy = y0; yy < y1; yy++) {
+        uint16_t *row = buf + (size_t)yy * w;
+        for (int xx = x0; xx < x1; xx++) row[xx] = c;
+    }
+}
+
+static void thumb_line(uint16_t *buf, int w, int h, int x0, int y0,
+                       int x1, int y1, uint16_t c, int thick) {
+    int dx = abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
+    int dy = -abs(y1 - y0), sy = y0 < y1 ? 1 : -1;
+    int err = dx + dy;
+    for (;;) {
+        thumb_fill(buf, w, h, x0, y0, thick, thick, c);
+        if (x0 == x1 && y0 == y1) break;
+        int e2 = 2 * err;
+        if (e2 >= dy) { err += dy; x0 += sx; }
+        if (e2 <= dx) { err += dx; y0 += sy; }
+    }
+}
+
+static void build_thumb(const track_t *t, int w, int h, uint16_t color,
+                        uint16_t *out) {
+    uint16_t bg = PAL.mapbg;
+    for (int i = 0; i < w * h; i++) out[i] = bg;
     if (!t) return;
     float minX = 1e30f, maxX = -1e30f, minY = 1e30f, maxY = -1e30f;
     for (int i = 0; i < t->N; i++) {
@@ -423,17 +486,131 @@ void map_draw_thumb(int x, int y, int w, int h, const track_t *t, uint16_t color
     if (sy < s) s = sy;
     float ox = (w - rx * s) / 2 - minX * s;
     float oy = (h - ry * s) / 2 - minY * s;
-    sat_draw_view(x, y, w, h, t, s, ox, oy);
+
+    const uint16_t *img = NULL;
+    int iw = 0, ih = 0;
+    float x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    bool have_sat = t->store_slot >= 0 && s > 1e-6f &&
+        track_img_get_for(t->store_slot, &t->id, &img, &iw, &ih,
+                          &x0, &y0, &x1, &y1) &&
+        img && iw > 0 && ih > 0 && x1 > x0 && y1 > y0;
+    if (have_sat) {
+        float inv = 1.0f / s;
+        float bw = 1.0f / (x1 - x0);
+        float bh = 1.0f / (y1 - y0);
+        for (int ty = 0; ty < h; ty++) {
+            float wy = ((float)h - (ty + 0.5f) - oy) * inv;
+            if (wy < y0 || wy > y1) continue;
+            int v = (int)((y1 - wy) * bh * (float)(ih - 1) + 0.5f);
+            if (v < 0) v = 0; else if (v >= ih) v = ih - 1;
+            const uint16_t *row = img + (size_t)v * iw;
+            uint16_t *dst = out + (size_t)ty * w;
+            float fa = x0 * s + ox - 0.5f;
+            float fb = x1 * s + ox - 0.5f;
+            int sx0 = (int)ceilf(fa), sx1 = (int)floorf(fb);
+            if (sx0 < 0) sx0 = 0;
+            if (sx1 >= w) sx1 = w - 1;
+            if (sx1 < sx0) continue;
+            float uf = (((sx0 + 0.5f) - ox) * inv - x0) * bw * (float)(iw - 1);
+            float ustep = inv * bw * (float)(iw - 1);
+            for (int tx = sx0; tx <= sx1; tx++) {
+                int u = (int)(uf + 0.5f);
+                if (u < 0) u = 0; else if (u >= iw) u = iw - 1;
+                dst[tx] = blend50(row[u], bg);
+                uf += ustep;
+            }
+        }
+    }
     int step = w >= 100 ? 2 : 4;
     int thick = w >= 100 ? 2 : 1;
     int lpx = 0, lpy = 0;
     for (int i = 0; i < t->N; i += step) {
-        int px = x + (int)lroundf(t->points[i].x * s + ox);
-        int py = y + h - (int)lroundf(t->points[i].y * s + oy);   /* north up */
-        if (i > 0) gfx_line(lpx, lpy, px, py, color);
-        gfx_fill(px, py, thick, thick, color);
+        int px = (int)lroundf(t->points[i].x * s + ox);
+        int py = h - (int)lroundf(t->points[i].y * s + oy);   /* north up */
+        if (i > 0) thumb_line(out, w, h, lpx, lpy, px, py, color, thick);
+        thumb_fill(out, w, h, px, py, thick, thick, color);
         lpx = px;
         lpy = py;
+    }
+}
+
+void map_draw_thumb(int x, int y, int w, int h, const track_t *t, uint16_t color) {
+    if (!t || w <= 0 || h <= 0) {
+        if (w > 0 && h > 0) gfx_fill(x, y, w, h, PAL.mapbg);
+        return;
+    }
+    uint32_t ph = thumb_pts_hash(t);
+    uint32_t gen = track_img_generation();
+    uint16_t bg = PAL.mapbg;
+    thumb_entry_t *hit = NULL;
+    for (int i = 0; i < THUMB_CACHE_N; i++) {
+        thumb_entry_t *e = &s_thumbs[i];
+        if (!e->valid || !e->px) continue;
+        if (e->w != w || e->h != h || e->color != color || e->mapbg != bg ||
+            e->pts_hash != ph || e->img_gen != gen ||
+            e->track_slot != t->store_slot || !rb_uuid_equal(&e->track_id, &t->id))
+            continue;
+        e->used = ++s_thumb_tick;
+        hit = e;
+        break;
+    }
+    if (!hit) {
+        thumb_entry_t *dst = NULL;
+        for (int i = 0; i < THUMB_CACHE_N; i++) {
+            if (!s_thumbs[i].valid) { dst = &s_thumbs[i]; break; }
+        }
+        if (!dst) {
+            uint32_t oldest = 0xFFFFFFFFu;
+            for (int i = 0; i < THUMB_CACHE_N; i++)
+                if (s_thumbs[i].used < oldest) { oldest = s_thumbs[i].used; dst = &s_thumbs[i]; }
+        }
+        if (dst) {
+            size_t bytes = (size_t)w * (size_t)h * sizeof(uint16_t);
+            uint16_t *px = (uint16_t *)heap_caps_malloc(
+                bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (px) {
+                build_thumb(t, w, h, color, px);
+                free(dst->px);
+                memset(dst, 0, sizeof(*dst));
+                dst->valid = true;
+                dst->px = px;
+                dst->w = w; dst->h = h;
+                dst->pts_hash = ph;
+                dst->img_gen = gen;
+                dst->mapbg = bg;
+                dst->color = color;
+                dst->track_slot = t->store_slot;
+                dst->track_id = t->id;
+                dst->used = ++s_thumb_tick;
+                hit = dst;
+            }
+        }
+    }
+    if (hit) {
+        gfx_blit(x, y, hit->px, w, h, w);
+        return;
+    }
+    /* OOM fallback: render direct without caching. */
+    gfx_fill(x, y, w, h, PAL.mapbg);
+    float minX = 1e30f, maxX = -1e30f, minY = 1e30f, maxY = -1e30f;
+    for (int i = 0; i < t->N; i++) {
+        if (t->points[i].x < minX) minX = t->points[i].x;
+        if (t->points[i].x > maxX) maxX = t->points[i].x;
+        if (t->points[i].y < minY) minY = t->points[i].y;
+        if (t->points[i].y > maxY) maxY = t->points[i].y;
+    }
+    int pad = 4;
+    float rx = maxX - minX; if (rx == 0) rx = 1;
+    float ry = maxY - minY; if (ry == 0) ry = 1;
+    float s = (w - 2 * pad) / rx, sy = (h - 2 * pad) / ry;
+    if (sy < s) s = sy;
+    float ox = (w - rx * s) / 2 - minX * s;
+    float oy = (h - ry * s) / 2 - minY * s;
+    sat_draw_view(x, y, w, h, t, s, ox, oy);
+    for (int i = 0; i < t->N; i += 4) {
+        int px = x + (int)lroundf(t->points[i].x * s + ox);
+        int py = y + h - (int)lroundf(t->points[i].y * s + oy);
+        gfx_fill(px, py, 2, 2, color);
     }
 }
 

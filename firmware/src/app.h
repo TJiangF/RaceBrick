@@ -71,7 +71,7 @@ typedef struct {
 
 typedef struct {
     /* ---- global ---- */
-    int homeIndex;
+    int homeIndex;                /* 0 SPORTS, 1 NAVIGATION, 2 MEDIA, 3 RACING, 4 SETTINGS */
     scid_t back[16]; int back_n;
     int settings_sel;
     track_t *tracks; int ntracks; int tracks_cap;   /* PSRAM-backed dynamic */
@@ -308,7 +308,7 @@ bool row_ui_leds(void);
 void row_dbg_gps_fake(bool on, double lat, double lon, float kmh, float turn_deg_s, int fix);
 void row_dbg_gps_fix(int fix);
 #endif
-/* 主页图标：0 = SPORTS（奖杯），1..3 = 现有 NAV / MEDIA / SET */
+/* 主页图标：0 SPORTS, 1 NAVIGATION, 2 MEDIA, 3 RACING(旗), 4 SETTINGS */
 void row_ui_draw_home_icon(int x, int y, int idx);
 void row_ui_draw_home_icon_rect(int x, int y, int idx, int dw, int dh);
 void app_reload_logs(void);

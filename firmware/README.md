@@ -64,7 +64,7 @@ pio device monitor -p /dev/cu.usbmodem* -b 115200         # USB 控制台日志�
 ### 页面布局（240px 逻辑全高 / 480×320 显示适配）
 - 移除顶部时钟 + 10 颗模拟 LED、以及底部状态栏；页面占满全屏。
 - LED 效果全部由真实 WS2812 实现；底部状态改为**左下角小胶囊**，电量在右上角，Toast 浮层（临时占用底部状态胶囊区域，避免遮挡列表/按钮/提示）。
-- 列表随高度增加可见行数（Settings 6 行、Track List 4、History 4、History Detail 5、Track Edit 4）。
+- 列表随高度增加可见行数（Settings 6 行、History 4、History Detail 5）；**主页 5 项整页大图标/大字（SPORTS / NAVIGATION / MEDIA / RACING / SETTINGS，无底部提示/MAIN MENU 副标题）**，**Track List / Track Edit 每页 3 条整页大卡片**（大尺寸卫星图缩略图 + 名称/GPS/长度大字，底部小页码与滚动指示）。
 - **480×320 ST7796 缩放（`-st7796` / `-st7796-dbg`）**：页面仍按 320×240 的设计比例绘制，但统一映射到 **360×240 逻辑画布**，再经 `UI_SCALE = LCD_W / UI_W`（480/360 = **4/3**）等比输出到 480×320 物理帧缓冲；320×240（ST7789 默认 env）保持逻辑 1:1。字号在 480 下整体上调一档（正文 scale 0→1、标题 1→2），像素/F1 主题共用同一套逻辑坐标，中文/F1 字体按逻辑像素块缩放（`gfx_pixel` 连续块覆盖，笔画不丢列），避免 4/3 采样断笔。`gfx_blit`/`gfx_blit_indexed` 支持最近邻缩放；Logo/图标（`HOME_LOGOS`/`F1_HOME_LOGOS`、`SPORT_*`、`VEH_LOGOS`、启动 `BOOT_LOGO`）全部保留原图稿，按行高/卡片尺寸等比放大显示。
 - 各页面已按逻辑画布重新排布：列表行高/边距/状态胶囊/确认弹窗/Toast、设置/声音/赛道/车辆/历史/性能记录与详情、GPS 调试含雷达与 NMEA 框、Rowing 训练 4 页与记录、Media 封面+歌词+底栏+8 项菜单、Phone Map 帧按物理全屏最近邻缩放、Media 封面局部刷新/覆盖层测试按 `UI_SCALE` 同步物理矩形；顶部右侧文字统一避让电池/WiFi 胶囊。
 - 调试接口：`GET /api/fb[?f=1]` 导出当前物理帧缓冲（320×240 或 480×320 RGB565；`f=1` 冻结渲染避免撕裂），`GET /api/goto?n=<scid>&e=1` 跳页。
@@ -158,7 +158,7 @@ pio device monitor -p /dev/cu.usbmodem* -b 115200         # USB 控制台日志�
 
 - **通用操作**：旋转 = `BTN_UP`/`BTN_DOWN`（单列列表逐项移动/切换；编辑态调值：顺时针/`DOWN` 增大或下一项，`UP` 减小）；PUSH = 进入/确认/开始/结束；BACK = 返回/取消；HOME 短按 = 回主页根（overlay 中等同取消/否，比赛/录制中忽略）。`HOME+旋转` 的 `LEFT/RIGHT` 仅作兼容快捷，不再是唯一入口。
 - **编辑模式统一**：PUSH 进入编辑 → 旋转调值 → PUSH 保存（留在原页面并提示 SETTING SAVED/FIELD SET/COLOR SAVED/VALUE SET）→ BACK 取消编辑（恢复原值、提示 EDIT CANCELLED，留在原页面）；非编辑态 BACK 才返回上一页。
-- **单列列表/旋转直达**：主页 4 项（SPORTS / NAV / MEDIA / SET）单列；Sports 2 项单列；车辆选择 6 项单列滚动（图标+颜色保留）；Track List / Track Edit 单列赛道列表（缩略图+名称+GPS/LOCAL+长度，可滚动）；Performance 未进入时 3 项模式列表；Track Naming 旋转循环字母。
+- **单列列表/旋转直达**：主页 5 项（SPORTS / NAVIGATION / MEDIA / RACING / SETTINGS）单列整页大卡；Sports 仅 ROWING 单卡；车辆选择 6 项单列滚动（图标+颜色保留）；Track List / Track Edit 每页 3 条大图赛道卡（卫星图层缩略图+名称+GPS/LOCAL+长度，可跨页滚动）；Performance 未进入时 3 项模式列表；Track Naming 旋转循环字母。
 - **可直接旋转调值**：Settings（Brightness / LED Bright / Launch G 编辑态旋转 ±10 / ±5，其他项 PUSH 切换；非编辑态 HOME+旋转 兼容）；Media Color（Black%/Near Blk ±5）；Sound（Volume 编辑态 ±10）；Track Start 5 项列表（START / WIDTH / OFFSET / DIR / SAVE，0..3 PUSH 进入编辑旋转调整，SAVE 提交）；Section Marking 旋转移动分段位置。
 - **子页/面板**：Racing 面板旋转切换 4 页（保持 HOME+旋转兼容）；Rowing 训练 4 页旋转切换；Rowing 记录详情旋转切上下一条记录、PUSH 翻 4 个子页；GPS Debug 旋转翻 2 个子页。
 - **PERF 记录**：Performance 页旋转下进入 `PERFORMANCE RECORDS`，旋转选择记录、PUSH 详情、BACK 返回；详情页旋转也可切换记录、BACK 返回。

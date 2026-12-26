@@ -24,6 +24,7 @@
 #include "storage_layout.h"
 #include "staging.h"
 #include "perf_store.h"
+#include "track_img.h"
 #include "math.h"
 #include "string.h"
 #include <stdio.h>
@@ -197,10 +198,11 @@ void app_back(void) {
 }
 
 void app_go_home_to(int idx) {
-    /* Home is a single-column 4-item list (SPORTS / NAV / MEDIA / SET).
+    /* Home is a single-column 5-item list
+     * (SPORTS / NAVIGATION / MEDIA / RACING / SETTINGS).
      * Returning to the navigation root selects item `idx` and clears the
      * back stack so no finished workflow stays underneath it. */
-    g.homeIndex = (idx >= 0 && idx < 4) ? idx : 0;
+    g.homeIndex = (idx >= 0 && idx < 5) ? idx : 0;
     app_go(SC_HOME, 1);
     g.back_n = 0;
 }
@@ -308,7 +310,8 @@ void app_update(float dt) {
  * per-page status is a compact overlay for screens that need it. */
 static void render_status_overlay(void) {
     if (!g.status[0] || g.cur == SC_NAV || g.cur == SC_PHONE || g.cur == SC_MEDIA ||
-        g.cur == SC_ROWING_TRAIN) return;
+        g.cur == SC_ROWING_TRAIN || g.cur == SC_HOME ||
+        g.cur == SC_TRACK_LIST || g.cur == SC_TRACK_EDIT) return;
     int w = gfx_text_w(g.status, 0) + 10;
     if (w > UI_W - 8) w = UI_W - 8;
     int x = 4, y = UI_H - 18;
@@ -704,6 +707,23 @@ static uint32_t static_screen_key(scid_t id, bool *cacheable) {
         KH(storage_layout_moto_bytes());
         return h;
     }
+    if (id == SC_TRACK_LIST || id == SC_TRACK_EDIT) {
+        /* Static cache while the Tracks page is idle (only re-render when the
+         * selection, track table, satellite generation or theme changes). */
+        *cacheable = true;
+        KH(id); KH(id == SC_TRACK_LIST ? g.cursor : g.sel);
+        KH(g.ntracks); KH(tstore_count()); KH(tstore_capacity());
+        KH(g.theme_light); KH(g.ui_style); KH(g.set_lang);
+        KH(track_img_generation());
+        for (int i = 0; i < g.ntracks; i++) {
+            const track_t *t = &g.tracks[i];
+            KH(t->store_slot); KH(t->revision);
+            KH(t->id.b[0]); KH(t->id.b[7]); KH(t->id.b[15]);
+            KH((uint8_t)t->name[0]); KH((uint8_t)t->name[1]);
+            KH((uint8_t)t->name[2]); KH((uint8_t)t->name[3]);
+        }
+        return h;
+    }
     #undef KH
     *cacheable = false;
     return 0;
@@ -716,9 +736,11 @@ void app_render(void) {
     static uint32_t s_static_key;
     static bool s_static_overlay_prev;
     static bool s_static_toast_prev;
-    bool home_static = (g.cur == SC_HOME && last_screen == SC_HOME &&
-                        screens_home_cache_valid());
     bool had_toast = (g.toastT > 0 && g.toastMsg[0]);
+    bool home_static = (g.cur == SC_HOME && last_screen == SC_HOME &&
+                        screens_home_cache_valid() &&
+                        !g.overlay_active && !s_static_overlay_prev &&
+                        !had_toast && !s_static_toast_prev);
     bool key_ok = false;
     uint32_t skey = static_screen_key(g.cur, &key_ok);
     bool static_skip = (!home_static && key_ok && s_static_valid &&
