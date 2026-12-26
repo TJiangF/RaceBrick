@@ -27,8 +27,8 @@ static const char *TAG = "buzzer";
 #define BEE_MODE        LEDC_LOW_SPEED_MODE
 #define BEE_TIMER       LEDC_TIMER_1
 #define BEE_CHAN        LEDC_CHANNEL_1
-#define BEE_RES         LEDC_TIMER_10_BIT
 #define BEE_CARRIER_HZ  78125
+#define BEE_CARRIER_FAST_HZ 312500          /* 8-bit 80 MHz/256, extra ~24 dB RC */
 #define BEE_DUTY_MID    512
 #define BEE_DUTY_RANGE  500       /* full-scale sample -> +-500 (12..1012) */
 
@@ -36,13 +36,38 @@ static const char *TAG = "buzzer";
 #define OUT_PERIOD_US   (1000000 / OUT_RATE)   /* 125 us */
 #define PB_CAP          (OUT_RATE * 10)        /* 80k samples = 10 s = 160 KB PSRAM */
 #define SRC_CAP         160000                 /* temp resample buffer, 320 KB PSRAM */
-#define OUT_FADE        32                     /* 4 ms */
+#define OUT_FADE        32                     /* 4 ms audio fade */
 #define TASK_STACK      6144                   /* PSRAM stack */
 #define TASK_PRIO       20                     /* high enough to refill 64 ms ring */
 #define TASK_CORE       0                      /* keep off UI/ADC core (CPU1) */
 #define PCM_RING_LEN    512                    /* 64 ms @ 8 kHz, internal DRAM */
 #define PCM_RING_MASK   (PCM_RING_LEN - 1)
 #define OSC_MAX_NOTES   96                     /* copied to DRAM for cache-safe ISR */
+
+/* Silent idle (default) output ramps: S-curve duty 0 <-> mid so the 1uF/2k
+ * high-pass sees no step (C24/R29 fc ~80 Hz). 40 ms pre-roll before audio and
+ * 120 ms tail after fade; 64-segment table is interpolated in the ISR. */
+#define OUT_RAMP_UP_MS      40
+#define OUT_RAMP_DOWN_MS    120
+#define OUT_RAMP_UP_SAMPLES (OUT_RATE * OUT_RAMP_UP_MS / 1000)
+#define OUT_RAMP_DOWN_SAMPLES (OUT_RATE * OUT_RAMP_DOWN_MS / 1000)
+#define RAMP_STEPS      64
+#define RAMP_FULL       (RAMP_STEPS << 16)
+#define RAMP_UP_STEP    ((RAMP_STEPS << 16) / OUT_RAMP_UP_SAMPLES)
+#define RAMP_DOWN_STEP  ((RAMP_STEPS << 16) / OUT_RAMP_DOWN_SAMPLES)
+
+/* MIC playback downward expander: -38 dBFS RMS source threshold, 2:1 below,
+ * 2 ms attack / 180 ms release, 32 ms RMS look-ahead updated every 4 ms
+ * (keeps speech onsets intact while cutting amplified room noise ~ -14 dB
+ * on rms≈60-80 takes). */
+#define MIC_GATE_THR_DB (-38.0f)
+#define MIC_GATE_THR    0.012589f   /* 10^(-38/20) amplitude */
+#define MIC_GATE_ATT_MS 2.0f
+#define MIC_GATE_REL_MS 180.0f
+#define MIC_GATE_ATT_STEP (1.0f / (OUT_RATE * MIC_GATE_ATT_MS / 1000.0f))
+#define MIC_GATE_REL_STEP (1.0f / (OUT_RATE * MIC_GATE_REL_MS / 1000.0f))
+#define MIC_GATE_BLOCK  32          /* 4 ms gain-update block @ 8 kHz */
+#define MIC_GATE_LOOKAHEAD 256      /* 32 ms RMS look-ahead for noise/speech */
 
 static int s_mute_idle_level = 1;
 static int16_t *s_pb_buf;      /* PSRAM rendered output */
@@ -129,12 +154,22 @@ static inline float bq_run(bq_t *b, float x) {
 /* ---------------- callback state ---------------- */
 enum { CB_NONE = 0, CB_BUF = 1, CB_OSC = 2 };
 enum { OSC_TONE_CONT = 0, OSC_TONE_FIXED = 1, OSC_MELODY = 2 };
+enum { STAGE_IDLE = 0, STAGE_UP = 1, STAGE_ACTIVE = 2, STAGE_HOLD = 3, STAGE_DOWN = 4 };
 
 static volatile bool s_cb_active;
 static volatile int s_cb_mode;
+static volatile int s_stage = STAGE_IDLE;
 static bool s_cb_fading;
 static int s_cb_fade_left;
-static volatile bool s_cb_done_flag;
+static volatile bool s_ramp_up_only;
+static volatile bool s_audio_done_flag;
+static volatile bool s_ramp_done_flag;
+static volatile bool s_timer_running;
+static volatile uint32_t s_cb_audio_count;
+static volatile uint32_t s_ramp_idx;
+static volatile int s_idle_mode = BUZZER_IDLE_QUIET;
+static volatile bool s_idle_change;
+static uint16_t s_ramp_tab[RAMP_STEPS + 1];
 
 /* Cache-safe ISR state: everything touched by out_alarm() must live in
  * internal DRAM (no flash/PSRAM) because the GPTimer ISR has ESP_INTR_FLAG_IRAM
@@ -145,6 +180,12 @@ static volatile uint32_t s_ring_wr;
 static volatile uint32_t s_ring_rd;
 static uint32_t s_ring_total;
 static volatile uint32_t s_ring_feed_mark;
+
+/* Current carrier resolution (10-bit 78.125 kHz or 8-bit 312.5 kHz). */
+static volatile int s_res_bits = 10;
+static volatile uint32_t s_duty_mid = BEE_DUTY_MID;
+static volatile uint32_t s_duty_range = BEE_DUTY_RANGE;
+static volatile uint32_t s_duty_max = 1023;
 
 static int16_t s_sine[128];
 static note_t s_osc_notes[OSC_MAX_NOTES];
@@ -168,6 +209,9 @@ static int s_cb_peak;
 static int s_render_peak;
 static float s_render_rms;
 static int s_render_clip;
+static int s_render_gate_thr_db;
+static float s_render_gate_min_db;
+static float s_render_gate_pct;
 
 static inline int64_t IRAM_ATTR now_us(void) { return esp_timer_get_time(); }
 
@@ -187,19 +231,73 @@ int  buzzer_mute_idle(void) { return s_mute_idle_level; }
 /* Direct LEDC low-speed register update (same effect as ledc_set_duty +
  * ledc_update_duty but IRAM-safe, lock-free and ~1 us instead of ~50 us, so it
  * can be called from the GPTimer ISR while caches are disabled). */
-static void IRAM_ATTR set_duty(uint32_t duty) {
-    if (duty > 1023) duty = 1023;
+static void IRAM_ATTR hw_write_duty(uint32_t duty, bool enable_out) {
+    uint32_t mx = s_duty_max;
+    if (duty > mx) duty = mx;
     ledc_dev_t *hw = LEDC_LL_GET_HW();
     ledc_ll_set_duty_int_part(hw, BEE_MODE, BEE_CHAN, duty);
     ledc_ll_set_fade_param(hw, BEE_MODE, BEE_CHAN, 1, 1, 0, 1);
-    ledc_ll_set_sig_out_en(hw, BEE_MODE, BEE_CHAN, true);
+    if (enable_out) ledc_ll_set_sig_out_en(hw, BEE_MODE, BEE_CHAN, true);
     ledc_ll_set_duty_start(hw, BEE_MODE, BEE_CHAN);
     ledc_ll_ls_channel_update(hw, BEE_MODE, BEE_CHAN);
 }
+static void IRAM_ATTR set_duty(uint32_t duty) { hw_write_duty(duty, true); }
 
-static void output_idle(void) {
-    set_duty(BEE_DUTY_MID);
+static uint32_t IRAM_ATTR ramp_value(uint32_t idx, bool down) {
+    uint32_t i = idx >> 16;
+    uint32_t mid = (uint32_t)s_duty_mid;
+    if (i >= RAMP_STEPS) return down ? 0u : mid;
+    uint32_t frac = idx & 0xFFFFu;
+    uint32_t a = s_ramp_tab[i], b = s_ramp_tab[i + 1];
+    uint32_t f = a + (((b - a) * frac) >> 16);       /* 0..65535 */
+    uint32_t d = (f * mid) >> 16;
+    return down ? (mid - d) : d;
+}
+
+static void carrier_set_vars(int bits) {
+    bool fast = (bits == 8);
+    s_res_bits = bits;
+    s_duty_mid = fast ? 128u : 512u;
+    s_duty_range = fast ? 125u : 500u;
+    s_duty_max = fast ? 255u : 1023u;
+}
+
+/* Reconfigure LEDC timer1 only while channel output is disabled (quiet idle). */
+static bool carrier_configure(int bits) {
+    bool fast = (bits == 8);
+    ledc_timer_config_t t = {
+        .speed_mode = BEE_MODE,
+        .duty_resolution = fast ? LEDC_TIMER_8_BIT : LEDC_TIMER_10_BIT,
+        .timer_num = BEE_TIMER,
+        .freq_hz = fast ? BEE_CARRIER_FAST_HZ : BEE_CARRIER_HZ,
+        .clk_cfg = LEDC_AUTO_CLK,
+    };
+    esp_err_t err = ledc_timer_config(&t);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "carrier %d-bit config failed: %s", bits, esp_err_to_name(err));
+        return false;
+    }
+    carrier_set_vars(bits);
+    ledc_dev_t *hw = LEDC_LL_GET_HW();
+    ledc_ll_set_duty_int_part(hw, BEE_MODE, BEE_CHAN, 0);
+    ledc_ll_set_fade_param(hw, BEE_MODE, BEE_CHAN, 1, 1, 0, 1);
+    ledc_ll_set_duty_start(hw, BEE_MODE, BEE_CHAN);
+    ledc_ll_set_sig_out_en(hw, BEE_MODE, BEE_CHAN, false);
+    ledc_ll_ls_channel_update(hw, BEE_MODE, BEE_CHAN);
+    return true;
+}
+
+static void output_off(void) {
+    ledc_stop(BEE_MODE, BEE_CHAN, 0);   /* sig_out_en=0, idle low, no carrier */
     amp_enable(false);
+}
+
+static bool wait_flag(volatile bool *flag, uint32_t timeout_ms) {
+    int64_t t0 = now_us();
+    while (!*flag && now_us() - t0 < (int64_t)timeout_ms * 1000) {
+        xSemaphoreTake(s_done_sem, pdMS_TO_TICKS(20));
+    }
+    return *flag;
 }
 
 /* ---------------- oscillator helpers ---------------- */
@@ -245,102 +343,166 @@ static bool IRAM_ATTR out_alarm(gptimer_handle_t timer,
     }
     s_cb_index++;
 
-    int32_t out = 0;
-    bool done = false;
     BaseType_t hp = pdFALSE;
+    uint32_t duty = (uint32_t)s_duty_mid;
+    int stage = s_stage;
 
-    if (s_cb_mode == CB_BUF) {
-        if (s_cb_pos < s_cb_len) {
-            uint32_t rd = s_ring_rd;
-            if (rd != s_ring_wr) {
-                out = s_pcm_ring[rd & PCM_RING_MASK];
-                rd++;
+    if (stage == STAGE_UP) {
+        uint32_t idx = s_ramp_idx;
+        if (idx >= RAMP_FULL) {
+            if (s_ramp_up_only) {
+                s_stage = STAGE_HOLD;
+                s_ramp_up_only = false;
+                duty = (uint32_t)s_duty_mid;
+                s_audio_done_flag = true;
                 __sync_synchronize();
-                s_ring_rd = rd;
-                if (rd - s_ring_feed_mark >= 128) {
-                    s_ring_feed_mark = rd;
-                    if (s_feed_sem) xSemaphoreGiveFromISR(s_feed_sem, &hp);
-                }
-            } else {
-                s_cb_underrun++;
-                if ((s_cb_underrun & 31) == 1 && s_feed_sem)
-                    xSemaphoreGiveFromISR(s_feed_sem, &hp);
-                out = 0;
+                if (s_done_sem) xSemaphoreGiveFromISR(s_done_sem, &hp);
+                goto write_duty;
             }
-            s_cb_pos++;
+            s_stage = STAGE_ACTIVE;
+            stage = STAGE_ACTIVE;
+        } else {
+            duty = ramp_value(idx, false);
+            uint32_t nxt = idx + (uint32_t)RAMP_UP_STEP;
+            s_ramp_idx = nxt >= RAMP_FULL ? RAMP_FULL : nxt;
+            goto write_duty;
         }
-        if (s_cb_pos >= s_cb_len) done = true;
-    } else if (s_cb_mode == CB_OSC) {
-        if (!s_osc_valid) {
-            if (!osc_next_note()) {
-                done = true;
-            }
-        }
-        if (!done && s_osc_valid) {
-            if (s_osc_freq > 0) {
-                s_osc_phase += s_osc_inc;
-                int idx = (int)((s_osc_phase >> 25) & 127u);
-                int32_t s = s_sine[idx];
-                s = (s * s_osc_amp) >> 15;
-                int32_t env = 256;
-                if (s_osc_kind != OSC_TONE_CONT) {
-                    if (s_osc_pos < 24) env = (int32_t)(s_osc_pos * 256 / 24);
-                    int32_t rem = s_osc_total - s_osc_pos;
-                    if (rem < 24) {
-                        int32_t e2 = rem <= 0 ? 0 : (int32_t)(rem * 256 / 24);
-                        if (e2 < env) env = e2;
+    }
+
+    if (stage == STAGE_ACTIVE) {
+        int32_t out = 0;
+        bool done = false;
+        if (s_stop_req && !s_cb_fading && s_cb_audio_count == 0) {
+            /* Stopped during the silent pre-roll: emit no audio at all. */
+            done = true;
+            s_cb_fading = true;
+            s_cb_fade_left = 0;
+        } else {
+            s_cb_audio_count++;
+            if (s_cb_mode == CB_BUF) {
+                if (s_cb_pos < s_cb_len) {
+                    uint32_t rd = s_ring_rd;
+                    if (rd != s_ring_wr) {
+                        out = s_pcm_ring[rd & PCM_RING_MASK];
+                        rd++;
+                        __sync_synchronize();
+                        s_ring_rd = rd;
+                        if (rd - s_ring_feed_mark >= 128) {
+                            s_ring_feed_mark = rd;
+                            if (s_feed_sem) xSemaphoreGiveFromISR(s_feed_sem, &hp);
+                        }
+                    } else {
+                        s_cb_underrun++;
+                        if ((s_cb_underrun & 31) == 1 && s_feed_sem)
+                            xSemaphoreGiveFromISR(s_feed_sem, &hp);
+                        out = 0;
                     }
-                } else if (s_osc_pos < 24) {
-                    env = (int32_t)(s_osc_pos * 256 / 24);
+                    s_cb_pos++;
                 }
-                out = (int32_t)(((int64_t)s * env) >> 8);
+                if (s_cb_pos >= s_cb_len) done = true;
+            } else if (s_cb_mode == CB_OSC) {
+                if (!s_osc_valid) {
+                    if (!osc_next_note()) {
+                        done = true;
+                    }
+                }
+                if (!done && s_osc_valid) {
+                    if (s_osc_freq > 0) {
+                        s_osc_phase += s_osc_inc;
+                        int idx = (int)((s_osc_phase >> 25) & 127u);
+                        int32_t sv = s_sine[idx];
+                        sv = (sv * s_osc_amp) >> 15;
+                        int32_t env = 256;
+                        if (s_osc_kind != OSC_TONE_CONT) {
+                            if (s_osc_pos < 24) env = (int32_t)(s_osc_pos * 256 / 24);
+                            int32_t rem = s_osc_total - s_osc_pos;
+                            if (rem < 24) {
+                                int32_t e2 = rem <= 0 ? 0 : (int32_t)(rem * 256 / 24);
+                                if (e2 < env) env = e2;
+                            }
+                        } else if (s_osc_pos < 24) {
+                            env = (int32_t)(s_osc_pos * 256 / 24);
+                        }
+                        out = (int32_t)(((int64_t)sv * env) >> 8);
+                    }
+                    s_osc_pos++;
+                    s_osc_left--;
+                    if (s_osc_left <= 0) {
+                        s_osc_valid = false;
+                        if (s_osc_kind == OSC_TONE_FIXED ||
+                            (s_osc_kind == OSC_MELODY && s_osc_i >= s_osc_nseq)) {
+                            done = true;
+                        }
+                    }
+                }
             }
-            s_osc_pos++;
-            s_osc_left--;
-            if (s_osc_left <= 0) {
-                s_osc_valid = false;
-                if (s_osc_kind == OSC_TONE_FIXED ||
-                    (s_osc_kind == OSC_MELODY && s_osc_i >= s_osc_nseq)) {
+
+            if (s_stop_req) {
+                if (!s_cb_fading) {
+                    s_cb_fading = true;
+                    s_cb_fade_left = OUT_FADE;
+                }
+            }
+            if (s_cb_fading) {
+                if (s_cb_fade_left > 0) {
+                    out = (int32_t)(((int64_t)out * s_cb_fade_left) / OUT_FADE);
+                    s_cb_fade_left--;
+                } else {
+                    out = 0;
                     done = true;
                 }
             }
         }
-    }
 
-    if (s_stop_req) {
-        if (!s_cb_fading) {
-            s_cb_fading = true;
-            s_cb_fade_left = OUT_FADE;
-        }
-    }
-    if (s_cb_fading) {
-        if (s_cb_fade_left > 0) {
-            out = (int32_t)(((int64_t)out * s_cb_fade_left) / OUT_FADE);
-            s_cb_fade_left--;
+        if (out > 32767) { out = 32767; s_cb_clip_out++; }
+        if (out < -32768) { out = -32768; s_cb_clip_out++; }
+        int a = out < 0 ? -out : out;
+        if (a > s_cb_peak) s_cb_peak = a;
+
+        if (done) {
+            s_stage = STAGE_HOLD;
+            s_audio_done_flag = true;
+            __sync_synchronize();
+            if (s_done_sem) xSemaphoreGiveFromISR(s_done_sem, &hp);
+            duty = (uint32_t)s_duty_mid;
         } else {
-            out = 0;
-            done = true;
+            int32_t d = (int32_t)s_duty_mid + ((out * (int32_t)s_duty_range) >> 15);
+            int32_t mx = (int32_t)s_duty_max;
+            if (d < 0) d = 0;
+            if (d > mx) d = mx;
+            duty = (uint32_t)d;
         }
+    } else if (stage == STAGE_HOLD) {
+        duty = (uint32_t)s_duty_mid;
+    } else if (stage == STAGE_DOWN) {
+        uint32_t idx = s_ramp_idx;
+        uint32_t nxt = idx + (uint32_t)RAMP_DOWN_STEP;
+        if (idx >= RAMP_FULL || nxt >= RAMP_FULL) {
+            s_ramp_idx = RAMP_FULL;
+            s_cb_active = false;
+            s_ramp_done_flag = true;
+            __sync_synchronize();
+            int64_t tu0 = now_us();
+            set_duty(0);
+            int64_t tu1 = now_us();
+            int upd = (int)(tu1 - tu0);
+            if (upd > s_cb_max_update_us) s_cb_max_update_us = upd;
+            if (s_done_sem) xSemaphoreGiveFromISR(s_done_sem, &hp);
+            return hp == pdTRUE;
+        }
+        duty = ramp_value(idx, true);
+        s_ramp_idx = nxt;
+    } else {
+        duty = 0;
     }
 
-    if (out > 32767) { out = 32767; s_cb_clip_out++; }
-    if (out < -32768) { out = -32768; s_cb_clip_out++; }
-    int a = out < 0 ? -out : out;
-    if (a > s_cb_peak) s_cb_peak = a;
-
-    int64_t tu0 = now_us();
-    int duty = BEE_DUTY_MID + (int)((out * BEE_DUTY_RANGE) >> 15);
-    set_duty((uint32_t)duty);
-    int64_t tu1 = now_us();
-    int upd = (int)(tu1 - tu0);
-    if (upd > s_cb_max_update_us) s_cb_max_update_us = upd;
-
-    if (done) {
-        set_duty(BEE_DUTY_MID);
-        s_cb_active = false;
-        s_cb_done_flag = true;
-        __sync_synchronize();
-        if (s_done_sem) xSemaphoreGiveFromISR(s_done_sem, &hp);
+write_duty:
+    {
+        int64_t tu0 = now_us();
+        set_duty(duty);
+        int64_t tu1 = now_us();
+        int upd = (int)(tu1 - tu0);
+        if (upd > s_cb_max_update_us) s_cb_max_update_us = upd;
     }
     return hp == pdTRUE;
 }
@@ -348,6 +510,24 @@ static bool IRAM_ATTR out_alarm(gptimer_handle_t timer,
 /* ---------------- source read / render ---------------- */
 static inline float pcm8_at(const int8_t *p, int i) { return (float)p[i] / 128.0f; }
 static inline float pcm16_at(const int16_t *p, int i) { return (float)p[i] / 32768.0f; }
+
+/* Look-ahead RMS target for the MIC playback downward expander: 32 ms window
+ * starting at idx so speech opens the gate just before onset while stationary
+ * room noise averages smoothly (avoids peak-ratcheting). */
+static float mic_gate_target(const int16_t *pcm, int n, int idx) {
+    if (!pcm || idx < 0) return 1.0f;
+    int end = idx + MIC_GATE_LOOKAHEAD;
+    if (end > n) end = n;
+    if (end <= idx) return 1.0f;
+    float sum = 0.0f;
+    for (int i = idx; i < end; i++) {
+        float v = (float)pcm[i] / 32768.0f;
+        sum += v * v;
+    }
+    float rms = sqrtf(sum / (float)(end - idx));
+    if (rms >= MIC_GATE_THR) return 1.0f;
+    return rms / MIC_GATE_THR;   /* 2:1 downward expander */
+}
 
 static int render_pcm(const playjob_t *job, int eff_vol) {
     float gain = job->gain;
@@ -368,6 +548,14 @@ static int render_pcm(const playjob_t *job, int eff_vol) {
 
     float src_step = (float)rate / (float)OUT_RATE;
     bool need_temp = (rate != OUT_RATE);
+    bool mic_gate = (job->eq == EQ_MIC) && (job->type == JOB_PCM16) &&
+                    (src16 != NULL) && !need_temp;
+    s_render_gate_thr_db = mic_gate ? (int)MIC_GATE_THR_DB : 0;
+    s_render_gate_min_db = 0.0f;
+    s_render_gate_pct = 0.0f;
+    float gate_gain = 1.0f, gate_target = 1.0f, gate_min = 1.0f;
+    int gate_next_block = 0, gate_below = 0;
+    bool gate_init = false;
     bq_t aa;
     if (need_temp) {
         if (n > SRC_CAP) n = SRC_CAP;
@@ -391,8 +579,8 @@ static int render_pcm(const playjob_t *job, int eff_vol) {
 
     bq_t hp, pk;
     bq_hp(&hp, (float)OUT_RATE, 120.0f, 0.7071f);
-    float eq_db = (job->eq == BUZZER_EQ_MIC) ? 3.5f
-                : (job->eq == BUZZER_EQ_SPEECH) ? 1.0f : 0.0f;
+    float eq_db = (job->eq == EQ_MIC) ? 3.5f
+                : (job->eq == EQ_SPEECH) ? 1.0f : 0.0f;
     if (eq_db > 0.0f) bq_peak(&pk, (float)OUT_RATE, 2300.0f, 0.9f, eq_db);
     else memset(&pk, 0, sizeof pk);
 
@@ -407,6 +595,24 @@ static int render_pcm(const playjob_t *job, int eff_vol) {
     double step = need_temp ? (double)rate / (double)OUT_RATE : 1.0;
 
     for (int o = 0; o < out_n; o++) {
+        if (mic_gate) {
+            if (!gate_init) {
+                gate_target = mic_gate_target(src16, n, 0);
+                gate_gain = gate_target;
+                gate_next_block = o + MIC_GATE_BLOCK;
+                gate_init = true;
+            } else if (o >= gate_next_block) {
+                gate_target = mic_gate_target(src16, n, o);
+                gate_next_block = o + MIC_GATE_BLOCK;
+            }
+            if (gate_gain > gate_target) {
+                gate_gain -= MIC_GATE_REL_STEP;
+                if (gate_gain < gate_target) gate_gain = gate_target;
+            } else if (gate_gain < gate_target) {
+                gate_gain += MIC_GATE_ATT_STEP;
+                if (gate_gain > gate_target) gate_gain = gate_target;
+            }
+        }
         float x;
         if (!need_temp) {
             x = src8 ? pcm8_at(src8, o) : pcm16_at(src16, o);
@@ -423,6 +629,11 @@ static int render_pcm(const playjob_t *job, int eff_vol) {
         }
         float y = bq_run(&hp, x);
         if (eq_db > 0.0f) y = bq_run(&pk, y);
+        if (mic_gate) {
+            y *= gate_gain;
+            if (gate_gain < gate_min) gate_min = gate_gain;
+            if (gate_gain < 0.999f) gate_below++;
+        }
         y *= total_gain;
         float ay = fabsf(y);
         if (ay > comp_thr) {
@@ -455,6 +666,10 @@ static int render_pcm(const playjob_t *job, int eff_vol) {
     s_render_peak = peak;
     s_render_rms = out_n > 0 ? (float)sqrt(sumsq / (double)out_n) : 0.0f;
     s_render_clip = clips;
+    if (mic_gate && out_n > 0) {
+        s_render_gate_min_db = gate_min > 1e-6f ? 20.0f * log10f(gate_min) : -120.0f;
+        s_render_gate_pct = 100.0f * (float)gate_below / (float)out_n;
+    }
     return out_n;
 }
 
@@ -478,12 +693,21 @@ static void log_done(int type, int out_samples, int src_samples, int vol, float 
     s_stats.clip_out = clip_out;
     s_stats.peak = peak;
     s_stats.rms = rms;
+    s_stats.gate_thr_db = s_render_gate_thr_db;
+    s_stats.gate_min_db = s_render_gate_min_db;
+    s_stats.gate_below_pct = s_render_gate_pct;
     s_stats.done_count = s_done_count;
     xSemaphoreGive(s_mtx);
     ESP_LOGI(TAG, "play done type=%d out=%d src=%d vol=%d gain=%.2f peak=%d rms=%.1f "
                   "max_update=%dus max_late=%dus late=%d underrun=%d clip_out=%d",
              type, out_samples, src_samples, vol, (double)gain, peak, (double)rms,
              max_upd, max_late, late_cnt, underrun, clip_out);
+    if (s_render_gate_thr_db != 0) {
+        ESP_LOGI(TAG, "mic gate: thr=%ddBFS ratio=2:1 min=%.1fdB below=%.0f%% (lookahead %d samples, att %.0fms rel %.0fms)",
+                 s_render_gate_thr_db, (double)s_render_gate_min_db,
+                 (double)s_render_gate_pct, MIC_GATE_LOOKAHEAD,
+                 (double)MIC_GATE_ATT_MS, (double)MIC_GATE_REL_MS);
+    }
 }
 
 static void update_stats_start(int type, int src_samples, int vol, float gain) {
@@ -507,6 +731,79 @@ static int job_effective_vol(const playjob_t *job) {
     return v;
 }
 
+/* Idle-only S-curve ramp with no audio (used for quiet entry and idle-mode A/B). */
+static bool idle_ramp_start(bool up) {
+    if (!s_gptimer) return false;
+    xSemaphoreTake(s_done_sem, 0);
+    s_audio_done_flag = false;
+    s_ramp_done_flag = false;
+    s_ramp_idx = 0;
+    s_ramp_up_only = up;
+    s_cb_audio_count = 0;
+    s_cb_fading = false;
+    s_cb_fade_left = 0;
+    if (up) set_duty(0);       /* enable output at static low before ramp */
+    s_cb_start_us = now_us();
+    s_cb_index = 0;
+    s_cb_active = true;
+    __sync_synchronize();
+    s_stage = up ? STAGE_UP : STAGE_DOWN;
+    __sync_synchronize();
+    if (gptimer_start(s_gptimer) != ESP_OK) {
+        s_cb_active = false;
+        s_ramp_up_only = false;
+        s_stage = STAGE_IDLE;
+        if (up) output_off();
+        return false;
+    }
+    s_timer_running = true;
+    bool ok = wait_flag(up ? &s_audio_done_flag : &s_ramp_done_flag, 600);
+    gptimer_stop(s_gptimer);
+    s_timer_running = false;
+    s_cb_active = false;
+    s_ramp_up_only = false;
+    s_stage = STAGE_IDLE;
+    s_audio_done_flag = false;
+    s_ramp_done_flag = false;
+    __sync_synchronize();
+    if (!ok || !up) output_off();  /* down ends with output disabled low */
+    return ok;
+}
+
+/* Called from audio_out task when no job remains: quiet mode ramps the PWM
+ * baseline from mid to 0 (120 ms) then disables LEDC output / stops GPTimer;
+ * fast/mid idle modes stop the timer and keep their 50 % carrier. */
+static void buzzer_enter_idle_hw(void) {
+    if (s_timer_running) {
+        if (s_idle_mode == BUZZER_IDLE_QUIET) {
+            if (s_cb_active && s_stage != STAGE_DOWN) {
+                s_ramp_done_flag = false;
+                s_ramp_idx = 0;
+                xSemaphoreTake(s_done_sem, 0);
+                __sync_synchronize();
+                s_stage = STAGE_DOWN;
+                __sync_synchronize();
+            }
+            wait_flag(&s_ramp_done_flag, 600);
+            gptimer_stop(s_gptimer);
+            s_timer_running = false;
+            s_cb_active = false;
+            output_off();
+        } else {
+            gptimer_stop(s_gptimer);
+            s_timer_running = false;
+            s_cb_active = false;
+        }
+    } else if (s_idle_mode == BUZZER_IDLE_QUIET) {
+        if (!s_cb_active) output_off();
+    }
+    s_stage = STAGE_IDLE;
+    s_ramp_up_only = false;
+    s_audio_done_flag = false;
+    s_ramp_done_flag = false;
+    __sync_synchronize();
+}
+
 /* Task-side refill of the 64 ms DRAM ring from the PSRAM render buffer. */
 static void refill_pcm_ring(void) {
     uint32_t wr = s_ring_wr;
@@ -527,6 +824,9 @@ static void run_job(const playjob_t *job, uint32_t token) {
         return;
     }
 
+    s_render_gate_thr_db = 0;
+    s_render_gate_min_db = 0.0f;
+    s_render_gate_pct = 0.0f;
     int out_n = 0;
     bool is_pcm = (job->type == JOB_PCM8 || job->type == JOB_PCM16);
     if (is_pcm) {
@@ -578,32 +878,67 @@ static void run_job(const playjob_t *job, uint32_t token) {
     s_cb_underrun = 0;
     s_cb_clip_out = 0;
     s_cb_peak = 0;
+    s_cb_audio_count = 0;
     s_cb_fading = false;
     s_cb_fade_left = 0;
-    s_cb_done_flag = false;
+    s_audio_done_flag = false;
+    s_ramp_done_flag = false;
+    s_ramp_up_only = false;
     xSemaphoreTake(s_done_sem, 0);   /* drain stale */
     xSemaphoreTake(s_feed_sem, 0);
 
-    /* Start timer on the exact 125 us grid. */
-    s_cb_start_us = now_us();
-    s_cb_index = 0;
-    s_cb_active = true;
-    s_stop_req = false;
-    __sync_synchronize();
-    if (token != s_control_seq) {
-        s_cb_active = false;
-        return;
+    if (s_timer_running) {
+        /* Preempted/back-to-back job: ISR is in STAGE_HOLD at mid baseline;
+         * source fields are ready, so start audio on the next 8 kHz tick. */
+        s_stop_req = false;
+        if (token != s_control_seq) return;
+        __sync_synchronize();
+        s_stage = STAGE_ACTIVE;
+        __sync_synchronize();
+    } else {
+        bool want8 = (s_idle_mode == BUZZER_IDLE_MID);
+        if (((s_res_bits == 8) != want8)) {
+            if (!carrier_configure(want8 ? 8 : 10)) {
+                log_done(job->type, 0, job->n, vol, gain, 0, 0, 0, 1, 0, 0, 0);
+                return;
+            }
+        }
+        s_cb_start_us = now_us();
+        s_cb_index = 0;
+        if (s_idle_mode == BUZZER_IDLE_QUIET) {
+            set_duty(0);             /* enable output at static low */
+            s_ramp_idx = 0;
+            s_cb_active = true;
+            __sync_synchronize();
+            s_stage = STAGE_UP;      /* 40 ms S-curve pre-roll, then audio */
+        } else {
+            set_duty((uint32_t)s_duty_mid);
+            s_cb_active = true;
+            __sync_synchronize();
+            s_stage = STAGE_ACTIVE;
+        }
+        s_stop_req = false;
+        __sync_synchronize();
+        if (token != s_control_seq) {
+            s_cb_active = false;
+            s_stage = STAGE_IDLE;
+            if (s_idle_mode == BUZZER_IDLE_QUIET) output_off();
+            return;
+        }
+        if (gptimer_start(s_gptimer) != ESP_OK) {
+            ESP_LOGE(TAG, "gptimer_start failed");
+            s_cb_active = false;
+            s_stage = STAGE_IDLE;
+            if (s_idle_mode == BUZZER_IDLE_QUIET) output_off();
+            log_done(job->type, 0, job->n, vol, gain, 0, 0, 0, 1, 0, 0, 0);
+            return;
+        }
+        s_timer_running = true;
     }
-    if (gptimer_start(s_gptimer) != ESP_OK) {
-        ESP_LOGE(TAG, "gptimer_start failed");
-        s_cb_active = false;
-        output_idle();
-        log_done(job->type, 0, job->n, vol, gain, 0, 0, 0, 1, 0, 0, 0);
-        return;
-    }
-    /* Wait for ISR completion or a stop request (ISR fades then signals).
+
+    /* Wait for the audio part to complete (ISR enters STAGE_HOLD at mid).
      * For PCM keep the DRAM ring topped up while the ISR drains it. */
-    while (!s_cb_done_flag) {
+    while (!s_audio_done_flag) {
         if (is_pcm) {
             if (xSemaphoreTake(s_feed_sem, pdMS_TO_TICKS(10)) == pdTRUE)
                 refill_pcm_ring();
@@ -613,21 +948,26 @@ static void run_job(const playjob_t *job, uint32_t token) {
             xSemaphoreTake(s_done_sem, pdMS_TO_TICKS(100));
         }
     }
-    gptimer_stop(s_gptimer);
-    s_cb_active = false;
-    output_idle();
+
+    bool more;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    more = s_pending_valid;
+    xSemaphoreGive(s_mtx);
+    if (!more) buzzer_enter_idle_hw();
     int peak = is_pcm ? s_render_peak : s_cb_peak;
     float rms = is_pcm ? s_render_rms : 0.0f;
     int clips = s_cb_clip_out + (is_pcm ? s_render_clip : 0);
-    log_done(job->type, is_pcm ? out_n : (int)s_cb_index,
+    log_done(job->type, is_pcm ? out_n : (int)s_cb_audio_count,
              job->n, vol, gain, s_cb_max_update_us, s_cb_max_late_us,
              s_cb_late_count, s_cb_underrun, clips, peak, rms);
 }
 
 static void buzzer_task(void *arg) {
     (void)arg;
-    ESP_LOGI(TAG, "playback task up (carrier=%dHz/10-bit, out=%dHz GPTimer ISR)",
-             (int)ledc_get_freq(BEE_MODE, BEE_TIMER), OUT_RATE);
+    ESP_LOGI(TAG, "playback task up (carrier=%dHz/10-bit, out=%dHz GPTimer ISR, idle=%s)",
+             (int)ledc_get_freq(BEE_MODE, BEE_TIMER), OUT_RATE,
+             s_idle_mode == BUZZER_IDLE_QUIET ? "quiet" :
+             s_idle_mode == BUZZER_IDLE_MID ? "mid" : "fast");
     for (;;) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         for (;;) {
@@ -635,6 +975,13 @@ static void buzzer_task(void *arg) {
             uint32_t token;
             xSemaphoreTake(s_mtx, portMAX_DELAY);
             if (!s_pending_valid) {
+                xSemaphoreGive(s_mtx);
+                buzzer_enter_idle_hw();
+                xSemaphoreTake(s_mtx, portMAX_DELAY);
+                if (s_pending_valid) {
+                    xSemaphoreGive(s_mtx);
+                    continue;
+                }
                 s_busy = false;
                 xSemaphoreGive(s_mtx);
                 break;
@@ -646,8 +993,6 @@ static void buzzer_task(void *arg) {
             /* If a newer request/off arrived while preparing this one, skip it. */
             if (token != s_control_seq) continue;
             run_job(&job, token);
-            if (token != s_control_seq) continue;
-            /* loop to pick next pending if any; sets busy=false when empty */
         }
     }
 }
@@ -656,6 +1001,10 @@ static void buzzer_task(void *arg) {
 static bool enqueue_job(const playjob_t *job) {
     if (!s_task || !s_mtx) return false;
     xSemaphoreTake(s_mtx, portMAX_DELAY);
+    if (s_idle_change) {
+        xSemaphoreGive(s_mtx);
+        return false;
+    }
     s_pending = *job;
     s_pending_valid = true;
     s_control_seq++;
@@ -682,10 +1031,21 @@ void buzzer_init(void) {
         float v = sinf(2.0f * (float)M_PI * (float)i / 128.0f);
         s_sine[i] = (int16_t)(v * 32767.0f);
     }
+    for (int i = 0; i <= RAMP_STEPS; i++) {
+        float u = (float)i / (float)RAMP_STEPS;
+        float f = u * u * (3.0f - 2.0f * u);
+        s_ramp_tab[i] = (uint16_t)(f * 65535.0f + 0.5f);
+    }
+    s_idle_mode = BUZZER_IDLE_QUIET;
+    s_stage = STAGE_IDLE;
+    s_res_bits = 10;
+    s_duty_mid = BEE_DUTY_MID;
+    s_duty_range = BEE_DUTY_RANGE;
+    s_duty_max = 1023;
 
     ledc_timer_config_t t = {
         .speed_mode = BEE_MODE,
-        .duty_resolution = BEE_RES,
+        .duty_resolution = LEDC_TIMER_10_BIT,
         .timer_num = BEE_TIMER,
         .freq_hz = BEE_CARRIER_HZ,
         .clk_cfg = LEDC_AUTO_CLK,
@@ -698,11 +1058,11 @@ void buzzer_init(void) {
         .speed_mode = BEE_MODE,
         .channel = BEE_CHAN,
         .timer_sel = BEE_TIMER,
-        .duty = BEE_DUTY_MID,
+        .duty = 0,
         .hpoint = 0,
     };
     ledc_channel_config(&c);
-    output_idle();
+    output_off();   /* boot quiet: duty 0, sig_out_en=0, no 78 kHz carrier */
 
     s_mtx = xSemaphoreCreateMutex();
     s_done_sem = xSemaphoreCreateBinary();
@@ -754,9 +1114,9 @@ void buzzer_init(void) {
     }
     size_t m1 = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
     size_t p1 = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
-    ESP_LOGI(TAG, "audio_out ready: LEDC timer1/ch1 GPIO%d carrier=%dHz 10-bit, pb=%dKB src=%dKB PSRAM, GPTimer %dHz ISR, ring=%dB DRAM, prio=%d core=%d (int -%d B, psram -%d B)",
+    ESP_LOGI(TAG, "audio_out ready: LEDC timer1/ch1 GPIO%d carrier=%dHz 10-bit, idle=quiet (duty0/off, GPTimer stopped), pb=%dKB src=%dKB PSRAM, ring=%dB DRAM, prio=%d core=%d (int -%d B, psram -%d B)",
              PIN_BEE, (int)ledc_get_freq(BEE_MODE, BEE_TIMER),
-             (int)(PB_CAP * 2 / 1024), (int)(SRC_CAP * 2 / 1024), OUT_RATE,
+             (int)(PB_CAP * 2 / 1024), (int)(SRC_CAP * 2 / 1024),
              (int)sizeof(s_pcm_ring), TASK_PRIO, TASK_CORE,
              (int)(m0 - m1), (int)(p0 - p1));
 }
@@ -829,7 +1189,7 @@ void buzzer_play_pcm8(const int8_t *pcm, int n, int rate_hz, float gain) {
     j.n = n;
     j.rate = rate_hz;
     j.gain = g;
-    j.eq = BUZZER_EQ_SPEECH;
+    j.eq = EQ_SPEECH;
     j.min_vol = 0;
     j.vol_override = -1;
     if ((int)s_vol <= 0) return;
@@ -912,6 +1272,71 @@ void buzzer_play_id_force(int id) {
     j.vol_override = 100;
     j.gain = 1.0f;
     enqueue_job(&j);
+}
+
+int buzzer_idle_mode(void) { return s_idle_mode; }
+
+bool buzzer_set_idle_mode(int mode) {
+    if (mode < BUZZER_IDLE_QUIET || mode > BUZZER_IDLE_FAST) return false;
+    if (!s_mtx || !s_task || !s_gptimer) return false;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    bool busy = s_busy || s_pending_valid || s_timer_running || s_cb_active;
+    if (s_idle_change || busy) {
+        xSemaphoreGive(s_mtx);
+        return false;
+    }
+    if (mode == s_idle_mode) {
+        xSemaphoreGive(s_mtx);
+        return true;
+    }
+    s_idle_change = true;   /* serializes with enqueue_job() under s_mtx */
+    xSemaphoreGive(s_mtx);
+    bool ok = true;
+    if (s_idle_mode != BUZZER_IDLE_QUIET) {
+        /* Ramp existing carrier down to quiet/off before touching resolution. */
+        ok = idle_ramp_start(false);
+    }
+    if (ok) {
+        ok = carrier_configure(mode == BUZZER_IDLE_MID ? 8 : 10);
+    }
+    if (ok) {
+        s_idle_mode = mode;
+        if (mode != BUZZER_IDLE_QUIET) {
+            ok = idle_ramp_start(true);
+            if (!ok) {
+                s_idle_mode = BUZZER_IDLE_QUIET;
+                carrier_configure(10);
+                output_off();
+            }
+        }
+    }
+    if (!ok) {
+        /* Output is already off/low; restore default quiet 10-bit config. */
+        s_idle_mode = BUZZER_IDLE_QUIET;
+        carrier_configure(10);
+        output_off();
+        s_stage = STAGE_IDLE;
+    }
+    s_idle_change = false;
+    return ok;
+}
+
+void buzzer_get_idle_info(buzzer_idle_info_t *out) {
+    if (!out) return;
+    memset(out, 0, sizeof *out);
+    out->mode = s_idle_mode;
+    out->res_bits = s_res_bits;
+    out->timer_running = s_timer_running;
+    out->stage = s_stage;
+    out->busy = s_busy || s_idle_change;
+    out->carrier_hz = (int)ledc_get_freq(BEE_MODE, BEE_TIMER);
+    ledc_dev_t *hw = LEDC_LL_GET_HW();
+    out->duty_raw = hw->channel_group[BEE_MODE].channel[BEE_CHAN].duty.duty;
+    out->duty = out->duty_raw >> 4;
+    out->sig_out_en = hw->channel_group[BEE_MODE].channel[BEE_CHAN].conf0.sig_out_en;
+    out->gpio_level = gpio_get_level(PIN_BEE);
+    out->task_prio = s_task ? (int)uxTaskPriorityGet(s_task) : -1;
+    out->task_state = s_task ? (int)eTaskGetState(s_task) : -1;
 }
 
 void buzzer_update(void) { /* playback runs in audio_out task */ }

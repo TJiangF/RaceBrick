@@ -13,6 +13,7 @@
 typedef struct { uint16_t freq; uint16_t ms; } note_t;   /* freq 0 = rest */
 
 enum { BUZZER_EQ_SPEECH = 0, BUZZER_EQ_MIC = 1 };
+enum { BUZZER_IDLE_QUIET = 0, BUZZER_IDLE_MID = 1, BUZZER_IDLE_FAST = 2 };
 
 typedef struct {
     bool busy;
@@ -30,7 +31,26 @@ typedef struct {
     int peak;              /* output peak (16-bit) */
     float rms;
     uint32_t done_count;
+    /* MIC playback downward-expander stats (only for BUZZER_EQ_MIC PCM) */
+    int gate_thr_db;       /* -38 for MIC, 0 = bypass */
+    float gate_min_db;     /* deepest expander gain (dB, 0 = none) */
+    float gate_below_pct;  /* % of samples below gate threshold */
 } buzzer_stats_t;
+
+typedef struct {
+    int mode;              /* BUZZER_IDLE_* */
+    int carrier_hz;        /* current LEDC timer1 frequency */
+    int res_bits;          /* 10 (78.125 kHz) or 8 (312.5 kHz) */
+    uint32_t duty;         /* logical duty in current resolution */
+    uint32_t duty_raw;     /* raw 20-bit LEDC duty field */
+    bool sig_out_en;       /* LEDC channel output enable */
+    bool timer_running;    /* GPTimer sample ISR running */
+    int stage;             /* 0 idle, 1 ramp-up, 2 active, 3 hold, 4 ramp-down */
+    bool busy;
+    int gpio_level;        /* readback of GPIO42 */
+    int task_prio;
+    int task_state;
+} buzzer_idle_info_t;
 
 void buzzer_init(void);
 void buzzer_tone(int freq_hz, int volume_percent);       /* start continuous tone */
@@ -47,6 +67,11 @@ void buzzer_update(void);                                /* kept for compatibili
 bool buzzer_busy(void);
 int  buzzer_task_prio(void);
 void buzzer_get_stats(buzzer_stats_t *out);
+/* Idle silence strategy: quiet = stop LEDC output (default), mid = 8-bit
+ * 312.5 kHz 50% carrier, fast = 10-bit 78.125 kHz 50% carrier (old A/B). */
+bool buzzer_set_idle_mode(int mode);
+int  buzzer_idle_mode(void);
+void buzzer_get_idle_info(buzzer_idle_info_t *out);
 
 enum { SND_CONFIRM, SND_CALIB, SND_FIX, SND_MAX_DUDUDU, SND_LAP };
 void buzzer_play_id(int id);

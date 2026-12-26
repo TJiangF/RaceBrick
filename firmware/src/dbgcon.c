@@ -99,7 +99,7 @@ static void cmd_help(void) {
            "      simrow <spm> [ratio] [yaw_deg] | simrow off\n"
            "      gpsfake <lat> <lon> <kmh> [turn_deg_s] | gpsfake off\n"
            "      fix <0|1|2>\n"
-           "      micstat | audio | micrec [sec] | micplay [gain] | micloop [sec] | micdump [off] [cnt]\n"
+           "      micstat | audio | audio idle [quiet|mid|fast] | micrec [sec] | micplay [gain] | micloop [sec] | micdump [off] [cnt]\n"
            "      tone <hz> <ms> [vol] | vol [0..100]\n");
 }
 
@@ -857,6 +857,17 @@ static void cmd_imu(void) {
            (double)g.i_ax, (double)g.i_gmax);
 }
 
+static void print_audio_idle(void) {
+    buzzer_idle_info_t ii;
+    buzzer_get_idle_info(&ii);
+    const char *m = ii.mode == BUZZER_IDLE_QUIET ? "quiet" :
+                    ii.mode == BUZZER_IDLE_MID ? "mid" : "fast";
+    printf("AUDIO idle mode=%s carrier=%dHz res=%dbit duty=%u(raw=%u) sigout=%d gptimer=%s stage=%d busy=%d gpio=%d task_prio=%d task_state=%d\n",
+           m, ii.carrier_hz, ii.res_bits, (unsigned)ii.duty, (unsigned)ii.duty_raw,
+           ii.sig_out_en ? 1 : 0, ii.timer_running ? "run" : "stop", ii.stage,
+           ii.busy ? 1 : 0, ii.gpio_level, ii.task_prio, ii.task_state);
+}
+
 static void dispatch(char *cmd) {
     if (!strcmp(cmd, "help")) { cmd_help(); return; }
     if (!strcmp(cmd, "4g")) {
@@ -1159,6 +1170,24 @@ static void dispatch(char *cmd) {
         printf("MIC GPIO%d raw=%d mv=%d (avg %d)\n", PIN_MIC_ADC, raw, mv, n);
         return;
     }
+    if (!strcmp(cmd, "audio")) {
+        char *sub = strtok(NULL, " \t");
+        if (sub && !strcmp(sub, "idle")) {
+            char *m = strtok(NULL, " \t");
+            if (m) {
+                int mode = -1;
+                if (!strcmp(m, "quiet")) mode = BUZZER_IDLE_QUIET;
+                else if (!strcmp(m, "mid")) mode = BUZZER_IDLE_MID;
+                else if (!strcmp(m, "fast")) mode = BUZZER_IDLE_FAST;
+                else { printf("usage: audio idle [quiet|mid|fast]\n"); return; }
+                bool ok = buzzer_set_idle_mode(mode);
+                printf("AUDIO idle set=%s ok=%d\n", m, ok ? 1 : 0);
+            }
+            print_audio_idle();
+            return;
+        }
+        if (sub) { printf("usage: audio idle [quiet|mid|fast]\n"); return; }
+    }
     if (!strcmp(cmd, "micstat") || !strcmp(cmd, "audio")) {
         audio_stats_t as;
         buzzer_stats_t bs;
@@ -1189,6 +1218,12 @@ static void dispatch(char *cmd) {
                (double)bs.gain, bs.max_update_us, bs.max_late_us, bs.late_count,
                bs.underrun, bs.clip_out, bs.peak, (double)bs.rms,
                (unsigned)bs.done_count);
+        if (bs.gate_thr_db != 0) {
+            printf("    GATE thr=%ddBFS ratio=2:1 min=%.1fdB below=%.0f%% (lookahead=256 smp att=2ms rel=180ms)\n",
+                   bs.gate_thr_db, (double)bs.gate_min_db,
+                   (double)bs.gate_below_pct);
+        }
+        print_audio_idle();
         return;
     }
     if (!strcmp(cmd, "micrec")) {
