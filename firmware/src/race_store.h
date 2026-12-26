@@ -1,75 +1,79 @@
-/* Raw race-session store on the external W25Q128.
+/* Raw race-session store on the external 256MB SD NAND (racing area, 114 MiB).
  *
- * Layout: 7 fixed 2 MiB slots starting at 0x100000. Each slot has a 4 KiB
- * header followed by raw GPS samples. Legacy sessions use 16-byte samples;
- * new v2 sessions use 20-byte samples (accuracy/satellites/fix type).
- * 2 MiB supports ~104,800 v2 samples = ~70 minutes at 25 Hz.
+ * New v4 format (old 16MB layout is not migrated):
+ *   [4 KiB header][sample stream (24-byte v3 samples)][lap table (variable)][pad]
+ * Record span is 4 KiB aligned. The full variable-length lap table removes the
+ * old 16-lap / 512-record limits. Sessions are written to the internal staging
+ * partition while recording active, then moved here atomically.
  */
 #pragma once
 #include <stdbool.h>
 #include <stdint.h>
 #include "sim.h"
 #include "rb_uuid.h"
+#include "storage_layout.h"
 
-#define RACE_SLOTS       7
-#define RACE_SLOT_SIZE   0x200000u
-#define RACE_AREA_SIZE   0xE00000u   /* 读取/校验范围：保持 14 MiB，旧数据全部可读 */
-#define RACE_WRITE_SIZE  0xA00000u   /* 新会话写入上限：尾部 4 MiB 划给赛艇训练记录 */
-#define RACE_MAX_RECORDS 512
-#define RACE_BASE        0x100000u
-#define RACE_HDR_SIZE    4096u
-#define RACE_LAPS        16
-#define RACE_SAMPLE_SIZE 16u
-#define RACE_SAMPLE_V2_SIZE 20u
+#define RACE_HDR_SIZE      4096u
+#define RACE_SAMPLE_V3_SIZE 24u
+#define RACE_MAX_LAPS      0u   /* removed: lap count is variable/on-flash */
 
 typedef struct {
     uint32_t magic;
     uint16_t ver;
-    uint16_t valid;
+    uint16_t valid;         /* 1 = complete/readable, 2 = active in-progress */
     uint32_t id;
     uint16_t track_slot;
     uint8_t  mode;
-    uint8_t  lap_count;
+    uint8_t  sample_size;   /* 24 for v3 samples */
     char     track_name[12];
     char     date[20];
     uint32_t start_epoch;
     uint32_t duration_ms;
     uint32_t sample_count;
     uint16_t sample_rate_hz;
-    uint16_t reserved;
-    float    lap_time[RACE_LAPS];
-    uint32_t lap_samples[RACE_LAPS];
-    uint16_t lap_deleted_mask;
-    uint8_t  pad[2];
-    uint32_t hash;              /* v1 hash; kept only for backward validation */
-
-    /* v2 extension (all new sessions) */
+    uint16_t reserved0;
+    uint32_t lap_count;     /* 32-bit, no fixed cap */
+    uint32_t lap_tbl_off;   /* offset from record start */
+    uint32_t lap_tbl_bytes;
+    uint32_t samples_off;   /* offset from record start (RACE_HDR_SIZE) */
+    uint32_t record_span;   /* total aligned span */
+    uint32_t end_epoch;
+    uint8_t  session_type;  /* 1 race, 2 practice, 0 unknown */
+    uint8_t  flags;
+    uint8_t  vehicle;       /* vehicle index (low nibble) */
+    uint8_t  reverse;       /* track direction flag (CCW) */
+    uint32_t reserved_v;
+    uint32_t reserved_w;
     rb_uuid_t session_id;
     rb_uuid_t track_id;
     rb_uuid_t track_revision_id;
     uint32_t track_revision;
-    uint32_t end_epoch;
-    uint8_t  sample_size;       /* 20 for v2, 0 means legacy 16-byte */
-    uint8_t  session_type;      /* 1 race, 2 practice, 0 unknown */
-    uint8_t  sector_count;
-    uint8_t  reserved2;
-    uint32_t lap_sample_start[RACE_LAPS];
-    uint32_t lap_sample_end[RACE_LAPS];
-    rb_uuid_t lap_id[RACE_LAPS];
-    uint16_t lap_sector_ms[RACE_LAPS][MAX_SECTIONS];
-    uint8_t  lap_sector_count[RACE_LAPS];
-    uint8_t  pad2[3];
+    uint32_t hash;          /* legacy field kept for structure compatibility */
     uint32_t hash2;
-    uint8_t  data_hash[32];     /* SHA-256 over header metadata + raw samples */
+    uint8_t  data_hash[32];
 } race_hdr_t;
+
+_Static_assert(sizeof(race_hdr_t) <= RACE_HDR_SIZE, "race header too large");
+
+typedef struct __attribute__((packed)) {
+    float    time;          /* lap time, seconds */
+    uint32_t samples;
+    uint32_t sample_start;  /* first sample index */
+    uint32_t sample_end;    /* last sample index */
+    rb_uuid_t id;
+    uint16_t sector_ms[MAX_SECTIONS];
+    uint8_t  sector_count;
+    uint8_t  flags;         /* bit0 = deleted */
+    uint16_t reserved;
+} race_lap_t;
 
 typedef struct {
     uint32_t t_ms;
     int32_t  lat_e7;
     int32_t  lon_e7;
     uint16_t speed10;
-    uint8_t  lap;
-    uint8_t  flags;       /* bit0 = valid 3D fix */
+    uint16_t lap;
+    uint8_t  flags;
 } race_sample_t;
 
 typedef struct __attribute__((packed)) {
@@ -77,12 +81,15 @@ typedef struct __attribute__((packed)) {
     int32_t  lat_e7;
     int32_t  lon_e7;
     uint16_t speed10;
-    uint16_t accuracy_cm; /* horizontal accuracy, cm; 0xFFFF = unavailable */
+    uint16_t accuracy_cm;
+    uint16_t lap;
     uint8_t  sats;
     uint8_t  fix_type;
-    uint8_t  lap;
-    uint8_t  flags;       /* bit0 = valid 3D fix */
+    uint8_t  flags;
+    uint8_t  reserved;
+    uint8_t  reserved2[2];   /* pad to 24-byte v3 on-flash sample */
 } race_sample_v2_t;
+_Static_assert(sizeof(race_sample_v2_t) == RACE_SAMPLE_V3_SIZE, "v3 sample must be 24 bytes");
 
 bool race_store_begin(int track_slot, const char *track_name, int mode,
                       const rb_uuid_t *track_id, const rb_uuid_t *track_revision_id,
@@ -105,11 +112,24 @@ void race_store_hash_migrate(void);
 int  race_store_count(void);
 int  race_store_capacity(void);
 uint32_t race_store_used_bytes(void);
-/* 绝对地址：已用空间的末尾。row_store 用它避开活数据。 */
 uint32_t race_store_used_end(void);
+uint32_t race_store_free_bytes(void);
+bool race_store_stream_full(void);
+bool race_store_has_pending(void);
 bool race_store_info(int slot, race_hdr_t *out);
 bool race_store_read_sample(int slot, int index, race_sample_t *out);
 bool race_store_read_sample_v2(int slot, int index, race_sample_v2_t *out);
+uint32_t race_store_lap_count(const race_hdr_t *h);
+void race_store_set_vehicle(const rb_uuid_t *session_id, int vehicle_code);
+void race_store_set_active_vehicle(int vehicle_code);
+void race_store_set_vehicle_slot(int slot, int vehicle_code);
+bool race_store_get_lap(int slot, uint32_t lap, race_lap_t *out); /* lap 1-based */
+race_lap_t *race_store_load_laps(int slot, uint32_t *count);      /* PSRAM; free() */
 bool race_store_delete(int slot);
-int race_store_rename(const char *old_name, const char *new_name);
+bool race_store_delete_oldest(void);
+int  race_store_rename(const char *old_name, const char *new_name);
 bool race_store_delete_lap(int slot, int lap);
+/* Boot/idle staging recovery + pool-full pending finalize. */
+bool race_store_recover_pending(void);
+void race_store_set_test_chunk_limit(uint32_t bytes);
+void race_store_set_test_pool_limit(uint32_t bytes);

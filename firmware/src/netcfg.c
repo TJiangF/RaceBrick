@@ -621,27 +621,28 @@ static esp_err_t h_api_status(httpd_req_t *req) {
 static void sha_hex(const uint8_t *data, char *out, int cap);
 
 static esp_err_t h_api_v2_manifest(httpd_req_t *req) {
-    char *b = (char *)heap_caps_malloc(32768, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    char *b = (char *)heap_caps_malloc(65536, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!b) {
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "oom");
         return ESP_FAIL;
     }
-    int n = snprintf(b, 32768,
+    int n = snprintf(b, 65536,
         "{\"protocol\":2,\"device_id\":\"%s\",\"generated_at\":%lu,\"tracks\":[",
         cloud_sync_uid(), (unsigned long)time(NULL));
-    int slots[TSTORE_EXT_SLOTS];
-    int nslots = tstore_head_slots(slots, TSTORE_EXT_SLOTS);
+    int *slots = (int *)heap_caps_malloc(sizeof(int) * TSTORE_EXT_SLOTS,
+                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    int nslots = slots ? tstore_head_slots(slots, TSTORE_EXT_SLOTS) : 0;
     track_t *t = (track_t *)heap_caps_malloc(sizeof(track_t),
                                              MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     bool first = true;
     if (t) {
-        for (int i = 0; i < nslots && n < 26000; i++) {
+        for (int i = 0; i < nslots && n < 58000; i++) {
             if (!tstore_load(slots[i], t)) continue;
             char tid[40], rid[40], pid[40];
             rb_uuid_format(&t->id, tid, sizeof(tid));
             rb_uuid_format(&t->rev_id, rid, sizeof(rid));
             rb_uuid_format(&t->parent_rev_id, pid, sizeof(pid));
-            n += snprintf(b + n, 32768 - n,
+            n += snprintf(b + n, 65536 - n,
                 "%s{\"track_id\":\"%s\",\"local_slot\":%d,\"version\":%u,"
                 "\"revision_id\":\"%s\",\"parent_revision_id\":\"%s\","
                 "\"name\":\"%s\"}",
@@ -650,10 +651,10 @@ static esp_err_t h_api_v2_manifest(httpd_req_t *req) {
         }
         free(t);
     }
-    n += snprintf(b + n, 32768 - n, "],\"sessions\":[");
+    n += snprintf(b + n, 65536 - n, "],\"sessions\":[");
     first = true;
     int raw_count = race_store_count();
-    for (int i = 0; i < raw_count && n < 30000; i++) {
+    for (int i = 0; i < raw_count && n < 60000; i++) {
         race_hdr_t h;
         if (!race_store_info(i, &h)) continue;
         char sid[40], tid[40], rid[40], sha[65];
@@ -661,30 +662,32 @@ static esp_err_t h_api_v2_manifest(httpd_req_t *req) {
         rb_uuid_format(&h.track_id, tid, sizeof(tid));
         rb_uuid_format(&h.track_revision_id, rid, sizeof(rid));
         sha_hex(h.data_hash, sha, sizeof(sha));
-        n += snprintf(b + n, 32768 - n,
+        n += snprintf(b + n, 65536 - n,
             "%s{\"session_id\":\"%s\",\"local_slot\":%d,\"track_id\":\"%s\","
             "\"track_revision_id\":\"%s\",\"track_version\":%lu,"
             "\"track_name\":\"%s\",\"start\":%lu,\"end\":%lu,"
-            "\"duration_ms\":%lu,\"laps\":%u,\"samples\":%lu,"
+            "\"duration_ms\":%lu,\"laps\":%lu,\"samples\":%lu,"
             "\"sample_size\":%u,\"content_hash\":\"%s\",\"telemetry_available\":true}",
             first ? "" : ",", sid, i, tid, rid, (unsigned long)h.track_revision,
             h.track_name, (unsigned long)h.start_epoch, (unsigned long)h.end_epoch,
-            (unsigned long)h.duration_ms, h.lap_count,
+            (unsigned long)h.duration_ms, (unsigned long)h.lap_count,
             (unsigned long)h.sample_count,
-            (unsigned)(h.sample_size ? h.sample_size : RACE_SAMPLE_SIZE), sha);
+            (unsigned)(h.sample_size ? h.sample_size : RACE_SAMPLE_V3_SIZE), sha);
         first = false;
     }
-    n += snprintf(b + n, 32768 - n, "]}");
+    n += snprintf(b + n, 65536 - n, "]}");
     httpd_resp_set_type(req, "application/json");
     esp_err_t r = httpd_resp_send(req, b, n);
+    free(slots);
     free(b);
     return r;
 }
 
 static esp_err_t h_api_tracks(httpd_req_t *req) {
     ESP_LOGI(TAG, "api tracks start");
-    int slots[TSTORE_EXT_SLOTS];
-    int nslots = tstore_slots(slots, TSTORE_EXT_SLOTS);
+    int *slots = (int *)heap_caps_malloc(sizeof(int) * TSTORE_EXT_SLOTS,
+                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    int nslots = slots ? tstore_slots(slots, TSTORE_EXT_SLOTS) : 0;
     char *b = (char *)heap_caps_malloc(24000, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!b) { httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "oom"); return ESP_FAIL; }
     int n = snprintf(b, 24000, "{\"count\":%d,\"tracks\":[", nslots);
@@ -722,6 +725,7 @@ static esp_err_t h_api_tracks(httpd_req_t *req) {
     httpd_resp_set_type(req, "application/json");
     esp_err_t r = httpd_resp_send(req, b, n);
     ESP_LOGI(TAG, "api tracks sent slots=%d len=%d: %s", nslots, n, esp_err_to_name(r));
+    free(slots);
     free(b);
     return r;
 }
@@ -855,7 +859,6 @@ static esp_err_t h_api_track(httpd_req_t *req) {
                 track_img_reassign(previous_slot, id);
             if (ok && has_name && strcmp(old_name, t->name) != 0) {
                 log_store_rename(old_name, t->name);
-                race_store_rename(old_name, t->name);
                 if (g.log) {
                     for (int j = 0; j < g.nlog; j++)
                         if (strcmp(g.log[j].trackName, old_name) == 0)
@@ -941,59 +944,70 @@ static esp_err_t h_api_track(httpd_req_t *req) {
 }
 
 static esp_err_t h_api_logs(httpd_req_t *req) {
-    histrec_t *arr = (histrec_t *)heap_caps_malloc(
-        sizeof(histrec_t) * HISTORY_RECORDS, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    char *b = (char *)heap_caps_malloc(32768, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!arr || !b) { free(arr); free(b); httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "oom"); return ESP_FAIL; }
-    int nrec = log_store_load(arr, HISTORY_RECORDS);
-    int n = snprintf(b, 32768, "{\"count\":%d,\"logs\":[", nrec);
+    histrec_t *arr = NULL;
+    char *b = (char *)heap_caps_malloc(65536, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!b) { httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "oom"); return ESP_FAIL; }
+    int nrec = log_store_load_all(&arr);
+    int n = snprintf(b, 65536, "{\"count\":%d,\"logs\":[", nrec);
     bool first = true;
-    for (int k = nrec - 1; k >= 0 && n < 31000; k--) {
+    for (int k = nrec - 1; k >= 0 && n < 62000; k--) {
         histrec_t *r = &arr[k];
-        n += snprintf(b + n, 32768 - n,
+        n += snprintf(b + n, 65536 - n,
             "%s{\"index\":%d,\"track_name\":\"%s\",\"date\":\"%s\",\"mode\":%d,"
             "\"duration\":%.3f,\"laps\":%d,\"best\":%.3f,\"best_index\":%d,"
             "\"has_best\":%d,\"vehicle\":%d,\"lap_times\":[",
             first ? "" : ",", k, r->trackName, r->date, r->mode,
             (double)r->duration, r->lapCount, (double)r->bestTime,
             r->bestIndex, r->hasBest ? 1 : 0, r->vehicle);
-        for (int i = 0; i < r->lapCount && i < HISTORY_LAPS; i++)
-            n += snprintf(b + n, 32768 - n, "%s%.3f", i ? "," : "", (double)r->lapTime[i]);
-        n += snprintf(b + n, 32768 - n, "]}");
+        for (int i = 0; i < r->lapCount && n < 62000; i++)
+            n += snprintf(b + n, 65536 - n, "%s%.3f", i ? "," : "",
+                          (double)(r->lapTime ? r->lapTime[i] : 0.0f));
+        n += snprintf(b + n, 65536 - n, "]}");
         first = false;
     }
-    n += snprintf(b + n, 32768 - n, "]}");
+    n += snprintf(b + n, 65536 - n, "]}");
+    if (arr) log_store_free_all(arr, nrec);
     httpd_resp_set_type(req, "application/json");
     esp_err_t r = httpd_resp_send(req, b, n);
-    free(arr); free(b);
+    free(b);
     return r;
 }
 
 static esp_err_t h_api_log(httpd_req_t *req) {
     int idx = query_int(req, "id", -1);
-    histrec_t *arr = (histrec_t *)heap_caps_malloc(
-        sizeof(histrec_t) * HISTORY_RECORDS, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    char *b = (char *)heap_caps_malloc(24576, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!arr || !b) { free(arr); free(b); httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "oom"); return ESP_FAIL; }
-    int nrec = log_store_load(arr, HISTORY_RECORDS);
-    if (idx < 0 || idx >= nrec) { free(arr); free(b); httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "log not found"); return ESP_FAIL; }
+    histrec_t *arr = NULL;
+    char *b = (char *)heap_caps_malloc(65536, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!b) { httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "oom"); return ESP_FAIL; }
+    int nrec = log_store_load_all(&arr);
+    if (idx < 0 || idx >= nrec) {
+        if (arr) log_store_free_all(arr, nrec);
+        free(b);
+        httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "log not found");
+        return ESP_FAIL;
+    }
     histrec_t *r = &arr[idx];
-    int n = snprintf(b, 24576,
+    int n = snprintf(b, 65536,
         "{\"index\":%d,\"track_name\":\"%s\",\"date\":\"%s\",\"mode\":%d,"
         "\"duration\":%.3f,\"laps\":%d,\"best\":%.3f,\"best_index\":%d,"
         "\"has_best\":%d,\"vehicle\":%d,\"lap_times\":[",
         idx, r->trackName, r->date, r->mode, (double)r->duration,
         r->lapCount, (double)r->bestTime, r->bestIndex, r->hasBest ? 1 : 0, r->vehicle);
-    for (int i = 0; i < r->lapCount && i < HISTORY_LAPS; i++)
-        n += snprintf(b + n, 24576 - n, "%s%.3f", i ? "," : "", (double)r->lapTime[i]);
-    n += snprintf(b + n, 24576 - n, "],\"trace\":[");
-    for (int i = 0; i < r->nTrace && n < 23000; i++)
-        n += snprintf(b + n, 24576 - n, "%s%.5f,%.5f", i ? "," : "",
-                      (double)r->trace[i].x, (double)r->trace[i].y);
-    n += snprintf(b + n, 24576 - n, "]}");
+    for (int i = 0; i < r->lapCount && n < 62000; i++)
+        n += snprintf(b + n, 65536 - n, "%s%.3f", i ? "," : "",
+                      (double)(r->lapTime ? r->lapTime[i] : 0.0f));
+    n += snprintf(b + n, 65536 - n, "],\"trace\":[");
+    pt_t *tr = (pt_t *)heap_caps_malloc(sizeof(pt_t) * TRACE_MAX,
+                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    int ntr = tr ? log_store_build_trace(r->raw_slot, tr, TRACE_MAX) : 0;
+    for (int i = 0; i < ntr && n < 63000; i++)
+        n += snprintf(b + n, 65536 - n, "%s%.5f,%.5f", i ? "," : "",
+                      (double)tr[i].x, (double)tr[i].y);
+    if (tr) free(tr);
+    n += snprintf(b + n, 65536 - n, "]}");
+    log_store_free_all(arr, nrec);
     httpd_resp_set_type(req, "application/json");
     esp_err_t rr = httpd_resp_send(req, b, n);
-    free(arr); free(b);
+    free(b);
     return rr;
 }
 
@@ -1037,15 +1051,15 @@ static esp_err_t h_api_sessions(httpd_req_t *req) {
             "\"track\":%u,\"track_uuid\":\"%s\",\"track_revision_id\":\"%s\","
             "\"track_version\":%lu,\"track_name\":\"%s\","
             "\"start\":%lu,\"end\":%lu,\"duration_ms\":%lu,"
-            "\"samples\":%lu,\"sample_size\":%u,\"laps\":%u,\"mode\":%u,"
+            "\"samples\":%lu,\"sample_size\":%u,\"laps\":%lu,\"mode\":%u,"
             "\"content_hash\":\"%s\"}",
             first ? "" : ",", i, (unsigned long)h.id, sid,
             h.track_slot, tid, rid, (unsigned long)h.track_revision,
             h.track_name, (unsigned long)h.start_epoch,
             (unsigned long)h.end_epoch, (unsigned long)h.duration_ms,
             (unsigned long)h.sample_count,
-            (unsigned)(h.sample_size ? h.sample_size : RACE_SAMPLE_SIZE),
-            h.lap_count, h.mode, sha);
+            (unsigned)(h.sample_size ? h.sample_size : RACE_SAMPLE_V3_SIZE),
+            (unsigned long)h.lap_count, h.mode, sha);
         first = false;
     }
     n += snprintf(b + n, cap - n, "]}");
@@ -1067,46 +1081,53 @@ static esp_err_t h_api_session(httpd_req_t *req) {
         httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "session not found");
         return ESP_FAIL;
     }
-    const int cap = 4096;
-    char *b = (char *)heap_caps_malloc(cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!b) { httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "oom"); return ESP_FAIL; }
     char sid[40], tid[40], rid[40], sha[65];
     rb_uuid_format(&h.session_id, sid, sizeof(sid));
     rb_uuid_format(&h.track_id, tid, sizeof(tid));
     rb_uuid_format(&h.track_revision_id, rid, sizeof(rid));
     sha_hex(h.data_hash, sha, sizeof(sha));
-    int n = snprintf(b, cap,
+    uint32_t nlaps = 0;
+    race_lap_t *laps = race_store_load_laps(id, &nlaps);
+    uint32_t del_mask = 0;
+    for (uint32_t i = 0; i < nlaps && i < 32; i++)
+        if (laps[i].flags & 1) del_mask |= (1u << i);
+    const int bigcap = 65536;
+    char *bb = (char *)heap_caps_malloc(bigcap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!bb) { free(laps); httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "oom"); return ESP_FAIL; }
+    int n = snprintf(bb, bigcap,
         "{\"slot\":%d,\"id\":%lu,\"session_uuid\":\"%s\","
         "\"track\":%u,\"track_uuid\":\"%s\",\"track_revision_id\":\"%s\","
         "\"track_version\":%lu,\"track_name\":\"%s\","
         "\"start\":%lu,\"end\":%lu,\"duration_ms\":%lu,"
-        "\"samples\":%lu,\"sample_size\":%u,\"laps\":%u,\"deleted_laps\":%u,"
+        "\"samples\":%lu,\"sample_size\":%u,\"laps\":%lu,\"deleted_laps\":%u,"
         "\"content_hash\":\"%s\",\"lap_times\":[", id, (unsigned long)h.id, sid,
         h.track_slot, tid, rid, (unsigned long)h.track_revision, h.track_name,
         (unsigned long)h.start_epoch, (unsigned long)h.end_epoch,
         (unsigned long)h.duration_ms, (unsigned long)h.sample_count,
-        (unsigned)(h.sample_size ? h.sample_size : RACE_SAMPLE_SIZE),
-        h.lap_count, h.lap_deleted_mask, sha);
-    for (int i = 0; i < h.lap_count && n < cap - 1280; i++)
-        n += snprintf(b + n, cap - n, "%s%.3f", i ? "," : "", (double)h.lap_time[i]);
-    n += snprintf(b + n, cap - n, "],\"lap_ids\":[");
-    for (int i = 0; i < h.lap_count && n < cap - 800; i++) {
+        (unsigned)(h.sample_size ? h.sample_size : RACE_SAMPLE_V3_SIZE),
+        (unsigned long)h.lap_count, (unsigned)del_mask, sha);
+    for (uint32_t i = 0; i < nlaps && n < bigcap - 2048; i++)
+        n += snprintf(bb + n, bigcap - n, "%s%.3f", i ? "," : "",
+                      (double)((laps[i].flags & 1) ? 0.0f : laps[i].time));
+    n += snprintf(bb + n, bigcap - n, "],\"lap_ids\":[");
+    for (uint32_t i = 0; i < nlaps && n < bigcap - 1024; i++) {
         char lid[40];
-        rb_uuid_format(&h.lap_id[i], lid, sizeof(lid));
-        n += snprintf(b + n, cap - n, "%s\"%s\"", i ? "," : "", lid);
+        rb_uuid_format(&laps[i].id, lid, sizeof(lid));
+        n += snprintf(bb + n, bigcap - n, "%s\"%s\"", i ? "," : "", lid);
     }
-    n += snprintf(b + n, cap - n, "],\"lap_sample_start\":[");
-    for (int i = 0; i < h.lap_count && n < cap - 400; i++)
-        n += snprintf(b + n, cap - n, "%s%lu", i ? "," : "",
-                      (unsigned long)h.lap_sample_start[i]);
-    n += snprintf(b + n, cap - n, "],\"lap_sample_end\":[");
-    for (int i = 0; i < h.lap_count && n < cap - 180; i++)
-        n += snprintf(b + n, cap - n, "%s%lu", i ? "," : "",
-                      (unsigned long)h.lap_sample_end[i]);
-    n += snprintf(b + n, cap - n, "]}");
+    n += snprintf(bb + n, bigcap - n, "],\"lap_sample_start\":[");
+    for (uint32_t i = 0; i < nlaps && n < bigcap - 512; i++)
+        n += snprintf(bb + n, bigcap - n, "%s%lu", i ? "," : "",
+                      (unsigned long)laps[i].sample_start);
+    n += snprintf(bb + n, bigcap - n, "],\"lap_sample_end\":[");
+    for (uint32_t i = 0; i < nlaps && n < bigcap - 128; i++)
+        n += snprintf(bb + n, bigcap - n, "%s%lu", i ? "," : "",
+                      (unsigned long)laps[i].sample_end);
+    n += snprintf(bb + n, bigcap - n, "]}");
+    free(laps);
     httpd_resp_set_type(req, "application/json");
-    esp_err_t r = httpd_resp_send(req, b, n);
-    free(b);
+    esp_err_t r = httpd_resp_send(req, bb, n);
+    free(bb);
     return r;
 }
 
@@ -1119,7 +1140,9 @@ static esp_err_t h_api_session_lap_delete(httpd_req_t *req) {
 }
 
 static int64_t session_lap1_cutoff_ms(int id, const race_hdr_t *h) {
-    if (h->lap_count < 1 || h->lap_time[0] <= 0.0f) return 0;
+    if (h->lap_count < 1) return 0;
+    race_lap_t lap;
+    if (!race_store_get_lap(id, 1, &lap) || lap.time <= 0.0f) return 0;
     int64_t last = -1;
     for (uint32_t i = 0; i < h->sample_count; i++) {
         race_sample_t sm;
@@ -1127,7 +1150,7 @@ static int64_t session_lap1_cutoff_ms(int id, const race_hdr_t *h) {
         if (sm.lap == 1 && (sm.flags & 1)) last = sm.t_ms;
     }
     if (last < 0) return 0;
-    int64_t cut = last - (int64_t)(h->lap_time[0] * 1000.0f);
+    int64_t cut = last - (int64_t)(lap.time * 1000.0f);
     return cut > 0 ? cut : 0;
 }
 
@@ -1139,16 +1162,28 @@ static esp_err_t h_api_session_laps(httpd_req_t *req) {
         return ESP_FAIL;
     }
     int64_t l1cut = session_lap1_cutoff_ms(id, &h);
-    uint32_t cnt[RACE_LAPS] = {0};
-    double dist[RACE_LAPS] = {0};
-    double sum_kmh[RACE_LAPS] = {0};
-    float max_kmh[RACE_LAPS] = {0};
+    uint32_t nlaps = 0;
+    race_lap_t *laps = race_store_load_laps(id, &nlaps);
+    if (!laps || nlaps == 0) {
+        free(laps);
+        httpd_resp_set_type(req, "application/json");
+        return httpd_resp_send(req, "{\"laps\":[]}", HTTPD_RESP_USE_STRLEN);
+    }
+    uint32_t *cnt = (uint32_t *)heap_caps_calloc(nlaps, sizeof(uint32_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    double *dist = (double *)heap_caps_calloc(nlaps, sizeof(double), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    double *sum_kmh = (double *)heap_caps_calloc(nlaps, sizeof(double), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    float *max_kmh = (float *)heap_caps_calloc(nlaps, sizeof(float), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!cnt || !dist || !sum_kmh || !max_kmh) {
+        free(cnt); free(dist); free(sum_kmh); free(max_kmh); free(laps);
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "oom");
+        return ESP_FAIL;
+    }
     double prev_lat = 0, prev_lon = 0;
     int prev_lap = -1;
     for (uint32_t i = 0; i < h.sample_count; i++) {
         race_sample_t sm;
         if (!race_store_read_sample(id, (int)i, &sm)) break;
-        if (sm.lap < 1 || sm.lap > RACE_LAPS) continue;
+        if (sm.lap < 1 || sm.lap > nlaps) continue;
         if (sm.lap == 1 && (int64_t)sm.t_ms < l1cut) continue;
         int lap = sm.lap - 1;
         if (!(sm.flags & 1)) continue;
@@ -1164,18 +1199,22 @@ static esp_err_t h_api_session_laps(httpd_req_t *req) {
         }
         prev_lat = lat; prev_lon = lon; prev_lap = lap;
     }
-    const int cap = 4096;
+    const int cap = 65536;
     char *b = (char *)heap_caps_malloc(cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!b) { httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "oom"); return ESP_FAIL; }
+    if (!b) {
+        free(cnt); free(dist); free(sum_kmh); free(max_kmh); free(laps);
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "oom");
+        return ESP_FAIL;
+    }
     int n = snprintf(b, cap, "{\"slot\":%d,\"laps\":[", id);
     bool first = true;
-    for (int i = 0; i < h.lap_count && i < RACE_LAPS; i++) {
-        bool deleted = (h.lap_deleted_mask & (1u << i)) != 0;
+    for (uint32_t i = 0; i < nlaps && n < cap - 200; i++) {
+        bool deleted = (laps[i].flags & 1) != 0;
         double avg = cnt[i] ? sum_kmh[i] / cnt[i] : 0.0;
         n += snprintf(b + n, cap - n,
-            "%s{\"lap\":%d,\"time\":%.3f,\"samples\":%lu,\"distance_m\":%.1f,"
+            "%s{\"lap\":%u,\"time\":%.3f,\"samples\":%lu,\"distance_m\":%.1f,"
             "\"avg_kmh\":%.1f,\"max_kmh\":%.1f,\"deleted\":%d}",
-            first ? "" : ",", i + 1, (double)h.lap_time[i],
+            first ? "" : ",", (unsigned)(i + 1), (double)laps[i].time,
             (unsigned long)cnt[i], dist[i], avg, (double)max_kmh[i], deleted ? 1 : 0);
         first = false;
     }
@@ -1183,6 +1222,7 @@ static esp_err_t h_api_session_laps(httpd_req_t *req) {
     httpd_resp_set_type(req, "application/json");
     esp_err_t r = httpd_resp_send(req, b, n);
     free(b);
+    free(cnt); free(dist); free(sum_kmh); free(max_kmh); free(laps);
     return r;
 }
 
@@ -1205,47 +1245,62 @@ static esp_err_t h_api_session_traces(httpd_req_t *req) {
         httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "session not found");
         return ESP_FAIL;
     }
+    uint32_t nlaps = 0;
+    race_lap_t *laps = race_store_load_laps(id, &nlaps);
     track_t *tr = (track_t *)heap_caps_malloc(sizeof(track_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     bool have_tr = tr && h.track_slot < TSTORE_EXT_SLOTS && tstore_load(h.track_slot, tr) && tr->geo;
     int64_t l1cut = session_lap1_cutoff_ms(id, &h);
     double lat0 = 0, lon0 = 0;
     bool first_geo = true;
-    uint32_t cnt[RACE_LAPS] = {0};
-    int step[RACE_LAPS];
+    uint32_t nslots = h.lap_count > nlaps ? h.lap_count : nlaps;
+    if (nslots == 0) nslots = 1;
+    uint32_t *cnt = (uint32_t *)heap_caps_calloc(nslots, sizeof(uint32_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    uint32_t *step = (uint32_t *)heap_caps_calloc(nslots, sizeof(uint32_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    uint32_t *seen = (uint32_t *)heap_caps_calloc(nslots, sizeof(uint32_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!cnt || !step || !seen) {
+        free(cnt); free(step); free(seen); free(laps); free(tr);
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "oom");
+        return ESP_FAIL;
+    }
     for (uint32_t i = 0; i < h.sample_count; i++) {
         race_sample_t sm;
         if (!race_store_read_sample(id, (int)i, &sm)) break;
-        if (sm.lap < 1 || sm.lap > h.lap_count) continue;
+        if (sm.lap < 1 || sm.lap > h.lap_count || sm.lap > nslots) continue;
         if (!(sm.flags & 1)) continue;
         if (sm.lap == 1 && (int64_t)sm.t_ms < l1cut) continue;
         if (first_geo) { lat0 = sm.lat_e7 / 1e7; lon0 = sm.lon_e7 / 1e7; first_geo = false; }
         cnt[sm.lap - 1]++;
     }
-    for (int i = 0; i < RACE_LAPS; i++) step[i] = cnt[i] > 96 ? (int)((cnt[i] + 95) / 96) : 1;
-    char *b = (char *)heap_caps_malloc(32768, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!b) { free(tr); httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "oom"); return ESP_FAIL; }
-    int n = snprintf(b, 32768, "{\"slot\":%d,\"laps\":[", id);
+    for (uint32_t i = 0; i < nslots; i++)
+        step[i] = cnt[i] > 96 ? (cnt[i] + 95) / 96 : 1;
+    char *b = (char *)heap_caps_malloc(65536, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!b) {
+        free(cnt); free(step); free(seen); free(laps); free(tr);
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "oom");
+        return ESP_FAIL;
+    }
+    int n = snprintf(b, 65536, "{\"slot\":%d,\"laps\":[", id);
     bool first_lap = true;
     int cur_lap = -1;
     bool first_point = true;
-    int seen[RACE_LAPS] = {0};
     float *cur_sp = (float *)heap_caps_malloc(sizeof(float) * 128,
                                               MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     uint32_t *cur_tm = (uint32_t *)heap_caps_malloc(sizeof(uint32_t) * 128,
                                                     MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!cur_sp || !cur_tm) {
-        free(cur_sp); free(cur_tm); free(b); free(tr);
+        free(cur_sp); free(cur_tm); free(b); free(tr); free(laps);
+        free(cnt); free(step); free(seen);
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "oom");
         return ESP_FAIL;
     }
     int cur_n = 0;
-    for (uint32_t i = 0; i < h.sample_count && n < 28000; i++) {
+    for (uint32_t i = 0; i < h.sample_count && n < 58000; i++) {
         race_sample_t sm;
         if (!race_store_read_sample(id, (int)i, &sm)) break;
-        if (sm.lap < 1 || sm.lap > h.lap_count) continue;
+        if (sm.lap < 1 || sm.lap > h.lap_count || sm.lap > nslots) continue;
         if (!(sm.flags & 1)) continue;
         if (sm.lap == 1 && (int64_t)sm.t_ms < l1cut) continue;
-        if (h.lap_deleted_mask & (1u << (sm.lap - 1))) continue;
+        if (laps && sm.lap <= nlaps && (laps[sm.lap - 1].flags & 1)) continue;
         int li = sm.lap - 1;
         if ((seen[li]++ % step[li]) != 0) continue;
         double lat = sm.lat_e7 / 1e7, lon = sm.lon_e7 / 1e7;
@@ -1258,15 +1313,15 @@ static esp_err_t h_api_session_traces(httpd_req_t *req) {
             y = (float)((lat - lat0) * 111320.0);
         }
         if (sm.lap != cur_lap) {
-            if (cur_lap >= 0) n = append_lap_arrays(b, n, 32768, cur_sp, cur_tm, cur_n);
-            if (!first_lap) n += snprintf(b + n, 32768 - n, ",");
-            n += snprintf(b + n, 32768 - n, "{\"lap\":%d,\"points\":[", sm.lap);
+            if (cur_lap >= 0) n = append_lap_arrays(b, n, 65536, cur_sp, cur_tm, cur_n);
+            if (!first_lap) n += snprintf(b + n, 65536 - n, ",");
+            n += snprintf(b + n, 65536 - n, "{\"lap\":%d,\"points\":[", sm.lap);
             cur_lap = sm.lap;
             first_lap = false;
             first_point = true;
             cur_n = 0;
         }
-        n += snprintf(b + n, 32768 - n, "%s%.5f,%.5f", first_point ? "" : ",",
+        n += snprintf(b + n, 65536 - n, "%s%.5f,%.5f", first_point ? "" : ",",
                       (double)x, (double)y);
         first_point = false;
         if (cur_n < 128) {
@@ -1275,11 +1330,12 @@ static esp_err_t h_api_session_traces(httpd_req_t *req) {
             cur_n++;
         }
     }
-    if (cur_lap >= 0) n = append_lap_arrays(b, n, 32768, cur_sp, cur_tm, cur_n);
-    n += snprintf(b + n, 32768 - n, "]}");
+    if (cur_lap >= 0) n = append_lap_arrays(b, n, 65536, cur_sp, cur_tm, cur_n);
+    n += snprintf(b + n, 65536 - n, "]}");
     httpd_resp_set_type(req, "application/json");
     esp_err_t rr = httpd_resp_send(req, b, n);
-    free(cur_sp); free(cur_tm); free(b); free(tr);
+    free(cur_sp); free(cur_tm); free(b); free(tr); free(laps);
+    free(cnt); free(step); free(seen);
     return rr;
 }
 
@@ -1291,9 +1347,11 @@ static esp_err_t h_api_session_file(httpd_req_t *req) {
         return ESP_FAIL;
     }
     int64_t l1cut = session_lap1_cutoff_ms(id, &h);
+    uint32_t nlaps = 0;
+    race_lap_t *laps = race_store_load_laps(id, &nlaps);
     httpd_resp_set_type(req, "text/csv");
     char line[512];
-    bool v2 = h.ver >= 2 && h.sample_size == RACE_SAMPLE_V2_SIZE;
+    bool v2 = true;
     int n = snprintf(line, sizeof line,
         "Format,3\nSession title,\"%s\"\nSession type,Lap timing\nTrack name,\"%s\"\n"
         "timestamp,fragment_id,lap_number,elapsed_time,latitude,longitude,speed%s\n"
@@ -1308,7 +1366,7 @@ static esp_err_t h_api_session_file(httpd_req_t *req) {
         if (!race_store_read_sample_v2(id, (int)i, &sm)) break;
         if (sm.lap == 0 || sm.lap > h.lap_count) continue;
         if (sm.lap == 1 && (int64_t)sm.t_ms < l1cut) continue;
-        if (h.lap_deleted_mask & (1u << (sm.lap - 1))) continue;
+        if (laps && sm.lap <= nlaps && (laps[sm.lap - 1].flags & 1)) continue;
         if (v2) {
             n = snprintf(line, sizeof line, "%.3f,0,%u,%.3f,%.7f,%.7f,%.3f,%.2f,%u,%u\n",
                          (double)h.start_epoch + sm.t_ms / 1000.0, sm.lap, sm.t_ms / 1000.0,
@@ -1322,6 +1380,7 @@ static esp_err_t h_api_session_file(httpd_req_t *req) {
         }
         httpd_resp_send_chunk(req, line, n);
     }
+    free(laps);
     httpd_resp_send_chunk(req, NULL, 0);
     return ESP_OK;
 }
@@ -1362,14 +1421,16 @@ static esp_err_t h_api_session_chunk(httpd_req_t *req) {
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "oom");
         return ESP_FAIL;
     }
-    bool v2 = h.ver >= 2 && h.sample_size == RACE_SAMPLE_V2_SIZE;
+    uint32_t nlaps = 0;
+    race_lap_t *laps = race_store_load_laps(id, &nlaps);
+    bool v2 = true;
     int n = 0;
     char line[320];
     for (uint32_t i = start; i < end && (size_t)n < cap - 340; i++) {
         race_sample_v2_t sm;
         if (!race_store_read_sample_v2(id, (int)i, &sm)) break;
         if (sm.lap == 0 || sm.lap > h.lap_count) continue;
-        if (h.lap_deleted_mask & (1u << (sm.lap - 1))) continue;
+        if (laps && sm.lap <= nlaps && (laps[sm.lap - 1].flags & 1)) continue;
         int ln;
         if (v2) {
             ln = snprintf(line, sizeof(line),
@@ -1393,7 +1454,7 @@ static esp_err_t h_api_session_chunk(httpd_req_t *req) {
     psa_status_t hs = psa_hash_compute(PSA_ALG_SHA_256, (const uint8_t *)out,
                                        (size_t)n, digest, sizeof(digest), &digest_len);
     if (hs != PSA_SUCCESS || digest_len != sizeof(digest)) {
-        free(out);
+        free(out); free(laps);
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "sha256");
         return ESP_FAIL;
     }
@@ -1403,7 +1464,7 @@ static esp_err_t h_api_session_chunk(httpd_req_t *req) {
     httpd_resp_set_hdr(req, "X-Chunk-SHA256", hex);
     httpd_resp_set_type(req, "text/csv");
     esp_err_t r = httpd_resp_send(req, out, n);
-    free(out);
+    free(out); free(laps);
     return r;
 }
 

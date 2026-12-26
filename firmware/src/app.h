@@ -19,6 +19,7 @@ typedef enum {
 } scid_t;
 
 typedef void (*action_fn)(void);
+#define VEH_REVERSE_FLAG 0x100
 
 typedef struct {
     char  trackName[12];
@@ -26,8 +27,8 @@ typedef struct {
     int   mode;                 /* 0 new, 1 recorded */
     float duration;
     int   lapCount;
-    float lapTime[HISTORY_LAPS];
-    int   lapIndex[HISTORY_LAPS];
+    float *lapTime;             /* dynamic (PSRAM) */
+    int   *lapIndex;            /* dynamic (PSRAM) */
     float bestTime; int bestIndex; bool hasBest;
     int   vehicle;
     int   nsec;
@@ -35,8 +36,9 @@ typedef struct {
     float secBest[MAX_SECTIONS];
     int   secBestLap[MAX_SECTIONS];
     bool  secValid[MAX_SECTIONS];
-    pt_t  trace[TRACE_MAX];
+    pt_t *trace;                /* optional preview (dynamic) */
     int   nTrace;
+    int   raw_slot;             /* source raw session slot, -1 if none */
 } histrec_t;
 
 typedef struct {
@@ -45,7 +47,6 @@ typedef struct {
     bool valid;
 } reclap_t;
 
-#define PERF_REC_MAX 16
 #define PERF_CURVE_POINTS 128
 
 typedef struct {
@@ -71,8 +72,8 @@ typedef struct {
     int homeIndex;
     scid_t back[16]; int back_n;
     int settings_sel;
-    track_t *tracks; int ntracks;   /* PSRAM-backed: keep internal RAM for WiFi + BLE */
-    histrec_t *log; int nlog;   /* PSRAM: keep internal RAM for WiFi/BLE */
+    track_t *tracks; int ntracks; int tracks_cap;   /* PSRAM-backed dynamic */
+    histrec_t *log; int nlog;   /* PSRAM dynamic derived race logs */
     engine_t engine; bool engine_valid;
     gnss_t gnss;
     mpu_t imu;
@@ -129,9 +130,11 @@ typedef struct {
     pt_t  *rec_pts;            /* PSRAM-backed, expands while recording */
     int    rec_cap;
     int    rec_n;
-    reclap_t *rec_lap_data;    /* PSRAM-backed completed laps */
+    reclap_t *rec_lap_data;    /* PSRAM-backed completed laps (dynamic) */
     int    rec_lap_n;
-    uint32_t rec_lap_sel;      /* selected completed laps for fusion */
+    int    rec_lap_cap;
+    bool  *rec_lap_checked;    /* dynamic selection flags */
+    int    rec_lap_checked_cap;
     int    rec_sel_cursor;
     float  rec_dist;
     pt_t   rec_last;
@@ -179,8 +182,9 @@ typedef struct {
     int     perf_trig_cnt;
     int     perf_trig_g100;    /* launch trigger threshold in 0.01 g (e.g. 15 = 0.15 g) */
     float   perf_dist;         /* metres travelled during current run */
-    perf_record_t *perf_records;   /* PSRAM-backed, see app_init */
+    perf_record_t *perf_records;   /* PSRAM-backed dynamic array */
     int     perf_rec_n;
+    int     perf_rec_cap;
     perf_sample_t perf_curve[PERF_CURVE_POINTS];
     int     perf_curve_n;
     int prev_fix;              /* last GPS fix_type, for the 3D-fix sound */
@@ -191,7 +195,8 @@ typedef struct {
     bool marked; float postTimer;
     int panel;
     int dbg_page;              /* GPS debug sub-page: 0 = live NMEA, 1 = satellites */
-    bool lapChecked[MAX_LAPS];
+    bool  *lapChecked;         /* dynamic, sized to engine lap count */
+    int    lapChecked_cap;
 
     float sec_sections[MAX_SECTIONS]; int sec_n; float sec_prev; float sec_pos; float sec_cand; bool sec_done;
 
@@ -304,6 +309,8 @@ void row_dbg_gps_fix(int fix);
 /* 主页图标：0 = SPORTS（奖杯），1..3 = 现有 NAV / MEDIA / SET */
 void row_ui_draw_home_icon(int x, int y, int idx);
 void row_ui_draw_home_icon_rect(int x, int y, int idx, int dw, int dh);
+void app_reload_logs(void);
+bool app_tracks_reserve(int need);
 
 void screens_enter(scid_t id);
 void screens_handle(const event_t *ev);

@@ -318,18 +318,29 @@ static bool add_log(obuf_t *o, const histrec_t *r, int idx, bool *first) {
                  "\"best_index\":%d,\"has_best\":%d,\"vehicle\":%d,\"lap_times\":[",
               r->mode, (double)r->duration, r->lapCount, (double)r->bestTime,
               r->bestIndex, r->hasBest ? 1 : 0, r->vehicle);
-    for (int i = 0; i < r->lapCount && i < HISTORY_LAPS; i++)
-        ob_printf(o, "%s%.3f", i ? "," : "", (double)r->lapTime[i]);
+    for (int i = 0; i < r->lapCount; i++)
+        ob_printf(o, "%s%.3f", i ? "," : "", (double)(r->lapTime ? r->lapTime[i] : 0.0f));
     ob_puts(o, "],\"trace\":[");
-    for (int i = 0; i < r->nTrace && i < TRACE_MAX; i++)
-        ob_printf(o, "%s[%.5f,%.5f]", i ? "," : "", (double)r->trace[i].x,
-                  (double)r->trace[i].y);
+    pt_t *tr = NULL;
+    int ntr = 0;
+    const pt_t *tp = r->trace;
+    if (!tp || r->nTrace <= 0) {
+        tr = (pt_t *)heap_caps_malloc(sizeof(pt_t) * TRACE_MAX,
+                                       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (tr) { ntr = log_store_build_trace(r->raw_slot, tr, TRACE_MAX); tp = tr; }
+    } else ntr = r->nTrace;
+    for (int i = 0; i < ntr && i < TRACE_MAX; i++)
+        ob_printf(o, "%s[%.5f,%.5f]", i ? "," : "", (double)tp[i].x,
+                  (double)tp[i].y);
+    if (tr) free(tr);
     ob_puts(o, "]}}");
     return o->ok;
 }
 
 static int64_t session_lap1_cutoff(int slot, const race_hdr_t *h) {
-    if (h->lap_count < 1 || h->lap_time[0] <= 0.0f) return 0;
+    if (h->lap_count < 1) return 0;
+    race_lap_t lap;
+    if (!race_store_get_lap(slot, 1, &lap) || lap.time <= 0.0f) return 0;
     int64_t last = -1;
     for (uint32_t i = 0; i < h->sample_count; i++) {
         race_sample_t sm;
@@ -337,13 +348,20 @@ static int64_t session_lap1_cutoff(int slot, const race_hdr_t *h) {
         if (sm.lap == 1 && (sm.flags & 1)) last = sm.t_ms;
     }
     if (last < 0) return 0;
-    int64_t cut = last - (int64_t)(h->lap_time[0] * 1000.0f);
+    int64_t cut = last - (int64_t)(lap.time * 1000.0f);
     return cut > 0 ? cut : 0;
 }
 
 static bool add_session(obuf_t *o, int slot, const race_hdr_t *h, bool *first) {
     if (!*first) ob_char(o, ',');
     *first = false;
+    uint32_t nlaps = 0;
+    race_lap_t *laps = race_store_load_laps(slot, &nlaps);
+    uint32_t del_mask = 0;
+    if (laps) {
+        for (uint32_t i = 0; i < nlaps && i < 32; i++)
+            if (laps[i].flags & 1) del_mask |= (1u << i);
+    }
     ob_printf(o, "{\"local_slot\":%d,\"payload\":{\"slot\":%d,\"id\":%lu,"
                  "\"track\":%u,\"track_name\":",
               slot, slot, (unsigned long)h->id, h->track_slot);
@@ -351,9 +369,10 @@ static bool add_session(obuf_t *o, int slot, const race_hdr_t *h, bool *first) {
     ob_printf(o, ",\"start\":%lu,\"duration_ms\":%lu,\"samples\":%lu,"
                  "\"laps\":%u,\"deleted_laps\":%u,\"lap_times\":[",
               (unsigned long)h->start_epoch, (unsigned long)h->duration_ms,
-              (unsigned long)h->sample_count, h->lap_count, h->lap_deleted_mask);
-    for (int i = 0; i < h->lap_count && i < RACE_LAPS; i++)
-        ob_printf(o, "%s%.3f", i ? "," : "", (double)h->lap_time[i]);
+              (unsigned long)h->sample_count, (unsigned)h->lap_count, del_mask);
+    for (uint32_t i = 0; i < nlaps && i < h->lap_count; i++)
+        ob_printf(o, "%s%.3f", i ? "," : "",
+                  (double)((laps && (laps[i].flags & 1)) ? 0.0f : (laps ? laps[i].time : 0.0f)));
     ob_puts(o, "]},\"csv_b64\":\"");
 
     b64_t b64 = {0};
@@ -376,7 +395,7 @@ static bool add_session(obuf_t *o, int slot, const race_hdr_t *h, bool *first) {
         if (sm.lap == 0 || sm.lap > h->lap_count) continue;
         if (!(sm.flags & 1)) continue;
         if (sm.lap == 1 && (int64_t)sm.t_ms < l1cut) continue;
-        if (h->lap_deleted_mask & (1u << (sm.lap - 1))) continue;
+        if (laps && sm.lap <= nlaps && (laps[sm.lap - 1].flags & 1)) continue;
         if ((seen++ % step) != 0) continue;
         n = snprintf(line, sizeof(line), "%.3f,0,%u,%.3f,%.7f,%.7f,%.3f\n",
                      (double)h->start_epoch + sm.t_ms / 1000.0, sm.lap,
@@ -386,6 +405,7 @@ static bool add_session(obuf_t *o, int slot, const race_hdr_t *h, bool *first) {
     }
     b64_done(&b64, o);
     ob_puts(o, "\"}");
+    free(laps);
     return o->ok;
 }
 
@@ -399,12 +419,16 @@ static bool build_payload(void) {
 
     track_t *t = (track_t *)heap_caps_malloc(sizeof(track_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (t) {
-        int slots[TSTORE_EXT_SLOTS];
-        int ns = tstore_slots(slots, TSTORE_EXT_SLOTS);
-        for (int i = 0; i < ns; i++) {
-            if (!tstore_load(slots[i], t)) continue;
-            if (!add_track(&o, t, slots[i], &first)) break;
-            tracks++;
+        int *slots = (int *)heap_caps_malloc(sizeof(int) * TSTORE_EXT_SLOTS,
+                                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (slots) {
+            int ns = tstore_slots(slots, TSTORE_EXT_SLOTS);
+            for (int i = 0; i < ns; i++) {
+                if (!tstore_load(slots[i], t)) continue;
+                if (!add_track(&o, t, slots[i], &first)) break;
+                tracks++;
+            }
+            free(slots);
         }
         free(t);
     }
@@ -412,15 +436,14 @@ static bool build_payload(void) {
 
     ob_puts(&o, "],\"logs\":[");
     first = true;
-    histrec_t *arr = (histrec_t *)heap_caps_malloc(
-        sizeof(histrec_t) * HISTORY_RECORDS, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    histrec_t *arr = NULL;
+    int nrec = log_store_load_all(&arr);
     if (arr) {
-        int nrec = log_store_load(arr, HISTORY_RECORDS);
         for (int i = 0; i < nrec; i++) {
             if (!add_log(&o, &arr[i], i, &first)) break;
             logs++;
         }
-        free(arr);
+        log_store_free_all(arr, nrec);
     }
     if (!o.ok) goto fail;
 

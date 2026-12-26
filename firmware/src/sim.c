@@ -3,6 +3,7 @@
 #include "geo.h"
 #include <math.h>
 #include <string.h>
+#include "esp_heap_caps.h"
 
 const int TRACK_DEF_COUNT = 3;
 
@@ -586,6 +587,50 @@ static void engine_run_fusion(engine_t *e, float dt) {
     }
 }
 
+/* Dynamic per-lap trace/log storage (PSRAM), shared by the single engine.
+ * Removes the old MAX_LAPS=8 / ENGINE_LAP_LOG=64 hard caps. */
+static lap_t *s_laps_buf;
+static int    s_laps_cap;
+static float *s_lt_buf;
+static int   *s_li_buf;
+static int    s_ll_cap;
+
+static bool engine_grow_laps(engine_t *e, int need) {
+    if (need <= e->lap_cap && e->laps) return true;
+    int cap = e->lap_cap > 0 ? e->lap_cap : 16;
+    while (cap < need) cap *= 2;
+    lap_t *p = (lap_t *)heap_caps_malloc(sizeof(lap_t) * (size_t)cap,
+                                          MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!p) return false;
+    if (s_laps_buf && e->laps && e->nLaps > 0)
+        memcpy(p, s_laps_buf, sizeof(lap_t) * (size_t)e->nLaps);
+    if (s_laps_buf) free(s_laps_buf);
+    s_laps_buf = p;
+    s_laps_cap = cap;
+    e->laps = p;
+    e->lap_cap = cap;
+    return true;
+}
+
+static bool engine_grow_log(engine_t *e, int need) {
+    if (need <= e->lapLogCap && e->lapLogTime) return true;
+    int cap = e->lapLogCap > 0 ? e->lapLogCap : 64;
+    while (cap < need) cap *= 2;
+    float *nt = (float *)heap_caps_malloc(sizeof(float) * (size_t)cap,
+                                          MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    int *ni = (int *)heap_caps_malloc(sizeof(int) * (size_t)cap,
+                                      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!nt || !ni) { free(nt); free(ni); return false; }
+    if (s_lt_buf && e->lapLogN > 0) {
+        memcpy(nt, s_lt_buf, sizeof(float) * (size_t)e->lapLogN);
+        memcpy(ni, s_li_buf, sizeof(int) * (size_t)e->lapLogN);
+    }
+    free(s_lt_buf); free(s_li_buf);
+    s_lt_buf = nt; s_li_buf = ni; s_ll_cap = cap;
+    e->lapLogTime = nt; e->lapLogIndex = ni; e->lapLogCap = cap;
+    return true;
+}
+
 void engine_reset(engine_t *e) {
     track_t *t = e->track;
     e->v = t->vTop * 0.5f;
@@ -595,6 +640,12 @@ void engine_reset(engine_t *e) {
     e->time = 0;
     e->nLaps = 0;
     e->lapLogN = 0;
+    if (!e->laps && s_laps_buf) { e->laps = s_laps_buf; e->lap_cap = s_laps_cap; }
+    if (!e->lapLogTime && s_lt_buf) {
+        e->lapLogTime = s_lt_buf; e->lapLogIndex = s_li_buf; e->lapLogCap = s_ll_cap;
+    }
+    engine_grow_laps(e, 8);
+    engine_grow_log(e, 32);
     e->hasBestLap = false;
     e->bestTime = 0;
     e->bestIndex = 0;
@@ -660,7 +711,7 @@ void engine_fill_times(engine_t *e) {
 /* Bookkeeping that must happen for EVERY completed lap, not just the first
  * MAX_LAPS ones: the race log, the best-lap reference and the section bests. */
 static void engine_note_lap(engine_t *e, float lapTime, bool valid) {
-    if (e->lapLogN < ENGINE_LAP_LOG) {
+    if (engine_grow_log(e, e->lapLogN + 1)) {
         e->lapLogTime[e->lapLogN] = lapTime;
         e->lapLogIndex[e->lapLogN] = e->lap;
         e->lapLogN++;
@@ -698,7 +749,7 @@ void engine_complete_lap(engine_t *e) {
     float lapTime = e->elapsed;
     engine_fill_times(e);
     engine_note_lap(e, lapTime, lapTime > 1.0f);
-    if (e->nLaps < MAX_LAPS) {
+    if (engine_grow_laps(e, e->nLaps + 1)) {
         lap_t *lap = &e->laps[e->nLaps];
         lap->index = e->nLaps + 1;
         lap->time = lapTime;
@@ -847,7 +898,7 @@ float engine_lat_g(const engine_t *e) {
 static void engine_gnss_lap(engine_t *e) {
     engine_fill_times(e);
     engine_note_lap(e, e->elapsed, e->elapsed > 2.0f && e->nGps >= 20);
-    if (e->nLaps < MAX_LAPS) {
+    if (engine_grow_laps(e, e->nLaps + 1)) {
         lap_t *lap = &e->laps[e->nLaps];
         lap->index = e->nLaps + 1;
         lap->time = e->elapsed;

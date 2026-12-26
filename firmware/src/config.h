@@ -228,15 +228,12 @@
 #define LED_DELTA_WINDOW_M 30.0f
 #define DELTA_DEADBAND_S   0.04f
 #define LED_SEG_PER_LED    0.10f
-#define MAX_LAPS        8
-#define TRACE_MAX       160       /* fused points kept per lap */
+/* UI/display downsample constants (storage & logic lap/record counts are
+ * dynamic and limited only by the storage pools). */
+#define TRACE_MAX       160       /* preview points kept per lap */
 #define GPS_MAX         80        /* raw GPS points kept per lap */
-#define MAX_SECTIONS    8
-#define MAX_TRACKS      16
-#define HISTORY_RECORDS 32
-#define HISTORY_LAPS    64       /* laps kept per race-log record (v2 layout) */
+#define MAX_SECTIONS    8         /* format/display sections */
 #define REC_INITIAL     4096  /* PSRAM-backed recording buffer, grows as needed */
-#define REC_FUSION_LAPS 16    /* completed laps kept for average-track fusion */
 
 /* performance test: default launch threshold in 0.01 g (Settings > LAUNCH G) */
 #define START_PERF_TRIG 15

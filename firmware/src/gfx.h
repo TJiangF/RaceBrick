@@ -13,6 +13,8 @@ void gfx_set_clip(int x, int y, int w, int h);
 void gfx_set_scale(float s);
 
 void gfx_clear(uint16_t c);
+/* Materialise any deferred full-screen clear before writing the raw framebuffer. */
+void gfx_flush_pending(void);
 void gfx_pixel(int x, int y, uint16_t c);
 /* Copy a raw RGB565 image into the framebuffer (scale must be 1). */
 void gfx_blit(int x, int y, const uint16_t *src, int w, int h, int stride);

@@ -46,6 +46,8 @@ void gfx_init(void) {
     for (int i = 0; i < LCD_W * LCD_H; i++) s_fb[i] = 0;
 }
 uint16_t *gfx_fb(void) { return s_fb; }
+static void flush_clear(void);
+void gfx_flush_pending(void) { flush_clear(); }
 void gfx_set_font(int f1) { s_f1 = f1 ? 1 : 0; }
 int gfx_font_is_f1(void) { return s_f1; }
 

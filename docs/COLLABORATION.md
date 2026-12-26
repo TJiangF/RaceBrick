@@ -32,6 +32,7 @@
 
 - Android 每次产出/交付 APK：`versionCode += 1`、`versionName` 递增 patch 版本，并汇报新版本、APK 路径、SHA-256。发布/连设备 WiFi AP 前必读 `.opencode/skills/racebrick-release-workflow/SKILL.md`。
 - `local.properties`、密钥、token 不入库、不打印。
+- **WiFi 断网硬规则（所有 Agent）**：绝不能让 Mac 停留在无外网的 `RaceBrick-XXXX` AP（`192.168.4.x`）。任何需要连 RaceBrick AP 的命令，必须在**同一个 shell 调用**内设置 `trap`/`finally`：操作前记录原 WiFi（如 `ZTE-...`/网关/IP），操作有明确超时（≤10–30s），结束后等 ≥3s 恢复原 WiFi 并校验 `ifconfig en0` 不是 `192.168.4.x` 且 `curl https://racebrick.tfworks.cn/` 返回 200。更优先的做法：**保持 Mac 在 ZTE 等有外网 WiFi，让 RaceBrick 设备用 STA（APSTA 模式）连同一个路由器**，用设备 LAN IP 通信（`http://<device_sta_ip>/...`），避免切 Mac WiFi。详见 `.opencode/skills/racebrick-release-workflow/SKILL.md`。
 - `~/RaceBrick_Sat2Pixel` 是**独立 git 仓库**，当前可能带有用户未提交的改动（修改 + 新增文件）：禁止 `git reset/checkout/stash` 等丢弃操作；不改无关文件。
 - 并行时避免抢同一共享资源（设备串口/USB、模拟器、固定端口、刷机）；需要时由主 Agent 串行安排。
 

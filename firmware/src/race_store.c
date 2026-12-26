@@ -1,6 +1,7 @@
 #include "race_store.h"
+#include "storage_layout.h"
+#include "staging.h"
 #include "extflash.h"
-#include "tstore.h"
 #include "config.h"
 #include <string.h>
 #include <stdio.h>
@@ -10,101 +11,281 @@
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
 #include "psa/crypto.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 
 static const char *TAG = "racestore";
 
-#define RACE_MAGIC      0x52534331u  /* 'RSC1' record header */
-#define RAW_MAGIC       0x4B505352u  /* 'RSPK' packed-store superblock */
-#define RAW_VERSION     1
-#define RAW_HDR_SIZE    4096u
-#define RAW_AREA_END    (RACE_BASE + RACE_AREA_SIZE)     /* 读/校验 */
-#define RAW_WRITE_END   (RACE_BASE + RACE_WRITE_SIZE)    /* 写上限 */
-#define RAW_REC_BASE    (RACE_BASE + RAW_HDR_SIZE)
-#define RAW_MAX_RECORDS 512
+#define RACE_MAGIC      0x52534334u  /* 'RSC4' v4 header */
+#define RAW_SB_MAGIC    0x52535732u  /* 'RSW2' raw superblock */
+#define RAW_SB_VER      2u
+#define RAW_DIR_MAGIC   0x52444952u  /* 'RDIR' */
+#define RAW_BLOCK       4096u
+#define RAW_DATA_SIZE   (EXT_RAW_SIZE - EXT_RAW_SB_SIZE)
+#define RAW_BLOCKS      (RAW_DATA_SIZE / RAW_BLOCK)
+#define RACE_MIN_RECORD (2u * RAW_BLOCK)
 
 typedef struct {
     uint32_t magic;
     uint16_t ver;
     uint16_t reserved;
-    uint32_t used_end;     /* absolute address just after the last record */
-    uint32_t count;        /* informational; rebuilt on boot */
+    uint32_t count;
+    uint32_t used_blocks;
+    uint32_t active_off;     /* absolute offset of in-progress record (0 none) */
+    uint32_t active_blocks;
+    uint32_t active_bytes;   /* sample bytes already copied to external */
+    uint32_t active_samples;
     uint32_t hash;
-} raw_super_t;
+} raw_sb_t;
 
+typedef struct {
+    uint32_t off;
+    uint32_t span;
+    uint32_t start_epoch;
+    uint32_t crc;
+} raw_dir_ent_t;
+
+_Static_assert(sizeof(raw_dir_ent_t) == 16, "raw dir entry must be 16 bytes");
+_Static_assert(sizeof(race_hdr_t) <= STG_HDR_MAX, "race header must fit staging meta");
+
+static SemaphoreHandle_t s_lock;
 static bool s_ready;
+static bool s_ext_ok;
+static raw_sb_t s_sb;
+static raw_dir_ent_t *s_idx;
+static int s_idx_cap;
+static uint8_t s_bmap[(RAW_BLOCKS + 7) / 8];
+static uint32_t s_free_blocks;
+
+/* active recording */
 static bool s_active;
-static int s_slot = -1;
-static uint32_t s_record_off;
-static race_hdr_t s_hdr;
-static uint32_t s_data;
-static uint32_t s_last_sector = 0xFFFFFFFFu;
-static uint64_t s_start_us;
-static uint64_t s_last_fix_time_us;
-static uint32_t s_last_fix_seq;
+static uint32_t s_sample_count;
+static uint32_t s_ext_off;       /* external active record offset (0 none) */
+static uint32_t s_ext_blocks;    /* reserved blocks */
+static uint32_t s_ext_bytes;     /* sample bytes already in external active record */
+static uint32_t s_start_us;
 static bool s_start_valid;
-static uint32_t s_lap_first[RACE_LAPS];
-static uint32_t s_lap_last[RACE_LAPS];
-static uint32_t s_offsets[RAW_MAX_RECORDS];
-static int s_count;
-static uint32_t s_used_end;
+static uint32_t s_last_fix_seq;
+static uint64_t s_last_fix_time_us;
+static bool s_stream_full;
+static bool s_pending;
+static uint32_t s_test_chunk_limit;
+static uint32_t s_cur_stage_bytes;
+static uint32_t s_test_pool_blocks;
+static race_hdr_t s_tpl;         /* header template stored in staging meta */
+
+typedef struct {
+    uint32_t first_idx, last_idx;
+    uint32_t first_t, last_t;
+} lap_seen_t;
+static lap_seen_t *s_laps;
+static int s_lap_n;
+static int s_lap_cap;
+
+/* header cache */
 static int s_hdr_cache_slot = -1;
 static race_hdr_t s_hdr_cache;
+static race_hdr_t s_io;
 
-_Static_assert(sizeof(race_hdr_t) <= RAW_HDR_SIZE, "race header too large");
-_Static_assert(sizeof(race_sample_t) == RACE_SAMPLE_SIZE, "race sample must be 16 bytes");
-_Static_assert(sizeof(race_sample_v2_t) == RACE_SAMPLE_V2_SIZE, "race v2 sample must be 20 bytes");
-_Static_assert(sizeof(raw_super_t) <= RAW_HDR_SIZE, "raw superblock too large");
+static void lock(void) {
+    if (!s_lock) s_lock = xSemaphoreCreateRecursiveMutex();
+    if (s_lock) xSemaphoreTakeRecursive(s_lock, portMAX_DELAY);
+}
+static void unlock(void) {
+    if (s_lock) xSemaphoreGiveRecursive(s_lock);
+}
 
 static uint32_t fnv(const uint8_t *p, int n) {
     uint32_t h = 2166136261u;
     for (int i = 0; i < n; i++) { h ^= p[i]; h *= 16777619u; }
     return h;
 }
-
-static uint32_t hdr_hash(const race_hdr_t *h) {
-    return fnv((const uint8_t *)h, (int)offsetof(race_hdr_t, hash));
+static uint32_t sb_hash(const raw_sb_t *s) {
+    return fnv((const uint8_t *)s, (int)offsetof(raw_sb_t, hash));
 }
-
 static uint32_t hdr_hash2(const race_hdr_t *h) {
     return fnv((const uint8_t *)h, (int)offsetof(race_hdr_t, hash2));
 }
-
-static uint32_t align4k(uint32_t v) {
-    return (v + RAW_HDR_SIZE - 1u) & ~(RAW_HDR_SIZE - 1u);
+static uint32_t dir_crc(const raw_dir_ent_t *e) {
+    return fnv((const uint8_t *)e, (int)offsetof(raw_dir_ent_t, crc));
+}
+static uint32_t align4k(uint32_t v) { return (v + RAW_BLOCK - 1u) & ~(RAW_BLOCK - 1u); }
+static uint32_t blk_to_off(uint32_t b) { return EXT_RAW_DATA_OFF + b * RAW_BLOCK; }
+static bool off_to_blk(uint32_t off, uint32_t *b) {
+    if (off < EXT_RAW_DATA_OFF || off >= EXT_RAW_END) return false;
+    uint32_t d = off - EXT_RAW_DATA_OFF;
+    if (d % RAW_BLOCK) return false;
+    *b = d / RAW_BLOCK;
+    return true;
 }
 
-static int sample_size_of(const race_hdr_t *h) {
-    return (h->ver >= 2 && h->sample_size == RACE_SAMPLE_V2_SIZE)
-        ? RACE_SAMPLE_V2_SIZE : RACE_SAMPLE_SIZE;
+/* ---------------- bitmap allocator ---------------- */
+static bool bm_get(uint32_t b) {
+    return (s_bmap[b >> 3] & (1u << (b & 7))) != 0;
 }
-
-static uint32_t record_span(const race_hdr_t *h) {
-    uint32_t data = h->sample_count * (uint32_t)sample_size_of(h);
-    return RAW_HDR_SIZE + align4k(data);
+static void bm_set(uint32_t b, bool used) {
+    if (b >= RAW_BLOCKS) return;
+    bool cur = bm_get(b);
+    if (cur == used) return;
+    if (used) { s_bmap[b >> 3] |= (uint8_t)(1u << (b & 7)); s_free_blocks--; }
+    else { s_bmap[b >> 3] &= (uint8_t)~(1u << (b & 7)); s_free_blocks++; }
 }
-
-static bool read_hdr_at(uint32_t off, race_hdr_t *h) {
-    if (off < RAW_REC_BASE || off + RAW_HDR_SIZE > RAW_AREA_END) return false;
-    if (!ext_flash_read(off, h, sizeof(*h))) return false;
-    if (h->magic != RACE_MAGIC || h->valid != 1) return false;
-    if (h->ver == 1) return h->hash == hdr_hash(h);
-    if (h->ver == 2 || h->ver == 3) return h->hash2 == hdr_hash2(h);
+static void free_run(uint32_t b, uint32_t n) {
+    for (uint32_t i = 0; i < n && b + i < RAW_BLOCKS; i++) bm_set(b + i, false);
+}
+static bool alloc_first_fit(uint32_t blocks, uint32_t *out_b) {
+    if (!blocks) return false;
+    if (s_test_pool_blocks) {
+        uint32_t used = RAW_BLOCKS - s_free_blocks;
+        if (used + blocks > s_test_pool_blocks) return false;
+    }
+    uint32_t run = 0, start = 0;
+    for (uint32_t i = 0; i < RAW_BLOCKS; i++) {
+        if (!bm_get(i)) {
+            if (!run) start = i;
+            run++;
+            if (run >= blocks) {
+                for (uint32_t k = 0; k < blocks; k++) bm_set(start + k, true);
+                *out_b = start;
+                return true;
+            }
+        } else run = 0;
+    }
     return false;
+}
+static void alloc_largest(uint32_t *out_b, uint32_t *out_n) {
+    uint32_t best_s = 0, best_n = 0, run = 0, start = 0;
+    uint32_t avail = RAW_BLOCKS;
+    if (s_test_pool_blocks) {
+        uint32_t used = RAW_BLOCKS - s_free_blocks;
+        avail = used < s_test_pool_blocks ? s_test_pool_blocks - used : 0;
+    }
+    for (uint32_t i = 0; i < RAW_BLOCKS; i++) {
+        if (!bm_get(i)) {
+            if (!run) start = i;
+            run++;
+            if (run > best_n) { best_n = run; best_s = start; }
+        } else run = 0;
+    }
+    if (best_n > avail) best_n = avail;
+    for (uint32_t k = 0; k < best_n; k++) bm_set(best_s + k, true);
+    *out_b = best_s; *out_n = best_n;
+}
+
+/* ---------------- raw superblock & directory ---------------- */
+static bool sb_write(void) {
+    s_sb.magic = RAW_SB_MAGIC;
+    s_sb.ver = RAW_SB_VER;
+    s_sb.hash = sb_hash(&s_sb);
+    uint8_t buf[512];
+    memset(buf, 0xFF, sizeof(buf));
+    memcpy(buf, &s_sb, sizeof(s_sb));
+    if (!ext_flash_erase_sector(EXT_RAW_BASE)) return false;
+    return ext_flash_write(EXT_RAW_BASE, buf, sizeof(buf)) && ext_flash_flush();
+}
+static bool sb_read(raw_sb_t *s) {
+    if (!ext_flash_read(EXT_RAW_BASE, s, sizeof(*s))) return false;
+    if (s->magic != RAW_SB_MAGIC || s->ver != RAW_SB_VER) return false;
+    return s->hash == sb_hash(s);
+}
+
+static bool idx_ensure(int need) {
+    if (need <= s_idx_cap) return true;
+    int cap = s_idx_cap ? s_idx_cap : 64;
+    while (cap < need) cap *= 2;
+    if (cap > (int)EXT_RAW_INDEX_ENTRIES) cap = (int)EXT_RAW_INDEX_ENTRIES;
+    if (need > cap) return false;
+    raw_dir_ent_t *p = (raw_dir_ent_t *)heap_caps_malloc(
+        sizeof(raw_dir_ent_t) * (size_t)cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!p) return false;
+    if (s_idx && s_sb.count) memcpy(p, s_idx, sizeof(raw_dir_ent_t) * s_sb.count);
+    free(s_idx);
+    s_idx = p;
+    s_idx_cap = cap;
+    return true;
+}
+
+static bool dir_write_range(int from, int count) {
+    if (count <= 0) return true;
+    uint8_t *buf = (uint8_t *)heap_caps_malloc(RAW_BLOCK, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf) return false;
+    bool ok = true;
+    int done = from;
+    int end = from + count;
+    while (done < end && ok) {
+        int room = (int)(RAW_BLOCK / sizeof(raw_dir_ent_t));
+        int n = end - done;
+        if (n > room) n = room;
+        memset(buf, 0xFF, RAW_BLOCK);
+        memcpy(buf, &s_idx[done], sizeof(raw_dir_ent_t) * n);
+        ok = ext_flash_write(EXT_RAW_INDEX_OFF + (uint32_t)done * sizeof(raw_dir_ent_t),
+                             buf, (int)(((sizeof(raw_dir_ent_t) * n) + 3u) & ~3u));
+        done += n;
+    }
+    if (ok) ok = ext_flash_flush();
+    free(buf);
+    return ok;
+}
+
+static bool idx_append(uint32_t off, uint32_t span, uint32_t start_epoch) {
+    if (s_sb.count >= EXT_RAW_INDEX_ENTRIES) return false;
+    if (!idx_ensure((int)s_sb.count + 1)) return false;
+    raw_dir_ent_t e;
+    e.off = off;
+    e.span = span;
+    e.start_epoch = start_epoch;
+    e.crc = dir_crc(&e);
+    s_idx[s_sb.count] = e;
+    if (!dir_write_range((int)s_sb.count, 1)) return false;
+    s_sb.count++;
+    return true;
+}
+
+static void idx_remove_mem(int slot) {
+    if (slot < 0 || slot >= (int)s_sb.count) return;
+    for (uint32_t i = (uint32_t)slot; i + 1 < s_sb.count; i++) s_idx[i] = s_idx[i + 1];
+    s_sb.count--;
+}
+
+static bool idx_persist_all(void) {
+    return dir_write_range(0, (int)s_sb.count);
+}
+
+/* ---------------- header IO ---------------- */
+static bool read_hdr_at(uint32_t off, race_hdr_t *h) {
+    if (off < EXT_RAW_DATA_OFF || off + RACE_HDR_SIZE > EXT_RAW_END) return false;
+    if (!ext_flash_read(off, h, sizeof(*h))) return false;
+    if (h->magic != RACE_MAGIC) return false;
+    if (h->ver != 4 || (h->valid != 1 && h->valid != 2)) return false;
+    return h->hash2 == hdr_hash2(h);
 }
 
 static bool write_hdr_at(uint32_t off, race_hdr_t *h) {
-    if (off < RAW_REC_BASE || off + RAW_HDR_SIZE > RAW_AREA_END) return false;
+    if (off < EXT_RAW_DATA_OFF || off + RACE_HDR_SIZE > EXT_RAW_END) return false;
     h->magic = RACE_MAGIC;
-    h->ver = 3;
-    h->valid = 1;
+    h->ver = 4;
+    h->hash = 0;
     h->hash2 = hdr_hash2(h);
-    s_hdr_cache_slot = -1;
     if (!ext_flash_erase_sector(off)) return false;
-    return ext_flash_write(off, h, sizeof(*h));
+    if (!ext_flash_write(off, h, sizeof(*h))) return false;
+    ext_flash_flush();
+    s_hdr_cache_slot = -1;
+    return true;
 }
 
-static bool hash_bytes(const race_hdr_t *h, const uint8_t *data, size_t n,
-                       uint8_t out[32]) {
+static bool read_sample_raw(uint32_t rec_off, uint32_t samples_off, uint32_t index,
+                            race_sample_v2_t *out) {
+    return ext_flash_read(rec_off + samples_off + index * RACE_SAMPLE_V3_SIZE,
+                          out, RACE_SAMPLE_V3_SIZE);
+}
+static bool read_sample_staging(uint32_t index, race_sample_v2_t *out) {
+    return staging_read(index * RACE_SAMPLE_V3_SIZE, out, RACE_SAMPLE_V3_SIZE);
+}
+
+/* ---------------- SHA-256 over header template + sample stream ---------------- */
+static bool hash_header_and_samples(race_hdr_t *h,
+                                    uint32_t ext_rec_off, uint32_t ext_sample_bytes,
+                                    uint32_t stg_sample_bytes, uint8_t out[32]) {
     race_hdr_t tmp = *h;
     tmp.hash = 0;
     tmp.hash2 = 0;
@@ -113,380 +294,144 @@ static bool hash_bytes(const race_hdr_t *h, const uint8_t *data, size_t n,
     psa_hash_operation_t op = PSA_HASH_OPERATION_INIT;
     if (psa_hash_setup(&op, PSA_ALG_SHA_256) != PSA_SUCCESS) return false;
     psa_status_t st = psa_hash_update(&op, (const uint8_t *)&tmp, sizeof(tmp));
-    if (st == PSA_SUCCESS) st = psa_hash_update(&op, data, n);
-    size_t out_len = 0;
-    if (st == PSA_SUCCESS) st = psa_hash_finish(&op, out, 32, &out_len);
-    if (st != PSA_SUCCESS || out_len != 32) {
-        psa_hash_abort(&op);
-        return false;
-    }
-    return true;
-}
-
-static bool hash_record_at(uint32_t off, const race_hdr_t *h, uint8_t out[32]) {
-    uint32_t n = h->sample_count * (uint32_t)sample_size_of(h);
     uint8_t *buf = (uint8_t *)heap_caps_malloc(4096, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!buf) return false;
-    race_hdr_t tmp = *h;
-    tmp.hash = 0;
-    tmp.hash2 = 0;
-    memset(tmp.data_hash, 0, sizeof(tmp.data_hash));
-    psa_crypto_init();
-    psa_hash_operation_t op = PSA_HASH_OPERATION_INIT;
-    if (psa_hash_setup(&op, PSA_ALG_SHA_256) != PSA_SUCCESS) { free(buf); return false; }
-    psa_status_t st = psa_hash_update(&op, (const uint8_t *)&tmp, sizeof(tmp));
+    if (!buf) { psa_hash_abort(&op); return false; }
     uint32_t done = 0;
-    while (st == PSA_SUCCESS && done < n) {
-        uint32_t chunk = n - done;
+    while (st == PSA_SUCCESS && done < ext_sample_bytes && ext_rec_off) {
+        uint32_t chunk = ext_sample_bytes - done;
         if (chunk > 4096) chunk = 4096;
-        if (!ext_flash_read(off + RAW_HDR_SIZE + done, buf, chunk)) {
-            st = PSA_ERROR_GENERIC_ERROR;
-            break;
+        if (!ext_flash_read(ext_rec_off + RACE_HDR_SIZE + done, buf, (int)chunk)) {
+            st = PSA_ERROR_GENERIC_ERROR; break;
         }
+        st = psa_hash_update(&op, buf, chunk);
+        done += chunk;
+    }
+    done = 0;
+    while (st == PSA_SUCCESS && done < stg_sample_bytes) {
+        uint32_t chunk = stg_sample_bytes - done;
+        if (chunk > 4096) chunk = 4096;
+        if (!staging_read(done, buf, chunk)) { st = PSA_ERROR_GENERIC_ERROR; break; }
         st = psa_hash_update(&op, buf, chunk);
         done += chunk;
     }
     free(buf);
     size_t out_len = 0;
     if (st == PSA_SUCCESS) st = psa_hash_finish(&op, out, 32, &out_len);
-    if (st != PSA_SUCCESS || out_len != 32) {
-        psa_hash_abort(&op);
-        return false;
-    }
+    if (st != PSA_SUCCESS || out_len != 32) { psa_hash_abort(&op); return false; }
     return true;
 }
 
-static bool super_read(raw_super_t *s) {
-    if (!ext_flash_read(RACE_BASE, s, sizeof(*s))) return false;
-    return s->magic == RAW_MAGIC && s->ver == RAW_VERSION &&
-           s->used_end >= RAW_REC_BASE && s->used_end <= RAW_AREA_END &&
-           s->hash == fnv((const uint8_t *)s, (int)offsetof(raw_super_t, hash));
-}
-
-static bool super_write(void) {
-    raw_super_t s;
-    memset(&s, 0, sizeof(s));
-    s.magic = RAW_MAGIC;
-    s.ver = RAW_VERSION;
-    s.used_end = s_used_end;
-    s.count = (uint32_t)s_count;
-    s.hash = fnv((const uint8_t *)&s, (int)offsetof(raw_super_t, hash));
-    if (!ext_flash_erase_sector(RACE_BASE)) return false;
-    return ext_flash_write(RACE_BASE, &s, sizeof(s));
-}
-
-static bool scan_records(void) {
-    s_count = 0;
-    uint32_t off = RAW_REC_BASE;
-    while (off + RAW_HDR_SIZE <= s_used_end) {
-        race_hdr_t h;
-        if (!ext_flash_read(off, &h, sizeof(h))) return false;
-        if (h.magic != RACE_MAGIC) break;
-        uint32_t span = record_span(&h);
-        if (span < RAW_HDR_SIZE || off + span > s_used_end) break;
-        if (h.valid == 1 && h.magic == RACE_MAGIC &&
-            (h.ver == 1 ? h.hash == hdr_hash(&h) :
-             (h.ver == 2 || h.ver == 3) && h.hash2 == hdr_hash2(&h))) {
-            if (s_count >= RAW_MAX_RECORDS) return false;
-            s_offsets[s_count++] = off;
-        }
-        off += span;
-    }
-    return true;
-}
-
-typedef struct {
-    race_hdr_t h;
-    uint8_t *data;
-    uint32_t bytes;
-} legacy_rec_t;
-
-static void free_legacy(legacy_rec_t *r, int n) {
-    if (!r) return;
-    for (int i = 0; i < n; i++) free(r[i].data);
-    free(r);
-}
-
-static bool migrate_legacy(void) {
-    legacy_rec_t *recs = (legacy_rec_t *)calloc(RACE_SLOTS, sizeof(*recs));
-    if (!recs) { ESP_LOGE(TAG, "migration recs OOM"); return false; }
-    int n = 0;
-    for (int i = 0; i < RACE_SLOTS; i++) {
-        uint32_t off = RACE_BASE + (uint32_t)i * RACE_SLOT_SIZE;
-        race_hdr_t h;
-        if (!ext_flash_read(off, &h, sizeof(h))) {
-            ESP_LOGW(TAG, "migration read header %d failed", i);
-            continue;
-        }
-        if (h.magic != RACE_MAGIC || h.valid != 1) {
-            ESP_LOGW(TAG, "migration skip slot %d magic=%08x valid=%u", i,
-                     (unsigned)h.magic, h.valid);
-            continue;
-        }
-        if (h.ver == 1) {
-            if (h.hash != hdr_hash(&h)) { ESP_LOGW(TAG, "migration bad v1 hash %d", i); continue; }
-        } else if ((h.ver == 2 || h.ver == 3)) {
-            if (h.hash2 != hdr_hash2(&h)) { ESP_LOGW(TAG, "migration bad hash %d", i); continue; }
-        } else { ESP_LOGW(TAG, "migration bad ver %d", h.ver); continue; }
-        ESP_LOGI(TAG, "migration old slot %d '%s' samples=%u ss=%u", i,
-                 h.track_name, h.sample_count, sample_size_of(&h));
-        int ss = sample_size_of(&h);
-        uint32_t bytes = h.sample_count * (uint32_t)ss;
-        uint8_t *data = NULL;
-        if (bytes) {
-            data = (uint8_t *)heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-            if (!data) {
-                ESP_LOGE(TAG, "migration OOM for slot %d (%u bytes)", i, bytes);
-                free_legacy(recs, n);
-                return false;
-            }
-            for (uint32_t done = 0; done < bytes; ) {
-                uint32_t chunk = bytes - done;
-                if (chunk > RAW_HDR_SIZE) chunk = RAW_HDR_SIZE;
-                if (!ext_flash_read(off + RACE_HDR_SIZE + done, data + done, (int)chunk)) {
-                    ESP_LOGE(TAG, "migration data read failed slot %d at %u", i, done);
-                    free(data);
-                    free_legacy(recs, n);
-                    return false;
-                }
-                done += chunk;
-            }
-        }
-        recs[n].h = h;
-        recs[n].h.ver = 3;
-        recs[n].h.sample_size = (uint8_t)ss;
-        recs[n].h.valid = 1;
-        recs[n].data = data;
-        recs[n].bytes = bytes;
-        n++;
-    }
-
-    uint32_t off = RAW_REC_BASE;
-    int kept = 0;
-    for (int i = 0; i < n; i++) {
-        uint32_t span = RAW_HDR_SIZE + align4k(recs[i].bytes);
-        if (off + span > RAW_AREA_END) {
-            ESP_LOGE(TAG, "migration does not fit at record %d", i);
-            free_legacy(recs, n);
-            return false;
-        }
-        for (uint32_t p = off; p < off + span; p += RAW_HDR_SIZE) {
-            if (!ext_flash_erase_sector(p)) {
-                ESP_LOGE(TAG, "migration erase failed at %u", (unsigned)p);
-                free_legacy(recs, n);
-                return false;
-            }
-        }
-        if (recs[i].bytes &&
-            !ext_flash_write(off + RAW_HDR_SIZE, recs[i].data, recs[i].bytes)) {
-            ESP_LOGE(TAG, "migration data write failed at %u", (unsigned)off);
-            free_legacy(recs, n);
-            return false;
-        }
-        uint8_t dh[32];
-        if (!hash_bytes(&recs[i].h, recs[i].data, recs[i].bytes, dh)) {
-            ESP_LOGE(TAG, "migration hash failed at %d", i);
-            free_legacy(recs, n);
-            return false;
-        }
-        memcpy(recs[i].h.data_hash, dh, sizeof(dh));
-        if (!write_hdr_at(off, &recs[i].h)) {
-            ESP_LOGE(TAG, "migration header write failed at %u", (unsigned)off);
-            free_legacy(recs, n);
-            return false;
-        }
-        s_offsets[kept++] = off;
-        off += span;
-    }
-    s_count = kept;
-    s_used_end = off;
-    free_legacy(recs, n);
-    if (!super_write()) {
-        ESP_LOGE(TAG, "migration superblock write failed");
-        return false;
-    }
-    ESP_LOGI(TAG, "packed raw migration: %d sessions, %u bytes", kept,
-             (unsigned)(s_used_end - RACE_BASE));
-    return true;
-}
-
-typedef struct {
-    race_hdr_t h;
-    uint8_t *data;
-    uint32_t bytes;
-} upgrade_rec_t;
-
-/* Normalise every persisted sample to the 20-byte v2 stream. The old 16-byte
- * format has no accuracy/satellite/fix-type fields; fill those with unknown
- * values while preserving time, position, speed, lap and validity flag. */
-static bool upgrade_samples_to_v2(void) {
-    bool needed = false;
-    for (int i = 0; i < s_count; i++) {
-        race_hdr_t h;
-        if (read_hdr_at(s_offsets[i], &h) && sample_size_of(&h) != RACE_SAMPLE_V2_SIZE) {
-            needed = true;
-            break;
-        }
-    }
-    if (!needed) return true;
-
-    upgrade_rec_t *recs = (upgrade_rec_t *)calloc((size_t)s_count, sizeof(*recs));
-    if (!recs) { ESP_LOGE(TAG, "v2 upgrade OOM recs"); return false; }
-    for (int i = 0; i < s_count; i++) {
-        uint32_t off = s_offsets[i];
-        race_hdr_t h;
-        if (!read_hdr_at(off, &h)) continue;
-        int ss = sample_size_of(&h);
-        uint32_t old_bytes = h.sample_count * (uint32_t)ss;
-        uint8_t *old_data = NULL;
-        if (old_bytes) {
-            old_data = (uint8_t *)heap_caps_malloc(old_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-            if (!old_data) {
-                ESP_LOGE(TAG, "v2 upgrade OOM data %d", i);
-                for (int k = 0; k < i; k++) free(recs[k].data);
-                free(recs);
-                return false;
-            }
-            for (uint32_t done = 0; done < old_bytes; ) {
-                uint32_t chunk = old_bytes - done;
-                if (chunk > RAW_HDR_SIZE) chunk = RAW_HDR_SIZE;
-                if (!ext_flash_read(off + RAW_HDR_SIZE + done, old_data + done, (int)chunk)) {
-                    ESP_LOGE(TAG, "v2 upgrade read failed %d", i);
-                    free(old_data);
-                    for (int k = 0; k < i; k++) free(recs[k].data);
-                    free(recs);
-                    return false;
-                }
-                done += chunk;
-            }
-        }
-        if (ss == RACE_SAMPLE_V2_SIZE) {
-            recs[i].data = old_data;
-            recs[i].bytes = old_bytes;
-        } else {
-            uint32_t new_bytes = h.sample_count * RACE_SAMPLE_V2_SIZE;
-            uint8_t *new_data = new_bytes
-                ? (uint8_t *)heap_caps_malloc(new_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
-                : NULL;
-            if (new_bytes && !new_data) {
-                ESP_LOGE(TAG, "v2 upgrade OOM convert %d", i);
-                free(old_data);
-                for (int k = 0; k < i; k++) free(recs[k].data);
-                free(recs);
-                return false;
-            }
-            for (uint32_t j = 0; j < h.sample_count; j++) {
-                race_sample_t o;
-                race_sample_v2_t v;
-                memcpy(&o, old_data + j * RACE_SAMPLE_SIZE, sizeof(o));
-                memset(&v, 0, sizeof(v));
-                v.t_ms = o.t_ms;
-                v.lat_e7 = o.lat_e7;
-                v.lon_e7 = o.lon_e7;
-                v.speed10 = o.speed10;
-                v.accuracy_cm = 0xFFFFu;
-                v.sats = 0;
-                v.fix_type = (o.flags & 1u) ? 2u : 0u;
-                v.lap = o.lap;
-                v.flags = o.flags;
-                memcpy(new_data + j * RACE_SAMPLE_V2_SIZE, &v, sizeof(v));
-            }
-            free(old_data);
-            recs[i].data = new_data;
-            recs[i].bytes = new_bytes;
-        }
-        recs[i].h = h;
-        recs[i].h.sample_size = RACE_SAMPLE_V2_SIZE;
-        recs[i].h.ver = 3;
-        recs[i].h.valid = 1;
-    }
-
-    uint32_t off = RAW_REC_BASE;
-    int kept = 0;
-    for (int i = 0; i < s_count; i++) {
-        uint32_t span = RAW_HDR_SIZE + align4k(recs[i].bytes);
-        if (off + span > RAW_AREA_END) {
-            ESP_LOGE(TAG, "v2 upgrade does not fit");
-            for (int k = 0; k < s_count; k++) free(recs[k].data);
-            free(recs);
-            return false;
-        }
-        for (uint32_t p = off; p < off + span; p += RAW_HDR_SIZE) {
-            if (!ext_flash_erase_sector(p)) {
-                for (int k = 0; k < s_count; k++) free(recs[k].data);
-                free(recs);
-                return false;
-            }
-        }
-        if (recs[i].bytes &&
-            !ext_flash_write(off + RAW_HDR_SIZE, recs[i].data, recs[i].bytes)) {
-            for (int k = 0; k < s_count; k++) free(recs[k].data);
-            free(recs);
-            return false;
-        }
-        uint8_t dh[32];
-        if (!hash_bytes(&recs[i].h, recs[i].data, recs[i].bytes, dh)) {
-            for (int k = 0; k < s_count; k++) free(recs[k].data);
-            free(recs);
-            return false;
-        }
-        memcpy(recs[i].h.data_hash, dh, sizeof(dh));
-        if (!write_hdr_at(off, &recs[i].h)) {
-            for (int k = 0; k < s_count; k++) free(recs[k].data);
-            free(recs);
-            return false;
-        }
-        s_offsets[kept++] = off;
-        off += span;
-    }
-    s_count = kept;
-    s_used_end = off;
-    for (int i = 0; i < s_count; i++) free(recs[i].data);
-    free(recs);
-    if (!super_write()) return false;
-    ESP_LOGI(TAG, "upgraded raw samples to 20-byte v2 format");
-    return true;
-}
-
+/* ---------------- init ---------------- */
 static bool raw_init(void) {
-    if (s_ready) return true;
-    raw_super_t s;
-    if (super_read(&s)) {
-        s_used_end = s.used_end;
-        if (!scan_records()) {
-            ESP_LOGE(TAG, "raw directory scan failed");
-            return false;
-        }
-        s_ready = true;
-        upgrade_samples_to_v2();
-        ESP_LOGI(TAG, "packed raw: %d sessions, %u bytes used",
-                 s_count, (unsigned)(s_used_end - RACE_BASE));
-        return true;
-    }
-    if (!migrate_legacy()) {
-        ESP_LOGE(TAG, "raw migration failed");
+    if (s_ready) return s_ext_ok;
+    if (!s_lock) s_lock = xSemaphoreCreateRecursiveMutex();
+    lock();
+    s_ready = true;
+    if (!storage_layout_init()) {
+        ESP_LOGW(TAG, "external storage unavailable; raw racing logs disabled");
+        s_ext_ok = false;
+        unlock();
         return false;
     }
-    s_ready = true;
-    upgrade_samples_to_v2();
+    storage_layout_summary_init();
+    /* clear bitmap */
+    memset(s_bmap, 0, sizeof(s_bmap));
+    s_free_blocks = RAW_BLOCKS;
+    if (!sb_read(&s_sb)) {
+        memset(&s_sb, 0, sizeof(s_sb));
+        if (!sb_write()) { s_ext_ok = false; unlock(); return false; }
+        ESP_LOGI(TAG, "formatted raw racing pool: %u blocks (%u MiB)",
+                 (unsigned)RAW_BLOCKS, (unsigned)(RAW_DATA_SIZE >> 20));
+    }
+    /* load index directory and rebuild bitmap */
+    uint32_t total = s_sb.count;
+    if (total > EXT_RAW_INDEX_ENTRIES) total = EXT_RAW_INDEX_ENTRIES;
+    if (!idx_ensure((int)total + 16)) { s_ext_ok = false; unlock(); return false; }
+    int valid = 0;
+    raw_dir_ent_t *tmp = (raw_dir_ent_t *)heap_caps_malloc(
+        RAW_BLOCK, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!tmp) { s_ext_ok = false; unlock(); return false; }
+    for (uint32_t i = 0; i < total; ) {
+        int per = (int)(RAW_BLOCK / sizeof(raw_dir_ent_t));
+        int n = (int)(total - i);
+        if (n > per) n = per;
+        if (!ext_flash_read(EXT_RAW_INDEX_OFF + i * sizeof(raw_dir_ent_t), tmp,
+                            n * (int)sizeof(raw_dir_ent_t))) break;
+        for (int k = 0; k < n; k++) {
+            raw_dir_ent_t e = tmp[k];
+            if (e.crc != dir_crc(&e)) continue;
+            uint32_t b = 0;
+            if (!off_to_blk(e.off, &b) || !e.span ||
+                (e.span % RAW_BLOCK) || b + e.span / RAW_BLOCK > RAW_BLOCKS) continue;
+            race_hdr_t h;
+            if (!read_hdr_at(e.off, &h) || h.valid != 1) continue;
+            /* mark bitmap used */
+            uint32_t nb = e.span / RAW_BLOCK;
+            bool overlap = false;
+            for (uint32_t k2 = 0; k2 < nb; k2++) if (bm_get(b + k2)) { overlap = true; break; }
+            if (overlap) continue;
+            for (uint32_t k2 = 0; k2 < nb; k2++) bm_set(b + k2, true);
+            s_idx[valid++] = e;
+        }
+        i += (uint32_t)n;
+    }
+    free(tmp);
+    if ((uint32_t)valid != s_sb.count || valid != total) {
+        s_sb.count = (uint32_t)valid;
+        idx_persist_all();
+    }
+    s_sb.used_blocks = RAW_BLOCKS - s_free_blocks;
+    if (s_sb.active_off && s_sb.active_blocks) {
+        uint32_t b = 0;
+        if (off_to_blk(s_sb.active_off, &b) &&
+            b + s_sb.active_blocks <= RAW_BLOCKS) {
+            for (uint32_t k = 0; k < s_sb.active_blocks; k++) bm_set(b + k, true);
+        } else {
+            s_sb.active_off = 0; s_sb.active_blocks = 0; s_sb.active_bytes = 0;
+        }
+    }
+    s_sb.used_blocks = RAW_BLOCKS - s_free_blocks;
+    sb_write();
+    s_ext_ok = true;
+    ESP_LOGI(TAG, "raw racing pool: %d sessions, %u/%u blocks used, active_off=0x%06X",
+             (int)s_sb.count, (unsigned)s_sb.used_blocks, (unsigned)RAW_BLOCKS,
+             (unsigned)s_sb.active_off);
+    unlock();
     return true;
 }
 
-void race_store_migrate(void) {
-    raw_init();
-}
+void race_store_migrate(void) { raw_init(); }
+void race_store_hash_migrate(void) { raw_init(); }
 
-void race_store_hash_migrate(void) {
-    raw_init();
+int race_store_count(void) {
+    if (!raw_init()) return 0;
+    return (int)s_sb.count;
 }
+int race_store_capacity(void) { return (int)EXT_RAW_INDEX_ENTRIES; }
+uint32_t race_store_used_bytes(void) {
+    if (!raw_init()) return 0;
+    return (RAW_BLOCKS - s_free_blocks) * RAW_BLOCK;
+}
+uint32_t race_store_used_end(void) { return EXT_RAW_DATA_OFF; }
+uint32_t race_store_free_bytes(void) {
+    if (!raw_init()) return 0;
+    uint32_t fb = s_free_blocks * RAW_BLOCK;
+    if (s_test_pool_blocks) {
+        uint32_t used = RAW_BLOCKS - s_free_blocks;
+        uint32_t lim = used < s_test_pool_blocks ? (s_test_pool_blocks - used) * RAW_BLOCK : 0;
+        if (lim < fb) fb = lim;
+    }
+    return fb;
+}
+void race_store_set_test_chunk_limit(uint32_t bytes) { s_test_chunk_limit = bytes; }
+void race_store_set_test_pool_limit(uint32_t bytes) { s_test_pool_blocks = bytes / RAW_BLOCK; }
+bool race_store_stream_full(void) { return s_stream_full; }
+bool race_store_has_pending(void) { return s_pending; }
 
 static bool hdr_cached(int slot, race_hdr_t *out) {
-    if (!out || slot < 0 || slot >= s_count) return false;
-    if (slot == s_hdr_cache_slot) {
-        *out = s_hdr_cache;
-        return true;
-    }
-    if (!read_hdr_at(s_offsets[slot], &s_hdr_cache)) {
+    if (slot < 0 || slot >= (int)s_sb.count || !out) return false;
+    if (slot == s_hdr_cache_slot) { *out = s_hdr_cache; return true; }
+    if (!read_hdr_at(s_idx[slot].off, &s_hdr_cache) || s_hdr_cache.valid != 1) {
         s_hdr_cache_slot = -1;
         return false;
     }
@@ -495,251 +440,47 @@ static bool hdr_cached(int slot, race_hdr_t *out) {
     return true;
 }
 
-int race_store_count(void) {
-    raw_init();
-    return s_count;
-}
-
-uint32_t race_store_used_bytes(void) {
-    raw_init();
-    return s_used_end - RACE_BASE;
-}
-
-uint32_t race_store_used_end(void) {
-    raw_init();
-    return s_used_end;
-}
-
-int race_store_capacity(void) {
-    return RAW_MAX_RECORDS;
-}
-
 bool race_store_info(int slot, race_hdr_t *out) {
     if (!raw_init()) return false;
     return hdr_cached(slot, out);
 }
 
-bool race_store_begin(int track_slot, const char *track_name, int mode,
-                      const rb_uuid_t *track_id, const rb_uuid_t *track_revision_id,
-                      uint32_t track_revision) {
-    if (!raw_init()) return false;
-    if (s_active) { ext_flash_flush(); race_store_end(NULL); }
-    if (s_count >= RAW_MAX_RECORDS) {
-        ESP_LOGW(TAG, "raw metadata full");
-        return false;
-    }
-    uint32_t off = s_used_end;
-    if (off < RAW_REC_BASE) off = RAW_REC_BASE;
-    if (off + RAW_HDR_SIZE > RAW_WRITE_END) {
-        ESP_LOGW(TAG, "raw area full (write limit 0x%06X)", (unsigned)RAW_WRITE_END);
-        return false;
-    }
-    s_hdr_cache_slot = -1;
-    memset(&s_hdr, 0, sizeof(s_hdr));
-    s_hdr.magic = RACE_MAGIC;
-    s_hdr.ver = 3;
-    s_hdr.valid = 0;
-    s_hdr.id = (uint32_t)time(NULL);
-    s_hdr.track_slot = (uint16_t)track_slot;
-    s_hdr.mode = (uint8_t)mode;
-    s_hdr.sample_size = RACE_SAMPLE_V2_SIZE;
-    s_hdr.session_type = 1;
-    rb_uuid_new(&s_hdr.session_id);
-    if (track_id) s_hdr.track_id = *track_id; else rb_uuid_clear(&s_hdr.track_id);
-    if (track_revision_id) s_hdr.track_revision_id = *track_revision_id;
-    else rb_uuid_clear(&s_hdr.track_revision_id);
-    s_hdr.track_revision = track_revision;
-    if (track_name) snprintf(s_hdr.track_name, sizeof(s_hdr.track_name), "%s", track_name);
-    s_hdr.start_epoch = (uint32_t)time(NULL);
-    for (int i = 0; i < RACE_LAPS; i++) {
-        s_lap_first[i] = 0xFFFFFFFFu;
-        s_lap_last[i] = 0xFFFFFFFFu;
-    }
-    s_slot = s_count;
-    s_record_off = off;
-    s_data = off + RAW_HDR_SIZE;
-    s_last_sector = 0xFFFFFFFFu;
-    s_start_us = 0;
-    s_last_fix_time_us = 0;
-    s_last_fix_seq = 0;
-    s_start_valid = false;
-    s_active = true;
-    ESP_LOGI(TAG, "session start slot=%d track=%d '%s' mode=%d off=%u",
-             s_slot, track_slot, s_hdr.track_name, mode, (unsigned)off);
-    return true;
-}
+uint32_t race_store_lap_count(const race_hdr_t *h) { return h ? h->lap_count : 0; }
 
-void race_store_sample(double lat, double lon, float speed_kmh, int lap, bool fix,
-                       uint32_t fix_seq, uint64_t fix_time_us,
-                       float accuracy_m, int satellites, int fix_type) {
-    if (!s_active) return;
-    if (!fix || (!fix_time_us && !fix_seq)) return;
-    if (fix_seq && fix_seq == s_last_fix_seq) return;
-    if (!fix_seq && fix_time_us == s_last_fix_time_us) return;
-    if (fix_seq) s_last_fix_seq = fix_seq;
-    s_last_fix_time_us = fix_time_us;
-    if (!s_start_valid) {
-        s_start_us = fix_time_us;
-        s_start_valid = true;
-    }
-    if (s_data + (uint64_t)(s_hdr.sample_count + 1) * RACE_SAMPLE_V2_SIZE > RAW_WRITE_END) {
-        ESP_LOGW(TAG, "raw area full at %u samples", s_hdr.sample_count);
-        return;
-    }
-    uint32_t off = s_data + s_hdr.sample_count * RACE_SAMPLE_V2_SIZE;
-    uint32_t sector = off & ~(RAW_HDR_SIZE - 1u);
-    if (sector != s_last_sector) {
-        if (!ext_flash_erase_sector(sector)) return;
-        s_last_sector = sector;
-    }
-    race_sample_v2_t sm;
-    int64_t dt_us = (int64_t)fix_time_us - (int64_t)s_start_us;
-    if (dt_us < -43200000000LL) dt_us += 86400000000LL;
-    if (dt_us < 0) dt_us = 0;
-    memset(&sm, 0, sizeof(sm));
-    sm.t_ms = (uint32_t)(dt_us / 1000);
-    sm.lat_e7 = (int32_t)(lat * 1e7);
-    sm.lon_e7 = (int32_t)(lon * 1e7);
-    sm.speed10 = (uint16_t)(speed_kmh * 10.0f + 0.5f);
-    sm.accuracy_cm = accuracy_m > 0.0f
-        ? (uint16_t)fminf(accuracy_m * 100.0f, 65534.0f) : 0xFFFFu;
-    sm.sats = (uint8_t)(satellites > 255 ? 255 : (satellites < 0 ? 0 : satellites));
-    sm.fix_type = (uint8_t)(fix_type > 255 ? 255 : (fix_type < 0 ? 0 : fix_type));
-    sm.lap = (uint8_t)(lap > 255 ? 255 : (lap < 0 ? 0 : lap));
-    sm.flags = 1;
-    if (lap >= 1 && lap <= RACE_LAPS) {
-        int li = lap - 1;
-        if (s_lap_first[li] == 0xFFFFFFFFu) s_lap_first[li] = s_hdr.sample_count;
-        s_lap_last[li] = s_hdr.sample_count;
-    }
-    if (!ext_flash_write(off, &sm, sizeof(sm))) return;
-    s_hdr.sample_count++;
-}
-
-static void end_common(int lap_count, const float *lap_times,
-                       const uint32_t *lap_samples, uint32_t duration_ms) {
-    if (!s_active) return;
-    ext_flash_flush();          /* commit the last partial sample block */
-    if (lap_count < 0) lap_count = 0;
-    if (lap_count > RACE_LAPS) lap_count = RACE_LAPS;
-    s_hdr.duration_ms = duration_ms;
-    s_hdr.lap_count = (uint8_t)lap_count;
-    for (int i = 0; i < s_hdr.lap_count; i++) {
-        s_hdr.lap_time[i] = lap_times ? lap_times[i] : 0.0f;
-        s_hdr.lap_samples[i] = lap_samples ? lap_samples[i] : 0;
-    }
-    s_hdr.end_epoch = s_hdr.start_epoch + (s_hdr.duration_ms / 1000u);
-    s_hdr.sample_size = RACE_SAMPLE_V2_SIZE;
-    s_hdr.sector_count = 0;
-    for (int i = 0; i < RACE_LAPS; i++) {
-        s_hdr.lap_sample_start[i] = s_lap_first[i];
-        s_hdr.lap_sample_end[i] = s_lap_last[i];
-        s_hdr.lap_sector_count[i] = 0;
-        if (i < s_hdr.lap_count) rb_uuid_new(&s_hdr.lap_id[i]);
-        else rb_uuid_clear(&s_hdr.lap_id[i]);
-    }
-    if (s_hdr.duration_ms && s_hdr.sample_count) {
-        s_hdr.sample_rate_hz = (uint16_t)((s_hdr.sample_count * 1000u) / s_hdr.duration_ms);
-    }
-    uint8_t dh[32];
-    if (hash_record_at(s_record_off, &s_hdr, dh)) memcpy(s_hdr.data_hash, dh, 32);
-    bool ok = write_hdr_at(s_record_off, &s_hdr);
-    if (ok) {
-        s_offsets[s_count++] = s_record_off;
-        s_used_end = align4k(s_record_off + RAW_HDR_SIZE +
-                             s_hdr.sample_count * RACE_SAMPLE_V2_SIZE);
-        super_write();
-    }
-    ESP_LOGI(TAG, "session end slot=%d samples=%u laps=%u ok=%d used=%u",
-             s_slot, s_hdr.sample_count, s_hdr.lap_count, ok,
-             (unsigned)(s_used_end - RACE_BASE));
-    s_active = false;
-    s_slot = -1;
-}
-
-void race_store_end(const engine_t *e) {
-    if (!s_active) return;
-    float times[RACE_LAPS] = {0};
-    uint32_t samples[RACE_LAPS] = {0};
-    int n = 0;
-    uint32_t dur = 0;
-    if (e) {
-        n = e->lapLogN > RACE_LAPS ? RACE_LAPS : e->lapLogN;
-        dur = (uint32_t)(e->time * 1000.0f);
-        for (int i = 0; i < n; i++) {
-            times[i] = e->lapLogTime[i];
-            samples[i] = (i < e->nLaps) ? (uint32_t)e->laps[i].nGps : 0;
-        }
-    }
-    end_common(n, times, samples, dur);
-}
-
-void race_store_end_newtrack(int lap_count, const float *lap_times, float duration_s) {
-    uint32_t dur = duration_s > 0 ? (uint32_t)(duration_s * 1000.0f) : 0;
-    end_common(lap_count, lap_times, NULL, dur);
-}
-
-int race_store_current_slot(void) {
-    return s_active ? s_slot : -1;
-}
-
-bool race_store_bind_track(int slot, int track_slot, const char *track_name,
-                           const rb_uuid_t *track_id,
-                           const rb_uuid_t *track_revision_id,
-                           uint32_t track_revision) {
+bool race_store_get_lap(int slot, uint32_t lap, race_lap_t *out) {
+    if (!out || !raw_init() || slot < 0 || slot >= (int)s_sb.count || lap < 1) return false;
     race_hdr_t h;
-    if (!raw_init() || slot < 0 || slot >= s_count) return false;
-    uint32_t off = s_offsets[slot];
-    if (!read_hdr_at(off, &h)) return false;
-    h.track_slot = (uint16_t)track_slot;
-    if (track_name) snprintf(h.track_name, sizeof(h.track_name), "%s", track_name);
-    if (track_id) h.track_id = *track_id; else rb_uuid_clear(&h.track_id);
-    if (track_revision_id) h.track_revision_id = *track_revision_id;
-    else rb_uuid_clear(&h.track_revision_id);
-    h.track_revision = track_revision;
-    uint8_t dh[32];
-    if (hash_record_at(off, &h, dh)) memcpy(h.data_hash, dh, 32);
-    bool ok = write_hdr_at(off, &h);
-    ESP_LOGI(TAG, "bind raw slot=%d track=%d '%s' ok=%d",
-             slot, track_slot, h.track_name, ok);
-    return ok;
+    if (!hdr_cached(slot, &h) || lap > h.lap_count || h.lap_tbl_bytes < lap * sizeof(race_lap_t))
+        return false;
+    return ext_flash_read(s_idx[slot].off + h.lap_tbl_off + (lap - 1) * sizeof(race_lap_t),
+                          out, sizeof(*out));
 }
 
-bool race_store_active(void) {
-    return s_active;
-}
-
-void race_store_abort(void) {
-    if (s_active) ext_flash_erase_sector(s_record_off);
-    s_active = false;
-    s_slot = -1;
+race_lap_t *race_store_load_laps(int slot, uint32_t *count) {
+    if (count) *count = 0;
+    if (!raw_init() || slot < 0 || slot >= (int)s_sb.count) return NULL;
+    race_hdr_t h;
+    if (!hdr_cached(slot, &h)) return NULL;
+    uint32_t n = h.lap_count;
+    if (count) *count = n;
+    if (!n) return NULL;
+    race_lap_t *tbl = (race_lap_t *)heap_caps_malloc(sizeof(race_lap_t) * n,
+                                                      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!tbl) return NULL;
+    uint32_t need = n * sizeof(race_lap_t);
+    if (h.lap_tbl_bytes < need ||
+        !ext_flash_read(s_idx[slot].off + h.lap_tbl_off, tbl, (int)need)) {
+        free(tbl);
+        return NULL;
+    }
+    return tbl;
 }
 
 bool race_store_read_sample_v2(int slot, int index, race_sample_v2_t *out) {
+    if (!out || !raw_init() || slot < 0 || slot >= (int)s_sb.count || index < 0) return false;
     race_hdr_t h;
-    if (!out || !raw_init() || !hdr_cached(slot, &h) ||
-        index < 0 || (uint32_t)index >= h.sample_count) return false;
-    uint32_t off = s_offsets[slot];
-    int ss = sample_size_of(&h);
-    if (ss == RACE_SAMPLE_V2_SIZE) {
-        return ext_flash_read(off + RAW_HDR_SIZE +
-                              (uint32_t)index * RACE_SAMPLE_V2_SIZE,
-                              out, sizeof(*out));
-    }
-    race_sample_t old;
-    if (!ext_flash_read(off + RAW_HDR_SIZE + (uint32_t)index * RACE_SAMPLE_SIZE,
-                        &old, sizeof(old))) return false;
-    memset(out, 0, sizeof(*out));
-    out->t_ms = old.t_ms;
-    out->lat_e7 = old.lat_e7;
-    out->lon_e7 = old.lon_e7;
-    out->speed10 = old.speed10;
-    out->accuracy_cm = 0xFFFFu;
-    out->sats = 0;
-    out->fix_type = (old.flags & 1) ? 2 : 0;
-    out->lap = old.lap;
-    out->flags = old.flags;
-    return true;
+    if (!hdr_cached(slot, &h) || (uint32_t)index >= h.sample_count) return false;
+    return read_sample_raw(s_idx[slot].off, h.samples_off, (uint32_t)index, out);
 }
 
 bool race_store_read_sample(int slot, int index, race_sample_t *out) {
@@ -754,44 +495,669 @@ bool race_store_read_sample(int slot, int index, race_sample_t *out) {
     return true;
 }
 
+/* ---------------- staging chunk/finalize helpers ---------------- */
+
+static bool lap_ram_ensure(int lap) {
+    if (lap <= s_lap_cap) return true;
+    int cap = s_lap_cap ? s_lap_cap : 16;
+    while (cap < lap) cap *= 2;
+    lap_seen_t *p = (lap_seen_t *)heap_caps_malloc(sizeof(lap_seen_t) * (size_t)cap,
+                                                    MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!p) return false;
+    if (s_laps && s_lap_n) memcpy(p, s_laps, sizeof(lap_seen_t) * (size_t)s_lap_n);
+    memset(p + s_lap_cap, 0, sizeof(lap_seen_t) * (size_t)(cap - s_lap_cap));
+    free(s_laps);
+    s_laps = p;
+    s_lap_cap = cap;
+    return true;
+}
+
+static void lap_ram_note(int lap, uint32_t idx, uint32_t t_ms) {
+    if (lap < 1 || lap > 65535) return;
+    if (!lap_ram_ensure(lap)) return;
+    if (lap > s_lap_n) s_lap_n = lap;
+    lap_seen_t *l = &s_laps[lap - 1];
+    if (!l->first_t && !l->last_t && l->first_idx == 0 && l->last_idx == 0) {
+        l->first_idx = idx;
+        l->first_t = t_ms;
+    }
+    l->last_idx = idx;
+    l->last_t = t_ms;
+}
+
+static bool ext_active_update(uint32_t ext_bytes) {
+    s_sb.active_off = s_ext_off;
+    s_sb.active_blocks = s_ext_blocks;
+    s_sb.active_bytes = ext_bytes;
+    s_sb.active_samples = ext_bytes / RACE_SAMPLE_V3_SIZE;
+    return sb_write();
+}
+
+/* copy current staging data to external active record; reset staging */
+static bool flush_staging_chunk(void) {
+    if (!staging_available()) return false;
+    if (!staging_flush()) return false;
+    stg_meta_t *mp = (stg_meta_t *)heap_caps_malloc(sizeof(stg_meta_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!mp) return false;
+    bool got = staging_get_meta(mp);
+    uint32_t bytes = got ? mp->data_bytes : 0;
+    free(mp);
+    if (!got) return false;
+    if (!bytes) return true;
+    if (!s_ext_off) {
+        uint32_t b = 0, n = 0;
+        alloc_largest(&b, &n);
+        if (!n || n * RAW_BLOCK < RACE_HDR_SIZE + bytes + RAW_BLOCK) {
+            if (n) free_run(b, n);
+            s_stream_full = true;
+            return false;
+        }
+        s_ext_off = blk_to_off(b);
+        s_ext_blocks = n;
+        s_ext_bytes = 0;
+        race_hdr_t h = s_tpl;
+        h.valid = 2;
+        h.samples_off = RACE_HDR_SIZE;
+        h.sample_size = RACE_SAMPLE_V3_SIZE;
+        h.sample_count = 0;
+        h.record_span = s_ext_blocks * RAW_BLOCK;
+        if (!write_hdr_at(s_ext_off, &h)) {
+            free_run(b, n);
+            s_ext_off = 0; s_ext_blocks = 0;
+            s_stream_full = true;
+            return false;
+        }
+        ext_active_update(0);
+    }
+    if ((uint64_t)RACE_HDR_SIZE + s_ext_bytes + bytes + RAW_BLOCK > (uint64_t)s_ext_blocks * RAW_BLOCK) {
+        s_stream_full = true;
+        return false;
+    }
+    uint8_t *buf = (uint8_t *)heap_caps_malloc(RAW_BLOCK, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf) { s_stream_full = true; return false; }
+    bool ok = true;
+    for (uint32_t off = 0; off < bytes && ok; ) {
+        uint32_t chunk = bytes - off;
+        if (chunk > RAW_BLOCK) chunk = RAW_BLOCK;
+        if (!staging_read(off, buf, chunk)) { ok = false; break; }
+        if (!ext_flash_write(s_ext_off + RACE_HDR_SIZE + s_ext_bytes + off, buf, (int)chunk)) {
+            ok = false; break;
+        }
+        off += chunk;
+    }
+    free(buf);
+    if (!ok) { s_stream_full = true; return false; }
+    ext_flash_flush();
+    s_ext_bytes += bytes;
+    /* update external active header for recovery */
+    race_hdr_t h = s_tpl;
+    h.valid = 2;
+    h.samples_off = RACE_HDR_SIZE;
+    h.sample_size = RACE_SAMPLE_V3_SIZE;
+    h.sample_count = s_ext_bytes / RACE_SAMPLE_V3_SIZE;
+    h.record_span = s_ext_blocks * RAW_BLOCK;
+    write_hdr_at(s_ext_off, &h);
+    /* single atomic staging meta update: record external offset/bytes, clear data */
+    if (!staging_set_ext(s_ext_off, s_ext_bytes, s_ext_blocks) || !staging_reset_data()) {
+        s_stream_full = true;
+        return false;
+    }
+    s_cur_stage_bytes = 0;
+    ext_active_update(s_ext_bytes);
+    ESP_LOGI(TAG, "staging chunk flushed to external: +%u bytes (ext=%u)",
+             (unsigned)bytes, (unsigned)s_ext_bytes);
+    return true;
+}
+
+bool race_store_active(void) { return s_active; }
+int race_store_current_slot(void) { return s_active ? (int)s_sb.count : -1; }
+
+bool race_store_begin(int track_slot, const char *track_name, int mode,
+                      const rb_uuid_t *track_id, const rb_uuid_t *track_revision_id,
+                      uint32_t track_revision) {
+    if (!raw_init() || !staging_available()) return false;
+    lock();
+    if (s_active) { unlock(); race_store_end(NULL); lock(); }
+    if (s_sb.active_off) race_store_recover_pending();
+    if (s_free_blocks * RAW_BLOCK < RACE_MIN_RECORD) {
+        ESP_LOGW(TAG, "raw area full (%u free bytes)", (unsigned)(s_free_blocks * RAW_BLOCK));
+        unlock();
+        return false;
+    }
+    memset(&s_tpl, 0, sizeof(s_tpl));
+    s_tpl.magic = RACE_MAGIC;
+    s_tpl.ver = 4;
+    s_tpl.valid = 0;
+    s_tpl.id = (uint32_t)time(NULL);
+    s_tpl.track_slot = (uint16_t)track_slot;
+    s_tpl.mode = (uint8_t)mode;
+    s_tpl.sample_size = RACE_SAMPLE_V3_SIZE;
+    s_tpl.session_type = 1;
+    rb_uuid_new(&s_tpl.session_id);
+    if (track_id) s_tpl.track_id = *track_id; else rb_uuid_clear(&s_tpl.track_id);
+    if (track_revision_id) s_tpl.track_revision_id = *track_revision_id;
+    else rb_uuid_clear(&s_tpl.track_revision_id);
+    s_tpl.track_revision = track_revision;
+    if (track_name) snprintf(s_tpl.track_name, sizeof(s_tpl.track_name), "%s", track_name);
+    s_tpl.start_epoch = (uint32_t)time(NULL);
+    s_tpl.samples_off = RACE_HDR_SIZE;
+    if (!staging_begin(STG_POOL_RACE, &s_tpl, sizeof(s_tpl))) {
+        unlock();
+        return false;
+    }
+    s_active = true;
+    s_sample_count = 0;
+    s_cur_stage_bytes = 0;
+    s_ext_off = 0; s_ext_blocks = 0; s_ext_bytes = 0;
+    s_start_us = 0; s_start_valid = false;
+    s_last_fix_seq = 0; s_last_fix_time_us = 0;
+    s_stream_full = false; s_pending = false;
+    s_lap_n = 0;
+    ESP_LOGI(TAG, "session start staging track=%d '%s' mode=%d",
+             track_slot, s_tpl.track_name, mode);
+    unlock();
+    return true;
+}
+
+void race_store_sample(double lat, double lon, float speed_kmh, int lap, bool fix,
+                       uint32_t fix_seq, uint64_t fix_time_us,
+                       float accuracy_m, int satellites, int fix_type) {
+    if (!s_active || s_stream_full) return;
+    if (!fix || (!fix_time_us && !fix_seq)) return;
+    if (fix_seq && fix_seq == s_last_fix_seq) return;
+    if (!fix_seq && fix_time_us == s_last_fix_time_us) return;
+    if (fix_seq) s_last_fix_seq = fix_seq;
+    s_last_fix_time_us = fix_time_us;
+    if (!s_start_valid) { s_start_us = fix_time_us; s_start_valid = true; }
+
+    /* keep at least 256 KiB headroom in staging; flush chunks externally */
+    if ((s_test_chunk_limit && s_cur_stage_bytes >= s_test_chunk_limit) ||
+        staging_free_bytes() < 256u * 1024u || staging_free_bytes() < RACE_SAMPLE_V3_SIZE) {
+        if (!flush_staging_chunk()) return;
+    }
+    race_sample_v2_t sm;
+    int64_t dt_us = (int64_t)fix_time_us - (int64_t)s_start_us;
+    if (dt_us < -43200000000LL) dt_us += 86400000000LL;
+    if (dt_us < 0) dt_us = 0;
+    memset(&sm, 0, sizeof(sm));
+    sm.t_ms = (uint32_t)(dt_us / 1000);
+    sm.lat_e7 = (int32_t)(lat * 1e7);
+    sm.lon_e7 = (int32_t)(lon * 1e7);
+    sm.speed10 = (uint16_t)(speed_kmh * 10.0f + 0.5f);
+    sm.accuracy_cm = accuracy_m > 0.0f ? (uint16_t)fminf(accuracy_m * 100.0f, 65534.0f) : 0xFFFFu;
+    sm.sats = (uint8_t)(satellites > 255 ? 255 : (satellites < 0 ? 0 : satellites));
+    sm.fix_type = (uint8_t)(fix_type > 255 ? 255 : (fix_type < 0 ? 0 : fix_type));
+    sm.lap = (uint16_t)(lap < 0 ? 0 : (lap > 65535 ? 65535 : lap));
+    sm.flags = 1;
+    if (!staging_append(&sm, sizeof(sm))) {
+        if (!flush_staging_chunk() || !staging_append(&sm, sizeof(sm))) {
+            s_stream_full = true;
+            return;
+        }
+    }
+    s_cur_stage_bytes += sizeof(sm);
+    uint32_t idx = s_sample_count++;
+    if (sm.lap >= 1) lap_ram_note(sm.lap, idx, sm.t_ms);
+}
+
+/* Build lap table (dynamic); returns PSRAM array or NULL, sets count/bytes */
+static race_lap_t *build_lap_table(const engine_t *e, int lap_count,
+                                   const float *lap_times, uint32_t duration_ms,
+                                   uint32_t *out_count) {
+    int n = lap_count;
+    if (s_lap_n > n) n = s_lap_n;
+    if (e && e->lapLogN > n) n = e->lapLogN;
+    if (n <= 0) { *out_count = 0; return NULL; }
+    race_lap_t *tbl = (race_lap_t *)heap_caps_calloc(1, sizeof(race_lap_t) * (size_t)n,
+                                                      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!tbl) { *out_count = 0; return NULL; }
+    for (int i = 0; i < n; i++) {
+        race_lap_t *l = &tbl[i];
+        l->time = 0.0f;
+        if (lap_times && i < lap_count) l->time = lap_times[i];
+        if (e && i < e->lapLogN && e->lapLogTime[i] > 0) l->time = e->lapLogTime[i];
+        if (i < s_lap_n) {
+            lap_seen_t *s = &s_laps[i];
+            l->sample_start = s->first_idx;
+            l->sample_end = s->last_idx;
+            l->samples = s->last_idx >= s->first_idx ? s->last_idx - s->first_idx + 1 : 0;
+            if (l->time <= 0.0f) {
+                uint32_t next_t = (i + 1 < s_lap_n) ? s_laps[i + 1].first_t : duration_ms;
+                if (next_t > s->first_t) l->time = (float)(next_t - s->first_t) / 1000.0f;
+                else if (s->last_t >= s->first_t)
+                    l->time = (float)(s->last_t - s->first_t) / 1000.0f;
+            }
+        }
+        rb_uuid_new(&l->id);
+        l->flags = 0;
+    }
+    *out_count = (uint32_t)n;
+    return tbl;
+}
+
+/* Finalize all staged + external active data into a complete raw record.
+ * On success adds index/superblock, clears staging and returns true. */
+static bool finish_record(const engine_t *e, int lap_count, const float *lap_times,
+                          uint32_t duration_ms, const race_hdr_t *tpl_override) {
+    stg_meta_t *mp = (stg_meta_t *)heap_caps_malloc(sizeof(stg_meta_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!mp) return false;
+    if (!staging_get_meta(mp) || !staging_flush() || !staging_get_meta(mp)) { free(mp); return false; }
+    uint32_t stg_bytes = mp->data_bytes;
+    free(mp);
+    uint32_t total_samples = s_sample_count ? s_sample_count : (s_ext_bytes + stg_bytes) / RACE_SAMPLE_V3_SIZE;
+    if (!total_samples) { staging_clear(); return false; }
+
+    uint32_t lap_n = 0;
+    race_lap_t *laps = build_lap_table(e, lap_count, lap_times, duration_ms, &lap_n);
+    uint32_t lap_bytes = lap_n * sizeof(race_lap_t);
+    uint32_t sample_bytes = total_samples * RACE_SAMPLE_V3_SIZE;
+    uint32_t span = align4k(RACE_HDR_SIZE + sample_bytes + lap_bytes);
+    if (span < RACE_HDR_SIZE + sample_bytes + lap_bytes) { free(laps); return false; }
+
+    race_hdr_t h = *tpl_override;
+    h.valid = 1;
+    h.samples_off = RACE_HDR_SIZE;
+    h.sample_size = RACE_SAMPLE_V3_SIZE;
+    h.sample_count = total_samples;
+    h.lap_count = lap_n;
+    h.lap_tbl_bytes = lap_bytes;
+    h.record_span = span;
+    h.duration_ms = duration_ms;
+    h.end_epoch = h.start_epoch + duration_ms / 1000u;
+    if (duration_ms && total_samples)
+        h.sample_rate_hz = (uint16_t)((total_samples * 1000u) / duration_ms);
+
+    uint32_t rec_off = 0;
+    uint32_t reserved_blocks = 0;
+    bool fresh_alloc = false;
+    if (s_ext_off) {
+        rec_off = s_ext_off;
+        reserved_blocks = s_ext_blocks;
+        uint32_t need_blocks = span / RAW_BLOCK;
+        if (need_blocks > reserved_blocks) {
+            /* Grow the active extent by relocating it to a larger free run
+             * (e.g. after the user deleted the oldest record on STORAGE FULL). */
+            uint32_t nb = 0;
+            uint32_t saved_lim = s_test_pool_blocks;
+            if (saved_lim) s_test_pool_blocks += reserved_blocks; /* old extent will be freed */
+            bool got_run = alloc_first_fit(need_blocks, &nb);
+            if (saved_lim) s_test_pool_blocks = saved_lim;
+            if (got_run) {
+                uint32_t new_off = blk_to_off(nb);
+                uint8_t *cbuf = (uint8_t *)heap_caps_malloc(RAW_BLOCK, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+                bool cok = cbuf != NULL;
+                if (cok) {
+                    for (uint32_t off = 0; off < s_ext_bytes && cok; ) {
+                        uint32_t chunk = s_ext_bytes - off;
+                        if (chunk > RAW_BLOCK) chunk = RAW_BLOCK;
+                        cok = ext_flash_read(s_ext_off + RACE_HDR_SIZE + off, cbuf, (int)chunk) &&
+                              ext_flash_write(new_off + RACE_HDR_SIZE + off, cbuf, (int)chunk);
+                        off += chunk;
+                    }
+                    if (cok) cok = ext_flash_flush();
+                }
+                free(cbuf);
+                if (cok) {
+                    race_hdr_t act = *tpl_override;
+                    act.valid = 2;
+                    act.samples_off = RACE_HDR_SIZE;
+                    act.sample_size = RACE_SAMPLE_V3_SIZE;
+                    act.sample_count = s_ext_bytes / RACE_SAMPLE_V3_SIZE;
+                    act.record_span = need_blocks * RAW_BLOCK;
+                    cok = write_hdr_at(new_off, &act);
+                }
+                if (cok) {
+                    uint32_t old_off = s_ext_off, old_blocks = s_ext_blocks, oldb = 0;
+                    s_ext_off = new_off;
+                    s_ext_blocks = need_blocks;
+                    s_sb.used_blocks = RAW_BLOCKS - s_free_blocks;
+                    ext_active_update(s_ext_bytes);
+                    staging_set_ext(new_off, s_ext_bytes, need_blocks);
+                    if (off_to_blk(old_off, &oldb)) free_run(oldb, old_blocks);
+                    s_sb.used_blocks = RAW_BLOCKS - s_free_blocks;
+                    rec_off = new_off;
+                    reserved_blocks = need_blocks;
+                    ESP_LOGI(TAG, "relocated active raw record: %u blocks -> %u blocks",
+                             (unsigned)old_blocks, (unsigned)need_blocks);
+                } else {
+                    free_run(nb, need_blocks);
+                }
+            }
+        }
+        if (span > reserved_blocks * RAW_BLOCK) {
+            ESP_LOGW(TAG, "raw pool full: need %u blocks, have %u reserved",
+                     (unsigned)(span / RAW_BLOCK), (unsigned)reserved_blocks);
+            s_pending = true;
+            staging_finish();
+            free(laps);
+            return false;
+        }
+    } else {
+        uint32_t b = 0;
+        uint32_t need_blocks = span / RAW_BLOCK;
+        if (!alloc_first_fit(need_blocks, &b)) {
+            ESP_LOGW(TAG, "raw pool full: need %u blocks, %u free",
+                     (unsigned)need_blocks, (unsigned)s_free_blocks);
+            s_pending = true;
+            staging_finish();
+            free(laps);
+            return false;
+        }
+        rec_off = blk_to_off(b);
+        reserved_blocks = need_blocks;
+        fresh_alloc = true;
+    }
+
+    /* copy complete sample stream: external chunks + staged remainder */
+    uint8_t *buf = (uint8_t *)heap_caps_malloc(RAW_BLOCK, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    bool ok = buf != NULL;
+    if (ok && stg_bytes) {
+        for (uint32_t off = 0; off < stg_bytes && ok; ) {
+            uint32_t chunk = stg_bytes - off;
+            if (chunk > RAW_BLOCK) chunk = RAW_BLOCK;
+            ok = staging_read(off, buf, chunk) &&
+                 ext_flash_write(rec_off + RACE_HDR_SIZE + s_ext_bytes + off, buf, (int)chunk);
+            off += chunk;
+        }
+        if (ok) ext_flash_flush();
+    }
+    uint32_t ext_total = s_ext_bytes + stg_bytes;
+    if (ok && ext_total < sample_bytes) ok = false;
+    if (ok && lap_bytes) {
+        if (!ext_flash_write(rec_off + RACE_HDR_SIZE + sample_bytes, laps, (int)lap_bytes)) ok = false;
+        else ext_flash_flush();
+    }
+    /* relocate lap table offset */
+    h.lap_tbl_off = RACE_HDR_SIZE + sample_bytes;
+    /* compute content hash over header + samples */
+    if (ok) {
+        uint8_t dh[32];
+        if (hash_header_and_samples(&h, rec_off, sample_bytes, 0, dh))
+            memcpy(h.data_hash, dh, 32);
+        else memset(h.data_hash, 0, 32);
+        if (!write_hdr_at(rec_off, &h)) ok = false;
+    }
+    free(buf);
+    free(laps);
+    if (!ok) {
+        if (fresh_alloc && rec_off) {
+            uint32_t b = 0;
+            if (off_to_blk(rec_off, &b)) free_run(b, reserved_blocks);
+        }
+        s_pending = true;
+        staging_finish();
+        return false;
+    }
+    /* free unused tail of reserved run */
+    uint32_t used_blocks = span / RAW_BLOCK;
+    if (reserved_blocks > used_blocks) {
+        uint32_t b = 0;
+        if (off_to_blk(rec_off, &b)) free_run(b + used_blocks, reserved_blocks - used_blocks);
+    }
+    if (!idx_append(rec_off, span, h.start_epoch)) {
+        s_pending = true;
+        return false;
+    }
+    s_sb.active_off = 0; s_sb.active_blocks = 0; s_sb.active_bytes = 0; s_sb.active_samples = 0;
+    s_sb.used_blocks = RAW_BLOCKS - s_free_blocks;
+    bool commit = idx_persist_all() && sb_write();
+    if (!commit) { ESP_LOGE(TAG, "commit index/superblock failed"); return false; }
+    staging_clear();       /* clear only after external index/superblock committed */
+    s_pending = false;
+    ESP_LOGI(TAG, "session end samples=%u laps=%u span=%u bytes off=0x%06X",
+             (unsigned)total_samples, (unsigned)lap_n, (unsigned)span, (unsigned)rec_off);
+    return true;
+}
+
+static void end_common(const engine_t *e, int lap_count, const float *lap_times,
+                       uint32_t duration_ms) {
+    if (!s_active) return;
+    lock();
+    bool ok = finish_record(e, lap_count, lap_times, duration_ms, &s_tpl);
+    if (!ok) ESP_LOGW(TAG, "session finish pending/failed (storage full?)");
+    s_active = false;
+    s_ext_off = 0; s_ext_blocks = 0; s_ext_bytes = 0;
+    s_sample_count = 0;
+    s_stream_full = false;
+    unlock();
+}
+
+void race_store_end(const engine_t *e) {
+    if (!s_active) return;
+    int n = e ? e->lapLogN : 0;
+    const float *times = (e && e->lapLogTime) ? e->lapLogTime : NULL;
+    uint32_t dur = e ? (uint32_t)(e->time * 1000.0f) : 0;
+    /* engine lap log may be capped; lap_ram_n supplies extra laps */
+    end_common(e, n, times, dur);
+}
+
+void race_store_end_newtrack(int lap_count, const float *lap_times, float duration_s) {
+    uint32_t dur = duration_s > 0 ? (uint32_t)(duration_s * 1000.0f) : 0;
+    end_common(NULL, lap_count, lap_times, dur);
+}
+
+void race_store_abort(void) {
+    if (!s_active) return;
+    lock();
+    /* discard staging and any reserved external active extent */
+    if (s_ext_off && s_ext_blocks) {
+        uint32_t b = 0;
+        if (off_to_blk(s_ext_off, &b)) free_run(b, s_ext_blocks);
+        s_sb.active_off = 0; s_sb.active_blocks = 0;
+        s_sb.active_bytes = 0; s_sb.active_samples = 0;
+        s_sb.used_blocks = RAW_BLOCKS - s_free_blocks;
+        sb_write();
+    }
+    staging_clear();
+    s_active = false;
+    s_stream_full = false;
+    s_sample_count = 0;
+    s_cur_stage_bytes = 0;
+    s_ext_off = 0; s_ext_blocks = 0; s_ext_bytes = 0;
+    unlock();
+}
+
+void race_store_set_vehicle(const rb_uuid_t *session_id, int vehicle_code) {
+    if (!raw_init()) return;
+    lock();
+    if (s_active && session_id && rb_uuid_equal(&s_tpl.session_id, session_id)) {
+        s_tpl.vehicle = (uint8_t)(vehicle_code & 0x0F);
+        s_tpl.reverse = (vehicle_code & 0x100) ? 1 : 0;
+        unlock();
+        return;
+    }
+    for (int i = 0; i < (int)s_sb.count; i++) {
+        race_hdr_t h;
+        if (!race_store_info(i, &h)) continue;
+        if (session_id && !rb_uuid_equal(&h.session_id, session_id)) continue;
+        h.vehicle = (uint8_t)(vehicle_code & 0x0F);
+        h.reverse = (vehicle_code & 0x100) ? 1 : 0;
+        write_hdr_at(s_idx[i].off, &h);
+        s_hdr_cache_slot = -1;
+        break;
+    }
+    unlock();
+}
+
+void race_store_set_active_vehicle(int vehicle_code) {
+    if (!s_active) return;
+    lock();
+    s_tpl.vehicle = (uint8_t)(vehicle_code & 0x0F);
+    s_tpl.reverse = (vehicle_code & 0x100) ? 1 : 0;
+    unlock();
+}
+
+void race_store_set_vehicle_slot(int slot, int vehicle_code) {
+    if (!raw_init() || slot < 0 || slot >= (int)s_sb.count) return;
+    lock();
+    race_hdr_t h;
+    if (read_hdr_at(s_idx[slot].off, &h) && h.valid == 1) {
+        h.vehicle = (uint8_t)(vehicle_code & 0x0F);
+        h.reverse = (vehicle_code & 0x100) ? 1 : 0;
+        write_hdr_at(s_idx[slot].off, &h);
+        s_hdr_cache_slot = -1;
+    }
+    unlock();
+}
+
+bool race_store_bind_track(int slot, int track_slot, const char *track_name,
+                           const rb_uuid_t *track_id,
+                           const rb_uuid_t *track_revision_id,
+                           uint32_t track_revision) {
+    if (!raw_init() || slot < 0 || slot >= (int)s_sb.count) return false;
+    lock();
+    uint32_t off = s_idx[slot].off;
+    race_hdr_t h;
+    if (!read_hdr_at(off, &h) || h.valid != 1) { unlock(); return false; }
+    h.track_slot = (uint16_t)track_slot;
+    if (track_name) snprintf(h.track_name, sizeof(h.track_name), "%s", track_name);
+    if (track_id) h.track_id = *track_id; else rb_uuid_clear(&h.track_id);
+    if (track_revision_id) h.track_revision_id = *track_revision_id;
+    else rb_uuid_clear(&h.track_revision_id);
+    h.track_revision = track_revision;
+    bool ok = write_hdr_at(off, &h);
+    s_hdr_cache_slot = -1;
+    unlock();
+    ESP_LOGI(TAG, "bind raw slot=%d track=%d '%s' ok=%d", slot, track_slot,
+             h.track_name, ok);
+    return ok;
+}
+
 int race_store_rename(const char *old_name, const char *new_name) {
     if (!raw_init() || !old_name || !new_name || !new_name[0]) return 0;
     int changed = 0;
-    for (int i = 0; i < s_count; i++) {
+    for (int i = 0; i < (int)s_sb.count; i++) {
+        uint32_t off = s_idx[i].off;
         race_hdr_t h;
-        uint32_t off = s_offsets[i];
-        if (!read_hdr_at(off, &h)) continue;
+        if (!read_hdr_at(off, &h) || h.valid != 1) continue;
         if (strcmp(h.track_name, old_name) != 0) continue;
         snprintf(h.track_name, sizeof(h.track_name), "%s", new_name);
         if (write_hdr_at(off, &h)) changed++;
     }
+    s_hdr_cache_slot = -1;
     return changed;
 }
 
 bool race_store_delete(int slot) {
-    if (!raw_init() || slot < 0 || slot >= s_count) return false;
-    uint32_t off = s_offsets[slot];
+    if (!raw_init() || slot < 0 || slot >= (int)s_sb.count) return false;
+    lock();
+    raw_dir_ent_t e = s_idx[slot];
+    uint32_t b = 0;
+    if (off_to_blk(e.off, &b)) free_run(b, e.span / RAW_BLOCK);
+    /* mark header invalid (best effort) */
     race_hdr_t h;
-    if (!read_hdr_at(off, &h)) return false;
-    h.valid = 0;
-    h.hash2 = hdr_hash2(&h);
-    if (!ext_flash_erase_sector(off) || !ext_flash_write(off, &h, sizeof(h))) return false;
-    for (int i = slot; i + 1 < s_count; i++) s_offsets[i] = s_offsets[i + 1];
-    s_count--;
+    if (read_hdr_at(e.off, &h)) { h.valid = 0; write_hdr_at(e.off, &h); }
+    idx_remove_mem(slot);
+    s_sb.used_blocks = RAW_BLOCKS - s_free_blocks;
+    bool ok = idx_persist_all() && sb_write();
     s_hdr_cache_slot = -1;
-    return true;
+    unlock();
+    return ok;
+}
+
+bool race_store_delete_oldest(void) {
+    if (race_store_count() <= 0) return false;
+    return race_store_delete(0);
 }
 
 bool race_store_delete_lap(int slot, int lap) {
+    if (!raw_init() || slot < 0 || slot >= (int)s_sb.count || lap < 1) return false;
+    lock();
+    uint32_t off = s_idx[slot].off;
     race_hdr_t h;
-    if (!raw_init() || slot < 0 || slot >= s_count) return false;
-    uint32_t off = s_offsets[slot];
-    if (!read_hdr_at(off, &h) || lap < 1 || lap > RACE_LAPS) return false;
-    h.lap_deleted_mask |= (uint16_t)(1u << (lap - 1));
-    h.lap_time[lap - 1] = 0;
-    h.lap_samples[lap - 1] = 0;
-    rb_uuid_clear(&h.lap_id[lap - 1]);
-    h.lap_sector_count[lap - 1] = 0;
-    for (int i = 0; i < MAX_SECTIONS; i++) h.lap_sector_ms[lap - 1][i] = 0;
-    return write_hdr_at(off, &h);
+    if (!read_hdr_at(off, &h) || h.valid != 1 || (uint32_t)lap > h.lap_count) {
+        unlock(); return false;
+    }
+    race_lap_t l;
+    uint32_t loff = off + h.lap_tbl_off + (uint32_t)(lap - 1) * sizeof(race_lap_t);
+    if (!ext_flash_read(loff, &l, sizeof(l))) { unlock(); return false; }
+    l.flags |= 1;
+    l.time = 0.0f;
+    l.samples = 0;
+    rb_uuid_clear(&l.id);
+    l.sector_count = 0;
+    memset(l.sector_ms, 0, sizeof(l.sector_ms));
+    bool ok = ext_flash_write(loff, &l, sizeof(l)) && ext_flash_flush();
+    s_hdr_cache_slot = -1;
+    unlock();
+    return ok;
+}
+
+/* Recover an active session left by power loss (staging meta + external active). */
+bool race_store_recover_pending(void) {
+    if (!raw_init() || !staging_available()) return false;
+    lock();
+    stg_meta_t *mp = (stg_meta_t *)heap_caps_malloc(sizeof(stg_meta_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!mp) { unlock(); return false; }
+    if (!staging_get_meta(mp) || mp->state == STG_STATE_EMPTY || mp->pool != STG_POOL_RACE) {
+        free(mp);
+        /* external active without staging: finalize from external samples */
+        if (s_sb.active_off) {
+            race_hdr_t h;
+            if (read_hdr_at(s_sb.active_off, &h) && h.valid == 2) {
+                s_tpl = h; s_tpl.valid = 0;
+                s_ext_off = s_sb.active_off;
+                s_ext_blocks = s_sb.active_blocks;
+                s_ext_bytes = s_sb.active_bytes;
+                s_sample_count = s_ext_bytes / RACE_SAMPLE_V3_SIZE;
+                s_lap_n = 0;
+                bool ok = finish_record(NULL, 0, NULL, h.duration_ms, &s_tpl);
+                s_ext_off = 0; s_ext_blocks = 0; s_ext_bytes = 0; s_sample_count = 0;
+                unlock();
+                return ok;
+            }
+            uint32_t b = 0;
+            if (off_to_blk(s_sb.active_off, &b)) free_run(b, s_sb.active_blocks);
+            s_sb.active_off = 0; s_sb.active_blocks = 0; s_sb.active_bytes = 0;
+            sb_write();
+        }
+        s_pending = false;
+        unlock();
+        return true;
+    }
+    if (mp->hdr_len != sizeof(race_hdr_t)) { free(mp); staging_clear(); unlock(); return false; }
+    memcpy(&s_tpl, mp->hdr, sizeof(s_tpl));
+    s_ext_off = mp->ext_off;
+    s_ext_blocks = mp->ext_blocks;
+    s_ext_bytes = mp->ext_bytes;
+    free(mp);
+    staging_flush();
+    mp = (stg_meta_t *)heap_caps_malloc(sizeof(stg_meta_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    uint32_t stg_bytes = 0;
+    if (mp) { if (staging_get_meta(mp)) stg_bytes = mp->data_bytes; free(mp); }
+    s_sample_count = (s_ext_bytes + stg_bytes) / RACE_SAMPLE_V3_SIZE;
+    /* derive lap table from samples across external + staging */
+    s_lap_n = 0;
+    for (uint32_t i = 0; i < s_sample_count; i++) {
+        race_sample_v2_t sm;
+        bool ok = false;
+        if (i * RACE_SAMPLE_V3_SIZE < s_ext_bytes)
+            ok = read_sample_raw(s_ext_off, RACE_HDR_SIZE, i, &sm);
+        else {
+            uint32_t si = (i * RACE_SAMPLE_V3_SIZE - s_ext_bytes) / RACE_SAMPLE_V3_SIZE;
+            ok = read_sample_staging(si, &sm);
+        }
+        if (!ok) break;
+        if (sm.lap >= 1) lap_ram_note(sm.lap, i, sm.t_ms);
+    }
+    /* duration from last sample */
+    uint32_t dur = s_tpl.duration_ms;
+    if (!dur && s_sample_count) {
+        race_sample_v2_t last;
+        bool ok = false;
+        if (stg_bytes >= RACE_SAMPLE_V3_SIZE) {
+            ok = read_sample_staging((stg_bytes / RACE_SAMPLE_V3_SIZE) - 1, &last);
+        } else if (s_ext_bytes >= RACE_SAMPLE_V3_SIZE) {
+            ok = read_sample_raw(s_ext_off, RACE_HDR_SIZE,
+                                 (s_ext_bytes / RACE_SAMPLE_V3_SIZE) - 1, &last);
+        }
+        if (ok) dur = last.t_ms;
+    }
+    uint32_t rec_samples = s_sample_count;
+    s_tpl.valid = 0;
+    bool ok = finish_record(NULL, 0, NULL, dur, &s_tpl);
+    s_ext_off = 0; s_ext_blocks = 0; s_ext_bytes = 0; s_sample_count = 0;
+    unlock();
+    ESP_LOGI(TAG, "recover pending race session ok=%d samples=%u", ok ? 1 : 0, (unsigned)rec_samples);
+    return ok;
 }

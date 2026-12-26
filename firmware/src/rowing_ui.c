@@ -351,18 +351,36 @@ static void row_reset(void) {
     memset(g.row_curve, 0, sizeof(g.row_curve));
 }
 
+static int s_row_pending_gps;
+static void row_begin(bool with_gps);
+static void cb_row_del_oldest_yes(void) {
+    if (row_store_delete_oldest()) {
+        g.row_rec_n = row_store_count();
+        row_begin(s_row_pending_gps != 0);
+    } else {
+        app_toast("NO RECORD TO DELETE");
+    }
+}
+static void cb_row_del_oldest_no(void) { app_toast("STORAGE FULL"); }
+
 static void row_begin(bool with_gps) {
     row_reset();
     g.row_gps = with_gps;
+    row_reset();   /* keep deterministic state before checking storage */
+    char name[32];
+    snprintf(name, sizeof name, "ROW %02d", row_store_count() + 1);
+    if (!row_store_begin(name, (uint32_t)time(NULL), with_gps)) {
+        s_row_pending_gps = with_gps ? 1 : 0;
+        app_toast("STORAGE FULL");
+        app_push_confirm("STORAGE FULL\nDELETE OLDEST RECORD?", "DELETE", "CANCEL",
+                         cb_row_del_oldest_yes, cb_row_del_oldest_no);
+        return;
+    }
     g.row_state = 1;
     g.row_t0_us = esp_timer_get_time();
     g.row_next_sample_us = g.row_t0_us;
     g.row_stroke_seq = 0;
     rowing_reset_stats();
-    char name[32];
-    snprintf(name, sizeof name, "ROW %02d", row_store_count() + 1);
-    if (!row_store_begin(name, (uint32_t)time(NULL), with_gps))
-        app_toast("RECORD STORE FULL");
     g.row_saved_once = false;
     app_toast(with_gps ? "TRAINING START" : "TRAINING START - NO GPS");
 }
@@ -394,6 +412,14 @@ static void row_finish(bool save) {
 
 static void cb_row_save_yes(void) { row_finish(true); app_go(SC_ROWING_MENU, 1); }
 static void cb_row_save_no(void) { row_finish(false); app_go(SC_ROWING_MENU, 1); }
+static void cb_row_del_pending_yes(void) {
+    if (row_store_delete_oldest()) {
+        if (row_store_recover_pending()) app_toast("SAVED");
+    }
+    g.row_rec_n = row_store_count();
+}
+static void cb_row_del_pending_no(void) { app_toast("NOT SAVED"); }
+
 static void row_finish_prompt(void) {
     char q[64];
     snprintf(q, sizeof q, "SAVE TRAINING?\n%.0f M  %s",
@@ -525,10 +551,14 @@ static void row_update(float dt) {
         row_store_sample(tms, la, lo, g.row_speed, spm, fp, fix3d);
     }
 
-    /* 上限：5 小时 / 区域写满 → 自动结束并保存 */
-    if (g.row_time >= (float)ROW_MAX_SECONDS || row_store_stream_full()) {
-        app_toast(row_store_stream_full() ? "STORE FULL - SAVING" : "5H LIMIT - SAVING");
+    /* 池/暂存写满 → 停止录制、保存已录部分并提示用户处理 */
+    if (row_store_stream_full()) {
+        app_toast("STORAGE FULL - SAVING");
         row_finish(true);
+        if (row_store_has_pending()) {
+            app_push_confirm("STORAGE FULL\nDELETE OLDEST RECORD?", "DELETE", "CANCEL",
+                             cb_row_del_pending_yes, cb_row_del_pending_no);
+        }
         app_go(SC_ROWING_MENU, 1);
         return;
     }

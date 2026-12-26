@@ -101,9 +101,9 @@ pio device monitor -p /dev/cu.usbmodem* -b 115200         # USB 控制台日志�
 
 ### 内存 / Flash
 - 物理 RGB565 帧缓冲（320×240 约 150 KB；ST7796 480×320 约 300 KB）放在 **8 MB Octal PSRAM（40 MHz）**，内部 DRAM 留给 WiFi（正常版 RAM 约 47%，调试版约 51%）。
-- app 分区 **3 MB** + `storage` 2 MB（`partitions.csv` + `board_build.partitions`），Flash 约 32%。
+- 内部 16 MB Flash 单 app 布局（`CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y`，无 OTA）：`nvs` 64 KiB + `phy_init` 4 KiB + `factory/app` 4 MiB + `storage` 4 MiB（兜底）+ `staging` ~7.9 MiB（录制暂存）。调试台架版 app 约 70% / 2.95 MiB，RAM 约 45%。
 - PSRAM 相关的坑已处理：UART/ADC/I2C/SPI/RMT 的 ISR 放进 IRAM，否则会在 PSRAM 存取时卡死 WDT。
-- **BLE 控制器内部 RAM**：内部 SRAM 被 app BSS / WiFi 占满时，BLE controller 初始化请求 4 KiB DMA 块会失败（`BLE_INIT: Malloc failed` / `emi.c assert 0x1000`）导致重启。固件用 `CONFIG_BT_CTRL_RUN_IN_FLASH_ONLY=y`（控制器代码放 flash，释放 >20 KiB 内部 RAM）+ `CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=65536`（64 KiB 内部/DMA 池）解决；调试/台架构建 Flash 约 93%（app 分区 3 MB）。
+- **BLE 控制器内部 RAM**：内部 SRAM 被 app BSS / WiFi 占满时，BLE controller 初始化请求 4 KiB DMA 块会失败（`BLE_INIT: Malloc failed` / `emi.c assert 0x1000`）导致重启。固件用 `CONFIG_BT_CTRL_RUN_IN_FLASH_ONLY=y`（控制器代码放 flash，释放 >20 KiB 内部 RAM）+ `CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=65536`（64 KiB 内部/DMA 池）解决；调试/台架构建 app 占 4 MB 分区约 70%（16 MB 总 Flash，其余为 storage/staging）。
 
 ## 计时精度
 - MCU 侧：`esp_timer` **1 µs** 分辨率、单调递增，时间戳足够精确。
@@ -128,7 +128,7 @@ pio device monitor -p /dev/cu.usbmodem* -b 115200         # USB 控制台日志�
 ## 6.0 旋转编码器交互（列表式 UI）
 
 - **通用操作**：旋转 = `BTN_UP`/`BTN_DOWN`（单列列表逐项移动/切换；编辑态调值：顺时针/`DOWN` 增大或下一项，`UP` 减小）；PUSH = 进入/确认/开始/结束；BACK = 返回/取消；HOME 短按 = 回主页根（overlay 中等同取消/否，比赛/录制中忽略）。`HOME+旋转` 的 `LEFT/RIGHT` 仅作兼容快捷，不再是唯一入口。
-- **编辑模式统一**：PUSH 进入编辑 → 旋转调值 → PUSH 保存退出 / BACK 取消（Color Tune 的 BACK 保存并返回；Sound/Track Start 可 BACK 取消）。
+- **编辑模式统一**：PUSH 进入编辑 → 旋转调值 → PUSH 保存（留在原页面并提示 SETTING SAVED/FIELD SET/COLOR SAVED/VALUE SET）→ BACK 取消编辑（恢复原值、提示 EDIT CANCELLED，留在原页面）；非编辑态 BACK 才返回上一页。
 - **单列列表/旋转直达**：主页 4 项（SPORTS / NAV / MEDIA / SET）单列；Sports 2 项单列；车辆选择 6 项单列滚动（图标+颜色保留）；Track List / Track Edit 单列赛道列表（缩略图+名称+GPS/LOCAL+长度，可滚动）；Performance 未进入时 3 项模式列表；Track Naming 旋转循环字母。
 - **可直接旋转调值**：Settings（Brightness / LED Bright / Launch G 编辑态旋转 ±10 / ±5，其他项 PUSH 切换；非编辑态 HOME+旋转 兼容）；Media Color（Black%/Near Blk ±5）；Sound（Volume 编辑态 ±10）；Track Start 5 项列表（START / WIDTH / OFFSET / DIR / SAVE，0..3 PUSH 进入编辑旋转调整，SAVE 提交）；Section Marking 旋转移动分段位置。
 - **子页/面板**：Racing 面板旋转切换 4 页（保持 HOME+旋转兼容）；Rowing 训练 4 页旋转切换；Rowing 记录详情旋转切上下一条记录、PUSH 翻 4 个子页；GPS Debug 旋转翻 2 个子页。
@@ -136,23 +136,52 @@ pio device monitor -p /dev/cu.usbmodem* -b 115200         # USB 控制台日志�
 - **确认弹窗**：旋转选择 YES/NO（UP/LEFT / DOWN/RIGHT），PUSH 确认当前项，BACK 取消/否，HOME 取消。
 - **提示文案**：所有页面底部提示已改为 `ROTATE ... / PUSH ... / BACK ...`，并同步中英文 i18n 词条。
 
-## 外置 Flash 赛道/比赛存储（V4.0）
+## 6.0 存储架构（内部 16 MB + 外置 SD NAND）
 
-- 外置 W25Q128 16 MiB 已启用，JEDEC `EF 40 18`。
-- 赛道区：`0x000000–0x100000`，256 × 4 KiB 槽；每槽保存 360 点赛道几何、GPS 原点/变换、起终线、sections、名称和 hash。
-- Session 区：`0x100000–0xFFFFFF`，7 × 2 MiB 槽；每槽 4 KiB header + 原始 16B 样本：
-  `t_ms, lat_e7, lon_e7, speed_0.1, lap, flags`。
-- 不压缩、不分层。2 MiB 槽约 130,800 样本：
-  - 10 Hz 约 3.6 小时
-  - 25 Hz 约 87 分钟
-- 首次启动若外置赛道区为空，会自动把内置样例赛道写入 slot 0 并回读校验。
-- 新增 HTTP API：
-  - `GET /api/tracks`
-  - `GET /api/track?id=` / `POST /api/track?id=&name=` / `DELETE /api/track?id=`
-  - `GET /api/sessions`
-  - `GET /api/session?id=` / `DELETE /api/session?id=`
-  - `DELETE /api/session/lap?id=&lap=`
-  - `GET /api/session/file?id=`（CSV 样本）
+### 内部 16 MB Flash（单 app，无 OTA）
+| 分区 | 地址/大小 | 用途 |
+|---|---|---|
+| nvs | `0x9000` / 64 KiB | 设置、RF、云端状态、字模等 |
+| phy_init | `0x19000` / 4 KiB | |
+| factory/app | `0x20000` / 4 MiB | 单固件（st7796 正式版 / 台架版均 <3 MiB） |
+| storage | `0x420000` / 4 MiB | 兜底存储（外置卡不可用时 tstore 内部回退） |
+| staging | `0x820000` / 0x7E0000 (~7.9 MiB) | 实时录制暂存：元数据 A/B 页原子交替 + 数据页顺序写 |
+
+`SETTINGS → FLASH MAP` 显示内部 16 MB 与外部 SD NAND 各区域使用情况。
+
+### 外置 SD NAND（标称 256 MB；实测卡 240 MiB，运行时按容量裁剪）
+所有地址/大小集中在 `src/storage_layout.h/.c`，每个区域带 magic/版本/容量校验；首次启动（或旧 16 MB 布局）自动格式化新结构，**不迁移旧数据**。
+
+| 区域 | 地址/大小 | 子划分 |
+|---|---|---|
+| 赛车区 | `0x00000000` / 128 MiB | 赛道库 4 MiB（4K SB + 32K 目录 1024×32B + 1008×4K 槽）；卫星图 8 MiB（4K SB + 63×128K 槽）；摘要/索引/性能 2 MiB（4K SB + 512K raw 目录 32768×16B + 16K perf 目录 + 1452×1K 性能记录）；完整 raw session 114 MiB（4K SB + 4K 块位图连续分配） |
+| 赛艇区 | `0x08000000` / 64 MiB | 4K SB + 256K 目录（16384×16B）+ 可变长记录区（4K 块分配） |
+| 摩托车区 | `0x0C000000` / 64 MiB 标称 | 仅预留并写区域 magic；240 MiB 卡上实际裁剪为 48 MiB，不写数据 |
+
+### 记录模型（无固定上限）
+- raw racing session（v4 header）：24 字节 v3 样本（`t_ms, lat_e7, lon_e7, speed0.1, accuracy_cm, lap, sats, fix_type, flags`）+ 可变长 lap table（`race_lap_t` 动态条数，可 >300 圈）+ FNV/SHA256 校验；session 数量只受 114 MiB 池容量限制。
+- Race Log / `histrec` 不单独持久化：以 raw session 为唯一真相，`log_store_load_all()` 动态派生（PSRAM 动态 lap 数组）；`/api/logs`、`/api/log` 返回兼容 JSON，`lap_times` 长度不设固定上限，trace 按需从 raw 生成。
+- 赛艇训练记录：事件流（样本/桨记录）可变长，无 128 条/5 小时限制；目录 16384 项。
+- 性能记录：迁移到赛车区摘要/性能子区（1452×1 KiB 槽），取消 16 条限制；开机/保存时动态加载到 PSRAM。
+- 赛道库：`tstore` 使用外置赛车区 4 MiB（1008 个 4 KiB 槽 + 目录；开机只读目录/已用位图，不逐槽扫描），支持 revision 链与原 360 点/480 点几何格式；卫星图 `track_img` 使用外置 8 MiB 槽并在进入比赛前预取到 PSRAM。
+
+### Staging / 满池策略
+- 录制开始：先预取当前赛道几何与卫星图到 PSRAM（`track_img_prefetch`），样本先写内部 `staging`（`staging_begin/append`，元数据 A/B 页带递增 seq 原子提交）。
+- staging 空间不足前（剩余 <256 KiB）或达到测试阈值时分块顺序追加到外置 active extent（`valid=2`），结束后写入完整样本/lap table/final header（`valid=1`），索引/超级块提交成功后才 `staging_clear()`。
+- 掉电/复位恢复：启动检测 staging 元数据或外置 active header，重建 lap table 并提交；无 ext 数据时整体搬移，必要时在删除最旧记录后重新分配更大连续块（relocation）。
+- 池满：不自动覆盖、不删除当前录制；停止录制并保存已录部分，UI 提示 `STORAGE FULL` 并弹确认框让用户删除最旧已完成记录（`race_store_delete_oldest` / `row_store_delete_oldest`），清理索引后重试/恢复 pending（`race_store_recover_pending` / `row_store_recover_pending`）。
+
+### 设备 HTTP API（兼容 Android/云同步）
+- `/api/status`、`/api/tracks`、`/api/track`（GET/POST/DELETE）、`/api/track/import`（POST 二进制 480×2 float 点 + 可选 sections，写入新赛道区）、`/api/track/image`。
+- `/api/sessions`、`/api/session`（GET/DELETE）、`/api/session/lap`（DELETE）、`/api/session/laps`、`/api/session/file`、`/api/session/chunk`、`/api/session/traces`。
+- `/api/logs`、`/api/log`、`/api/log/rename`、`/api/v2/manifest`、`/api/perf/records`、`/api/perf/rename`。
+- 响应缓冲区扩展到 64 KiB PSRAM；`/api/logs` 等 lap_times 不再受 64 圈限制。`cloud_sync.c` 已适配新 raw/lap API，直连云端保持退役（410）。
+- 后续旧数据回迁预留：`POST /api/track/import` 已可用；session 旧数据导入建议接口/字段见任务卡汇报（未在本卡实现）。
+
+### dbgcon 存储测试命令（`-st7796-dbg` / `-debug`）
+- `storinfo`（内部/外置/staging/各池容量与 pending）、`rawwalk`（raw 目录与 active header）、`storwipe`（重置外置布局与 staging）。
+- `chunklimit <race|row> <bytes>`、`poollimit <race|row> <bytes>`（测试用小阈值触发分块/满池）。
+- `genrace <laps> [per_lap]`、`genlogs <count> [laps]`、`genrowrec <count> [samples]`、`racedrop [samples]`、`rowdrop [samples]`、`deloldest <race|row>`、`recoverpending <race|row>`、`perfadd [n]`、`confirmtest`。
 
 ## 真实 GNSS 赛道模式（进行中）
 
@@ -179,10 +208,9 @@ lat/lon ──geo_meters()──▶ 局部米制 (x=东, y=北)
 - **已录制赛道**：可手动修改起点，交互类似 Section 的前后拖动。
 
 ### 存储
-- 赛道保存到**内部 flash 的 `storage` 分区**（2 MiB，data/spiffs）：固定 5 个 4 KiB 槽，每槽一条赛道 + FNV 校验；结构约 3000 字节。
-- **外部 W25Q128**：Rev.C 已挪到 GPIO41/40/39/38，避开 Octal PSRAM 的 GPIO33–37；启动探测确认 `EF 40 18`，外置 Flash 与 PSRAM 可同时工作。当前 `tstore` 仍存内部 flash，外置 16 MB 暂未用于赛道记录。
-- RAM 中最多 6 条赛道（1 条样例 + 5 条录制），开机从 flash 加载。
-- 「Recorded Track」(TRACKS) 页面显示 **`FLASH n/5`** 与剩余 KB。
+- 赛道保存到**外置 SD NAND 赛车区 4 MiB 赛道库**（1008 × 4 KiB 槽 + 32 KiB 目录，含 UUID/revision/parent/名称/hash）；外置不可用时回退内部 `storage` 分区（4 MiB 同布局）。
+- 赛道列表/数量动态加载到 PSRAM，不再限制 6 条；卫星图存赛车区 8 MiB（63×128K 槽）并在比赛前预取。
+- TRACKS 页显示外置槽使用情况；`SETTINGS → FLASH MAP` 显示完整内外 Flash/SD NAND 区域用量。
 
 ### G 值 / 安装姿态
 - PCB 为**竖直安装**（垂直于地面），MPU6050 丝印**反向（头朝下）**。
@@ -194,7 +222,7 @@ lat/lon ──geo_meters()──▶ 局部米制 (x=东, y=北)
 - [x] Step 2：赛道地理基准（origin / 比例 / 真实周长）+ 最近线段投影。
 - [x] Step 3：真实赛道录制（NEW TRACK）：3D fix 门控，起点 PUSH 开始，跑一圈回起点 PUSH 结束并生成赛道（记录 origin/比例/真实周长/起始朝向）。当前保存在 RAM。起终线 6 m 判圈在 Step 4 使用。
 - [x] Step 4：真实 GNSS 比赛：把实时 fix 投影到赛道得到进度 s，6 m 起终线判圈，速度来自 GPS，记录圈速/最佳圈与轨迹。当前不含 IMU 融合，G-meter 暂为空。
-- [x] Step 5：赛道持久化到**内部 flash `storage` 分区**（5 个 4 KiB 槽，FNV 校验），开机自动加载；TRACKS 页右上角显示 `FLASH n/5 · xK FREE`；已录赛道可进入 **START LINE** 页用 UP/DOWN 拖动起终点、PUSH 保存（写回内部 flash）。
+- [x] Step 5：赛道持久化到外置 SD NAND 赛车区赛道库（1008 槽 + 目录；内部 storage 兜底），开机只读目录加载；已录赛道可进入 **START LINE** 页调整起终点并 PUSH 保存。
 - [x] Step 6：真实 IMU 接入赛车 **G-meter**（G-G 图，横向/纵向按安装轴向映射，平滑 + 拖尾）。
 - [x] Step 7：GNSS 比赛鲁棒性：投影**连续性窗口**（只在上次进度附近搜索，避免自交叉/近邻路段跳段）+ **离轨剔除**（偏离赛道 >25 m 的样本忽略）。
 
@@ -223,7 +251,7 @@ lat/lon ──geo_meters()──▶ 局部米制 (x=东, y=北)
 - LCD 初始化后先关闭背光，立即绘制 `BOOTING` 启动画面并 flush，再打开背光，避免随机 GRAM 花屏。
 - 启动不再执行 WiFi AP 扫描；WiFi 扫描只在 `WIFI SETUP` 的 `/api/scan` 按需触发，节省约 3 秒。
 - GPS 启动轮询从 40×20ms 降为 5×20ms，后续在主循环继续喂数据。
-- 当前实测首次 UI 约 4.6 秒（旧版约 8.0 秒）；剩余主要耗时是外置 Flash 256 槽扫描和 IMU 稳定校准。
+- 当前实测首次 UI 约 4.6 秒（旧版约 8.0 秒）；外置存储开机只读目录/超级块，不再逐槽扫描。
 
 ## Performance 自定义速度区间
 

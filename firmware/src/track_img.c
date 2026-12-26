@@ -1,16 +1,19 @@
 #include "track_img.h"
-#include "esp_partition.h"
+#include "extflash.h"
+#include "storage_layout.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include <math.h>
 #include <string.h>
+#include <stddef.h>
 
 static const char *TAG = "trackimg";
 
-#define SAT_MAGIC       0x54415452u   /* 'RTAT' */
-#define SAT_VER         1
-#define SAT_SLOTS       16
-#define SAT_SLOT_SIZE   (2u * 1024u * 1024u / SAT_SLOTS)
+#define SAT_MAGIC       0x54415452u   /* 'RTAT' header */
+#define SAT_SB_MAGIC    0x52424932u   /* 'RBI2' region superblock */
+#define SAT_VER         2
+#define SAT_SLOTS       EXT_IMG_SLOTS
+#define SAT_SLOT_SIZE   EXT_IMG_SLOT_SIZE
 #define SAT_HDR_BYTES   256u
 #define SAT_MAX_W       320
 #define SAT_MAX_H       320
@@ -26,11 +29,18 @@ typedef struct {
     uint32_t hash;
 } sat_hdr_t;
 
+typedef struct {
+    uint32_t magic;
+    uint16_t ver;
+    uint16_t slots;
+    uint32_t slot_size;
+    uint32_t capacity;
+    uint32_t hash;
+} sat_sb_t;
+
 _Static_assert(sizeof(sat_hdr_t) <= SAT_HDR_BYTES, "satellite header too large");
 
-static const esp_partition_t *s_part;
-static bool s_part_tried;
-
+static bool s_ready, s_store_ok;
 static uint16_t *s_img;
 static int s_img_slot = -2;
 static int s_img_w, s_img_h;
@@ -43,21 +53,49 @@ static uint32_t fnv(const uint8_t *p, int n) {
     return h;
 }
 
-static const esp_partition_t *part(void) {
-    if (!s_part_tried) {
-        s_part_tried = true;
-        s_part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA,
-                                          ESP_PARTITION_SUBTYPE_DATA_SPIFFS,
-                                          "storage");
-        if (s_part && s_part->size < SAT_SLOTS * SAT_SLOT_SIZE) s_part = NULL;
-        if (s_part) ESP_LOGI(TAG, "satellite store: %u slots x %u KiB",
-                             SAT_SLOTS, SAT_SLOT_SIZE / 1024);
-    }
-    return s_part;
+static uint32_t slot_off(int slot) {
+    return EXT_IMG_BASE + EXT_IMG_SB_SIZE + (uint32_t)slot * SAT_SLOT_SIZE;
 }
 
-static uint32_t slot_off(int slot) {
-    return (uint32_t)slot * SAT_SLOT_SIZE;
+static bool sb_valid(void) {
+    sat_sb_t sb;
+    if (!ext_flash_read(EXT_IMG_BASE, &sb, sizeof(sb))) return false;
+    if (sb.magic != SAT_SB_MAGIC || sb.ver != SAT_VER) return false;
+    if (sb.slots != SAT_SLOTS || sb.slot_size != SAT_SLOT_SIZE) return false;
+    return sb.hash == fnv((const uint8_t *)&sb, (int)offsetof(sat_sb_t, hash));
+}
+
+static bool store_init(void) {
+    if (s_ready) return s_store_ok;
+    s_ready = true;
+    if (!storage_layout_init()) {
+        ESP_LOGW(TAG, "external storage unavailable; satellite images disabled");
+        s_store_ok = false;
+        return false;
+    }
+    if (!sb_valid()) {
+        sat_sb_t sb;
+        memset(&sb, 0, sizeof(sb));
+        sb.magic = SAT_SB_MAGIC;
+        sb.ver = SAT_VER;
+        sb.slots = SAT_SLOTS;
+        sb.slot_size = SAT_SLOT_SIZE;
+        sb.capacity = SAT_SLOTS * SAT_SLOT_SIZE;
+        sb.hash = fnv((const uint8_t *)&sb, (int)offsetof(sat_sb_t, hash));
+        uint8_t buf[512];
+        memset(buf, 0xFF, sizeof(buf));
+        memcpy(buf, &sb, sizeof(sb));
+        if (!ext_flash_erase_sector(EXT_IMG_BASE) ||
+            !ext_flash_write(EXT_IMG_BASE, buf, sizeof(buf)) || !ext_flash_flush()) {
+            ESP_LOGE(TAG, "image region init failed");
+            s_store_ok = false;
+            return false;
+        }
+        ESP_LOGI(TAG, "formatted satellite image store: %d x %u KiB in racing area",
+                 SAT_SLOTS, (unsigned)(SAT_SLOT_SIZE / 1024));
+    }
+    s_store_ok = true;
+    return true;
 }
 
 static bool hdr_ok(const sat_hdr_t *h) {
@@ -71,12 +109,12 @@ static bool hdr_ok(const sat_hdr_t *h) {
 }
 
 static bool read_hdr(int slot, sat_hdr_t *h) {
-    const esp_partition_t *p = part();
-    if (!p) return false;
-    return esp_partition_read(p, slot_off(slot), h, sizeof(*h)) == ESP_OK && hdr_ok(h);
+    if (!store_init() || slot < 0 || slot >= SAT_SLOTS) return false;
+    return ext_flash_read(slot_off(slot), h, sizeof(*h)) && hdr_ok(h);
 }
 
 static int find_slot(int track_slot, bool create) {
+    if (!store_init()) return -1;
     int empty = -1;
     for (int i = 0; i < SAT_SLOTS; i++) {
         sat_hdr_t h;
@@ -128,16 +166,10 @@ void track_img_invalidate(void) {
 
 bool track_img_clear(int track_slot) {
     if (track_slot < 0) return false;
+    if (!store_init()) return false;
     int slot = find_slot(track_slot, false);
     if (slot < 0) return true;
-    const esp_partition_t *p = part();
-    if (!p) return false;
-    esp_err_t e = esp_partition_erase_range(p, slot_off(slot), SAT_SLOT_SIZE);
-    if (e != ESP_OK) {
-        ESP_LOGW(TAG, "clear track=%d slot=%d failed: %s",
-                 track_slot, slot, esp_err_to_name(e));
-        return false;
-    }
+    if (!ext_flash_erase_sector(slot_off(slot)) || !ext_flash_flush()) return false;
     if (s_img_slot == track_slot) track_img_invalidate();
     ESP_LOGI(TAG, "cleared track=%d satellite slot=%d", track_slot, slot);
     return true;
@@ -146,26 +178,17 @@ bool track_img_clear(int track_slot) {
 bool track_img_reassign(int old_track_slot, int new_track_slot) {
     if (old_track_slot < 0 || new_track_slot < 0 ||
         old_track_slot == new_track_slot) return true;
+    if (!store_init()) return false;
     int slot = find_slot(old_track_slot, false);
     if (slot < 0) return true;
-    const esp_partition_t *p = part();
-    if (!p) return false;
     int dst = find_slot(new_track_slot, false);
     if (dst >= 0 && dst != slot) {
-        esp_err_t e = esp_partition_erase_range(p, slot_off(dst), SAT_SLOT_SIZE);
-        if (e != ESP_OK) {
-            ESP_LOGW(TAG, "reassign erase dst=%d failed: %s", dst, esp_err_to_name(e));
-            return false;
-        }
+        if (!ext_flash_erase_sector(slot_off(dst))) return false;
     }
     sat_hdr_t hd;
     if (!read_hdr(slot, &hd)) return false;
     hd.track_slot = (int16_t)new_track_slot;
-    esp_err_t e = esp_partition_write(p, slot_off(slot), &hd, sizeof(hd));
-    if (e != ESP_OK) {
-        ESP_LOGW(TAG, "reassign write header failed: %s", esp_err_to_name(e));
-        return false;
-    }
+    if (!ext_flash_write(slot_off(slot), &hd, sizeof(hd)) || !ext_flash_flush()) return false;
     if (s_img_slot == old_track_slot || s_img_slot == new_track_slot)
         track_img_invalidate();
     ESP_LOGI(TAG, "reassigned satellite track %d -> %d", old_track_slot, new_track_slot);
@@ -173,13 +196,12 @@ bool track_img_reassign(int old_track_slot, int new_track_slot) {
 }
 
 bool track_img_clear_all(void) {
-    const esp_partition_t *p = part();
-    if (!p) return false;
+    if (!store_init()) return false;
     bool ok = true;
     for (int i = 0; i < SAT_SLOTS; i++) {
-        esp_err_t e = esp_partition_erase_range(p, slot_off(i), SAT_SLOT_SIZE);
-        if (e != ESP_OK) ok = false;
+        if (!ext_flash_erase_sector(slot_off(i))) ok = false;
     }
+    ext_flash_flush();
     track_img_invalidate();
     ESP_LOGI(TAG, "cleared all satellite slots ok=%d", ok);
     return ok;
@@ -187,12 +209,10 @@ bool track_img_clear_all(void) {
 
 bool track_img_save(int track_slot, const uint8_t *pal16, int len,
                     float x0, float y0, float x1, float y1) {
-    const esp_partition_t *p = part();
-    if (!p || !pal16 || len < 6 || track_slot < 0 ||
+    if (!store_init() || !pal16 || len < 6 || track_slot < 0 ||
         len > (int)(SAT_SLOT_SIZE - SAT_HDR_BYTES) ||
         !isfinite(x0) || !isfinite(y0) || !isfinite(x1) || !isfinite(y1) ||
         x1 <= x0 || y1 <= y0) return false;
-    if (len < 6) return false;
     int w = pal16[0] | (pal16[1] << 8);
     int h = pal16[2] | (pal16[3] << 8);
     int pc = pal16[4] | (pal16[5] << 8);
@@ -200,18 +220,13 @@ bool track_img_save(int track_slot, const uint8_t *pal16, int len,
         w * h > SAT_MAX_PIXELS || pc <= 0 || pc > 16) return false;
     int old_slot = find_slot(track_slot, false);
     int slot = -1;
-    /* Prefer a spare slot and publish its header last. A failed/interrupted
-     * upload must not erase the image that is already on screen. */
     for (int i = 0; i < SAT_SLOTS; i++) {
         if (i == old_slot) continue;
         sat_hdr_t probe;
         if (!read_hdr(i, &probe)) { slot = i; break; }
     }
     if (slot < 0) slot = old_slot;
-    if (slot < 0) {
-        ESP_LOGW(TAG, "satellite store full");
-        return false;
-    }
+    if (slot < 0) { ESP_LOGW(TAG, "satellite store full"); return false; }
     sat_hdr_t hd;
     memset(&hd, 0, sizeof(hd));
     hd.magic = SAT_MAGIC;
@@ -222,26 +237,28 @@ bool track_img_save(int track_slot, const uint8_t *pal16, int len,
     hd.len = (uint32_t)len;
     hd.x0 = x0; hd.y0 = y0; hd.x1 = x1; hd.y1 = y1;
     hd.hash = fnv(pal16, len);
-    esp_err_t e = esp_partition_erase_range(p, slot_off(slot), SAT_SLOT_SIZE);
-    /* Data first, header last: a valid header always describes complete data. */
-    if (e == ESP_OK)
-        e = esp_partition_write(p, slot_off(slot) + SAT_HDR_BYTES, pal16, len);
-    if (e == ESP_OK)
-        e = esp_partition_write(p, slot_off(slot), &hd, sizeof(hd));
-    if (e != ESP_OK) {
-        ESP_LOGE(TAG, "save slot=%d failed: %s", slot, esp_err_to_name(e));
-        return false;
-    }
-    if (old_slot >= 0 && old_slot != slot) {
-        e = esp_partition_erase_range(p, slot_off(old_slot), SAT_SLOT_SIZE);
-        if (e != ESP_OK)
-            ESP_LOGW(TAG, "remove old slot=%d failed: %s", old_slot, esp_err_to_name(e));
-    }
+    uint32_t base = slot_off(slot);
+    if (!ext_flash_erase_sector(base)) return false;
+    bool ok = ext_flash_write(base + SAT_HDR_BYTES, pal16, len) &&
+              ext_flash_write(base, &hd, sizeof(hd)) &&
+              ext_flash_flush();
+    if (!ok) { ESP_LOGE(TAG, "save slot=%d failed", slot); return false; }
+    if (old_slot >= 0 && old_slot != slot)
+        ext_flash_erase_sector(slot_off(old_slot));
+    ext_flash_flush();
     if (s_img_slot == track_slot) track_img_invalidate();
-    ESP_LOGI(TAG, "saved track=%d slot=%d old=%d %dx%d len=%d bounds %.3f %.3f %.3f %.3f",
-             track_slot, slot, old_slot, w, h, len, (double)x0, (double)y0,
-             (double)x1, (double)y1);
+    ESP_LOGI(TAG, "saved track=%d slot=%d old=%d %dx%d len=%d",
+             track_slot, slot, old_slot, w, h, len);
     return true;
+}
+
+bool track_img_prefetch(int track_slot) {
+    const uint16_t *px = NULL;
+    int w = 0, h = 0;
+    float x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    bool ok = track_img_get(track_slot, &px, &w, &h, &x0, &y0, &x1, &y1);
+    if (ok) ESP_LOGI(TAG, "prefetched track=%d image %dx%d into PSRAM", track_slot, w, h);
+    return ok;
 }
 
 bool track_img_info(int track_slot, int *w, int *h,
@@ -271,8 +288,6 @@ bool track_img_get(int track_slot, const uint16_t **pixels, int *w, int *h,
     if (slot < 0) return false;
     sat_hdr_t hd;
     if (!read_hdr(slot, &hd)) return false;
-    const esp_partition_t *p = part();
-    if (!p) return false;
     if (!s_img) {
         s_img = heap_caps_malloc(SAT_MAX_PIXELS * sizeof(uint16_t),
                                  MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -280,14 +295,14 @@ bool track_img_get(int track_slot, const uint16_t **pixels, int *w, int *h,
                                  MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     }
     if (!s_img || !s_pal) return false;
-    if (esp_partition_read(p, slot_off(slot) + SAT_HDR_BYTES, s_pal, hd.len) != ESP_OK)
+    if (!ext_flash_read(slot_off(slot) + SAT_HDR_BYTES, s_pal, (int)hd.len))
         return false;
-    if (fnv(s_pal, hd.len) != hd.hash) {
+    if (fnv(s_pal, (int)hd.len) != hd.hash) {
         ESP_LOGW(TAG, "hash mismatch track=%d", track_slot);
         return false;
     }
     int dw = 0, dh = 0;
-    if (!decode_pal16(s_pal, hd.len, s_img, &dw, &dh)) return false;
+    if (!decode_pal16(s_pal, (int)hd.len, s_img, &dw, &dh)) return false;
     s_img_w = dw; s_img_h = dh;
     s_x0 = hd.x0; s_y0 = hd.y0; s_x1 = hd.x1; s_y1 = hd.y1;
     s_img_slot = track_slot;

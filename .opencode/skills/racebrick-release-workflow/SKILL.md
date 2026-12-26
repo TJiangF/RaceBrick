@@ -23,6 +23,12 @@ description: Use for every RaceBrick Android APK build/release and every Mac con
 
 The RaceBrick AP has no internet. Never leave the Mac on it longer than required.
 
+## Prefer device STA + LAN (no Mac WiFi switch)
+
+- The RaceBrick firmware runs APSTA: its SoftAP `RaceBrick-XXXX` stays up while it also connects as a STA to the router (e.g. `ZTE-...`). Configure the device's saved WiFi once via Settings → WIFI SETUP (or the AP portal `/save`) so it gets a router LAN IP (`http://<device_sta_ip>/...`). Then keep the Mac on the internet WiFi and talk to the device over the LAN — no internet loss.
+- If the Mac must join the RaceBrick AP for a bounded operation, set a timer/trap that restores the original WiFi (e.g. `ZTE-...`) after at most 10–30s, wait ≥3s, and verify `IP` is not `192.168.4.x` and HTTPS to `racebrick.tfworks.cn` returns 200. Never split join/restore across tool calls.
+- Tell every subagent this rule before any WiFi/device-HTTP work.
+
 ## HARD RULE
 
 - Any command that joins the RaceBrick AP MUST restore the original WiFi in the **same shell/tool call**, even if the device command fails or times out.

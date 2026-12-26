@@ -1,64 +1,57 @@
-/* row_store.h — 赛艇训练记录（外置 W25Q128）
+/* row_store.h — 赛艇训练记录（外置 256MB SD NAND 赛艇区 64MiB）
  *
- * 区域：从 race_store 尾部划出（默认 4 MiB），可用宏 ROW_AREA_SIZE 调整。
- *   0x000000-0x0FFFFF  tracks        (tstore)
- *   0x100000-0xAFFFFF  race sessions (race_store 写入上限，读取仍覆盖旧 14MiB)
- *   0xB00000-0xEFFFFF  rowing training records (本模块)
- *   0xF00000-0xFFFFFF  race logs     (log_store)
- *
- * 记录格式（变长，环形分配，满了覆盖最旧）：
- *   [row_hdr_t 4KiB][事件流：4 字节头 + 12B 采样 或 36B 桨记录，4 字节对齐]
- * 采样与桨记录在同一条流里按时间顺序交织，因此"轨迹/速度/桨频/出力"天然时间对齐。
- *
- * 采样用 int16 经纬度增量（1e-7 度）压缩：10Hz × 5h ≈ 3.24 MB。
- * 扇区由写入方按需逐个擦除（删除记录只改索引，不擦除，速度快且空间立即可复用）。
+ * New layout (old 16MB layout not migrated):
+ *   0x08000000 4KiB superblock
+ *   0x08001000 256KiB directory (16384 x 16B)
+ *   0x08041000 record data (variable-length, 4KiB aligned blocks)
+ * Records are staged in the internal staging partition while a training
+ * session is active, then moved to the external rowing pool. No fixed record
+ * count or 5-hour limit; the pool stops at capacity and lets the user delete
+ * the oldest completed record (never auto-overwrite).
  */
 #pragma once
 #include <stdint.h>
 #include <stdbool.h>
+#include "storage_layout.h"
 
-#define ROW_BASE          0xB00000u
-#define ROW_AREA_SIZE     0x400000u          /* 4 MiB；换更大 flash 时调这里 */
 #define ROW_HDR_SIZE      4096u
-#define ROW_MAX_RECORDS   128
 #define ROW_CURVE_PTS     24u
 #define ROW_SAMPLE_HZ     10u
-#define ROW_MAX_SECONDS   (5u * 3600u)       /* 单次训练上限 5 小时 */
-#define ROW_SUPER_MAGIC   0x52574F57u        /* 'RWOW' */
+#define ROW_SUPER_MAGIC   0x52574F32u        /* 'RWO2' */
 #define ROW_REC_MAGIC     0x52574543u        /* 'RWEC' */
-#define ROW_VERSION       1u
+#define ROW_VERSION       2u
 
 #define ROW_ENT_SAMPLE    0u
 #define ROW_ENT_STROKE    1u
 
 typedef struct __attribute__((packed)) {
-    uint32_t t_ms;        /* 训练内毫秒 */
-    int16_t  dlat_e7;     /* 相对上一采样的纬度增量 (1e-7 deg) */
+    uint32_t t_ms;
+    int16_t  dlat_e7;
     int16_t  dlon_e7;
-    uint16_t speed_cms;   /* cm/s；bit15 = 无 3D fix */
-    uint8_t  spm;         /* 桨频 */
-    uint8_t  force_pct;   /* 相对出力 0..100 */
-} row_sample_t;           /* 12 B */
+    uint16_t speed_cms;
+    uint8_t  spm;
+    uint8_t  force_pct;
+} row_sample_t;
 
 typedef struct __attribute__((packed)) {
-    uint32_t t_ms;        /* 该桨 catch 时刻 */
-    uint16_t period_ms;   /* 与上一桨间隔 */
-    uint16_t drive_ms;    /* P2→P4 */
-    uint8_t  peak_pct;    /* 相对出力峰值 0..100 */
-    uint8_t  check_ds;    /* |P1 负峰|，单位 0.05 m/s² */
-    uint8_t  peak_ds;     /* P3 正峰，单位 0.05 m/s² */
+    uint32_t t_ms;
+    uint16_t period_ms;
+    uint16_t drive_ms;
+    uint8_t  peak_pct;
+    uint8_t  check_ds;
+    uint8_t  peak_ds;
     uint8_t  flags;
-    uint8_t  curve[ROW_CURVE_PTS];   /* 上一桨出力曲线 0..100 */
-} row_stroke_t;           /* 36 B */
+    uint8_t  curve[ROW_CURVE_PTS];
+} row_stroke_t;
 
 typedef struct {
     uint32_t magic;
-    uint16_t ver, valid;
+    uint16_t ver, valid;        /* 1 complete, 2 active in-progress */
     uint32_t id;
     uint32_t start_epoch;
     uint32_t duration_ms;
-    uint32_t ent_count;      /* 事件流条目数 */
-    uint32_t stream_bytes;   /* 事件流字节数 */
+    uint32_t ent_count;
+    uint32_t stream_bytes;
     uint16_t sample_rate_hz;
     uint16_t curve_pts;
     int32_t  lat0_e7, lon0_e7;
@@ -74,13 +67,12 @@ typedef struct {
 } row_hdr_t;
 
 typedef struct {
-    uint32_t off;         /* 记录头绝对地址 */
-    uint32_t bytes;       /* 记录总长（头 + 流，4K 对齐） */
+    uint32_t off;
+    uint32_t bytes;
     uint32_t start_epoch;
-    uint32_t flags;       /* bit0 = 有效 */
+    uint32_t flags;
 } row_idx_t;
 
-/* 解码后的采样（绝对坐标），供 UI 使用 */
 typedef struct {
     uint32_t t_ms;
     double   lat, lon;
@@ -110,12 +102,17 @@ bool     row_store_end(float distance_m, float avg_spm, float max_spm,
                        float avg_speed_ms, float max_speed_ms, uint32_t duration_ms);
 void     row_store_abort(void);
 bool     row_store_active(void);
-bool     row_store_stream_full(void);      /* 区域写满，本次训练必须结束 */
+bool     row_store_stream_full(void);
+bool     row_store_has_pending(void);
+bool     row_store_recover_pending(void);
+void     row_store_set_test_chunk_limit(uint32_t bytes);
+void     row_store_set_test_pool_limit(uint32_t bytes);
 int      row_store_count(void);
 bool     row_store_info(int idx, row_hdr_t *out);   /* idx 0 = 最新 */
 bool     row_store_delete(int idx);
+bool     row_store_delete_oldest(void);
 uint32_t row_store_used_bytes(void);
 uint32_t row_store_capacity_bytes(void);
+uint32_t row_store_free_bytes(void);
 bool     row_store_iter_begin(int idx, row_iter_t *it);
-/* 逐条读取事件流；返回 ROW_ENT_SAMPLE / ROW_ENT_STROKE，结束返回 -1 */
 int      row_store_iter_next(row_iter_t *it, row_sample_dec_t *s, row_stroke_t *k);

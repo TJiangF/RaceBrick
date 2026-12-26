@@ -25,6 +25,9 @@
 #include "netcfg.h"
 #include "nav.h"
 #include "cloud_sync.h"
+#include "log_store.h"
+#include "storage_layout.h"
+#include "perf_store.h"
 #include "vehicle_logos.h"
 #include "btmap.h"
 #include "china_map.h"
@@ -67,13 +70,15 @@ static bool  s_edit_reverse;
 static bool  s_start_edit;
 static bool  s_track_edit_from_menu;
 static bool  s_color_edit;
+static int   s_color_old_black = 50, s_color_old_near = 40;
 static bool  s_sound_edit;
 static int   s_sound_old;
+static float s_edit_old_f, s_edit_old_width, s_edit_old_offset;
+static bool  s_edit_old_reverse;
 
 static const char *RACE_PANELS[4] = {"TRACK MODE", "TIME MODE", "G FORCE MODE", "SECTION MODE"};
 
 #define VEH_COUNT 6
-#define VEH_REVERSE_FLAG 0x100
 static const char *VEH_NAMES[VEH_COUNT] = {"200cc", "4T", "2T", "R", "M", "B"};
 static const char *VEH_FULL[VEH_COUNT] = {
     "4T 200cc", "SUPER 4T", "2T RACE", "RACE", "MOTO", "BIKE"
@@ -99,6 +104,11 @@ static void open_vehicle_select(int after) {
     app_go(SC_VEHICLE_SELECT, 1);
 }
 static const char *LED_COLOR_NAMES[4] = {"COLOR", "WHITE", "RED", "GREEN"};
+static bool race_begin_raw_current(void);
+static void cb_race_del_oldest_yes(void);
+static void cb_race_del_oldest_no(void);
+static void cb_race_pending_del_yes(void);
+static void cb_race_pending_del_no(void);
 static void fit_text_width(char *out, int cap, const char *src, int max_w, int scale);
 
 /* ---------- helpers ---------- */
@@ -351,6 +361,9 @@ static void render_home(void) {
               ((g.theme_light & 1) << 3) | ((g.set_lang & 1) << 4);
     size_t fb_bytes = (size_t)LCD_W * LCD_H * sizeof(uint16_t);
     if (s_home_cache && s_home_cache_key == key) {
+        /* gfx_clear() defers the full-screen clear until the next draw call;
+         * flush it first or chrome fills would wipe the restored cache. */
+        gfx_flush_pending();
         memcpy(gfx_fb(), s_home_cache, fb_bytes);
         return;
     }
@@ -1136,7 +1149,7 @@ static void flash_leg(int x, int y, uint16_t col, const char *label, const char 
 }
 
 static void render_flash(void) {
-    char b[40], a[16], c[16];
+    char b[48], a[16], c[16];
     gfx_fill(0, 0, CW, CH, PAL.stage);
     title_c("FLASH USAGE", 2);
 
@@ -1145,77 +1158,95 @@ static void render_flash(void) {
     if (esp_flash_get_physical_size(NULL, &phys) == ESP_OK && phys > 0) itotal = phys;
     const esp_partition_t *pa = esp_partition_find_first(ESP_PARTITION_TYPE_APP,
                                                          ESP_PARTITION_SUBTYPE_APP_FACTORY, NULL);
-    const esp_partition_t *pd = esp_partition_find_first(ESP_PARTITION_TYPE_DATA,
-                                                         ESP_PARTITION_SUBTYPE_DATA_SPIFFS, NULL);
-    uint32_t app_b = pa ? pa->size : 0x300000u;
-    uint32_t dat_b = pd ? pd->size : 0x200000u;
-    uint32_t sys_b = 0x10000u;
-    uint32_t iused = sys_b + app_b + dat_b;
+    const esp_partition_t *ps = esp_partition_find_first(ESP_PARTITION_TYPE_DATA,
+                                                         ESP_PARTITION_SUBTYPE_ANY, PART_STORAGE_NAME);
+    const esp_partition_t *pg = esp_partition_find_first(ESP_PARTITION_TYPE_DATA,
+                                                         ESP_PARTITION_SUBTYPE_ANY, PART_STAGING_NAME);
+    uint32_t app_b = pa ? pa->size : 0x400000u;
+    uint32_t storage_b = ps ? ps->size : 0x400000u;
+    uint32_t staging_b = pg ? pg->size : 0x7E0000u;
+    uint32_t sys_b = pa && pa->address ? pa->address : 0x20000u;
+    uint32_t iused = sys_b + app_b + storage_b + staging_b;
     uint32_t ifree = itotal > iused ? itotal - iused : 0;
 
-    flash_seg_t iseg[4] = {
+    flash_seg_t iseg[5] = {
         {sys_b, 0, PAL.dim},
         {app_b, 0, PAL.cyan},
-        {dat_b, 0, PAL.green},
-        {ifree, 0, PAL.surface2},
+        {storage_b, 0, PAL.green},
+        {staging_b, 0, PAL.yellow},
+        {ifree ? ifree : 1, 0, PAL.surface2},
     };
-
-    const int col2 = CW / 2;
-    snprintf(b, sizeof b, "ESP32-S3  %uMB", (unsigned)(itotal >> 20));
-    gfx_text(10, SY(20), b, PAL.cyan, 1);
-    flash_size(a, sizeof a, iused);
-    snprintf(b, sizeof b, "ALLOC %s", a);
-    gfx_text_right(CW - 10, SY(20), b, PAL.dim, 0);
-    flash_bar(SY(34), 16, itotal, iseg, 4, false);
-    flash_leg(10, SY(54), PAL.dim, "BOOT/NVS 64K", NULL);
+    gfx_text(10, 18, "INTERNAL 16MB FLASH", PAL.cyan, 1);
+    flash_size(a, sizeof a, itotal);
+    snprintf(b, sizeof b, "%s", a);
+    gfx_text_right(CW - 10, 18, b, PAL.dim, 0);
+    flash_bar(32, 14, itotal, iseg, ifree ? 5 : 4, false);
+    flash_leg(10, 50, PAL.dim, "BOOT/NVS/PHY 128K", NULL);
     flash_size(a, sizeof a, app_b);
     snprintf(b, sizeof b, "APP %s", a);
-    flash_leg(col2, SY(54), PAL.cyan, b, NULL);
-    flash_size(a, sizeof a, dat_b);
+    flash_leg(CW / 2, 50, PAL.cyan, b, NULL);
+    flash_size(a, sizeof a, storage_b);
     snprintf(b, sizeof b, "DATA %s", a);
-    flash_leg(10, SY(68), PAL.green, b, NULL);
-    flash_size(a, sizeof a, ifree);
-    snprintf(b, sizeof b, "FREE %s", a);
-    flash_leg(col2, SY(68), PAL.line, b, NULL);
+    flash_leg(10, 62, PAL.green, b, NULL);
+    flash_size(a, sizeof a, staging_b);
+    snprintf(b, sizeof b, "STAGE %s", a);
+    flash_leg(CW / 2, 62, PAL.yellow, b, NULL);
 
-    uint32_t track_total = (uint32_t)TSTORE_EXT_SLOTS * 4096u;
-    uint32_t sess_total = RACE_AREA_SIZE;
-    uint32_t log_total = log_store_total_bytes();
-    uint32_t etotal = track_total + sess_total + log_total;
-    uint32_t track_used = (uint32_t)tstore_count() * 4096u;
-    uint32_t sess_used = race_store_used_bytes();
-    uint32_t log_used = log_store_used_bytes();
-    uint32_t eused = track_used + sess_used + log_used;
-    flash_seg_t eseg[3] = {
-        {track_total, track_used, PAL.green},
-        {sess_total, sess_used, PAL.cyan},
-        {log_total, log_used, PAL.purple},
+    uint32_t ext_total = storage_layout_ready() ? storage_layout_ext_size() : 0;
+    if (ext_total == 0) {
+        gfx_text(10, 84, "EXTERNAL SD NAND: OFFLINE", PAL.orange, 1);
+        gfx_text(10, 104, "TRACKS / RAW LOGS / ROWING", PAL.dim, 0);
+        gfx_text(10, 118, "FALLBACK: INTERNAL STORAGE", PAL.dim, 0);
+        hint_c("BACK EXIT", HINT_Y);
+        return;
+    }
+    uint32_t track_cap = EXT_TRACK_SIZE;
+    uint32_t img_cap = EXT_IMG_SIZE;
+    uint32_t sum_cap = EXT_SUMMARY_SIZE;
+    uint32_t raw_cap = EXT_RAW_SIZE;
+    uint32_t row_cap = EXT_ROW_SIZE;
+    uint32_t moto_cap = storage_layout_moto_bytes();
+    uint32_t track_used = (uint32_t)tstore_count() * EXT_TRACK_SLOT_SIZE;
+    if (track_used > track_cap) track_used = track_cap;
+    uint32_t sum_used = (uint32_t)perf_store_count() * EXT_PERF_SLOT_SIZE;
+    if (sum_used > sum_cap) sum_used = sum_cap;
+    uint32_t raw_used = race_store_used_bytes();
+    if (raw_used > raw_cap) raw_used = raw_cap;
+    uint32_t row_used = row_store_used_bytes();
+    if (row_used > row_cap) row_used = row_cap;
+    uint32_t eused = track_used + sum_used + raw_used + row_used;
+    uint32_t etotal = track_cap + img_cap + sum_cap + raw_cap + row_cap + moto_cap;
+    flash_seg_t eseg[6] = {
+        {track_cap, track_used, PAL.green},
+        {img_cap, 0, PAL.cyan},
+        {sum_cap, sum_used, PAL.purple},
+        {raw_cap, raw_used, PAL.orange},
+        {row_cap, row_used, PAL.gold},
+        {moto_cap ? moto_cap : 1, 0, PAL.text2},
     };
 
-    gfx_text(10, SY(84), "EXTERNAL W25Q128  16MB", PAL.cyan, 1);
-    flash_size(a, sizeof a, eused);
-    snprintf(b, sizeof b, "USED %s", a);
-    gfx_text_right(CW - 10, SY(84), b, PAL.dim, 0);
-    flash_bar(SY(96), 18, etotal, eseg, 3, true);
+    gfx_text(10, 82, "EXTERNAL SD NAND", PAL.cyan, 1);
+    flash_size(a, sizeof a, ext_total);
+    gfx_text_right(CW - 10, 82, a, PAL.dim, 0);
+    flash_bar(96, 16, etotal, eseg, moto_cap ? 6 : 5, true);
 
-    flash_size(a, sizeof a, track_total);
-    snprintf(b, sizeof b, "TRACK %s", a);
     snprintf(c, sizeof c, "%d/%d", tstore_count(), tstore_capacity());
-    flash_leg(10, SY(116), PAL.green, b, c);
-    flash_size(a, sizeof a, sess_total);
-    snprintf(b, sizeof b, "SESSION %s", a);
-    snprintf(c, sizeof c, "%d/%d", race_store_count(), race_store_capacity());
-    flash_leg(10, SY(132), PAL.cyan, b, c);
-    flash_size(a, sizeof a, log_total);
-    snprintf(b, sizeof b, "RACE LOG %s", a);
-    snprintf(c, sizeof c, "%d/%d", log_store_count(), log_store_capacity());
-    flash_leg(10, SY(148), PAL.purple, b, c);
-
-    flash_size(a, sizeof a, eused);
-    flash_size(c, sizeof c, etotal);
-    snprintf(b, sizeof b, "USED %s / %s", a, c);
-    gfx_text(10, SY(164), b, PAL.white, 1);
-    gfx_text(10, SY(180), "EXT: OUTLINE=CAPACITY  FILL=USED", PAL.dim, 0);
+    flash_leg(10, 118, PAL.green, "TRACK 4M", c);
+    snprintf(c, sizeof c, "%d SLOTS", (int)EXT_IMG_SLOTS);
+    flash_leg(10, 130, PAL.cyan, "SAT IMG 8M", c);
+    snprintf(c, sizeof c, "%d/%d", perf_store_count(), (int)EXT_PERF_SLOTS);
+    flash_leg(10, 142, PAL.purple, "SUM/PERF 2M", c);
+    flash_size(a, sizeof a, raw_used);
+    flash_size(c, sizeof c, raw_cap);
+    snprintf(b, sizeof b, "%s / %s", a, c);
+    flash_leg(10, 154, PAL.orange, "RAW 114M", b);
+    flash_size(a, sizeof a, row_used);
+    flash_size(c, sizeof c, row_cap);
+    snprintf(b, sizeof b, "%s / %s", a, c);
+    flash_leg(10, 166, PAL.gold, "ROWING 64M", b);
+    flash_size(c, sizeof c, moto_cap);
+    flash_leg(10, 178, PAL.text2, "MOTO RESERVED", c);
+    gfx_text(10, 192, "RACING AREA = TRACKS+SAT+INDEX+PERF+RAW", PAL.dim, 0);
     hint_c("BACK EXIT", HINT_Y);
 }
 
@@ -1364,9 +1395,46 @@ static void rec_draw_arrow(int cx, int cy, float hdg, uint16_t color) {
     gfx_line(tipx, tipy, rx2, ry2, PAL.white);
 }
 
+static bool rec_lap_reserve(int need) {
+    if (need <= g.rec_lap_cap && g.rec_lap_data) return true;
+    int cap = g.rec_lap_cap > 0 ? g.rec_lap_cap : 8;
+    while (cap < need) cap *= 2;
+    reclap_t *p = (reclap_t *)heap_caps_malloc(sizeof(reclap_t) * (size_t)cap,
+                                               MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!p) return false;
+    if (g.rec_lap_data && g.rec_lap_n > 0)
+        memcpy(p, g.rec_lap_data, sizeof(reclap_t) * (size_t)g.rec_lap_n);
+    free(g.rec_lap_data);
+    g.rec_lap_data = p;
+    g.rec_lap_cap = cap;
+    return true;
+}
+
+static bool rec_checked_reserve(int need) {
+    if (need <= g.rec_lap_checked_cap && g.rec_lap_checked) return true;
+    int cap = g.rec_lap_checked_cap > 0 ? g.rec_lap_checked_cap : 16;
+    while (cap < need) cap *= 2;
+    bool *p = (bool *)heap_caps_calloc((size_t)cap, sizeof(bool),
+                                       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!p) return false;
+    free(g.rec_lap_checked);
+    g.rec_lap_checked = p;
+    g.rec_lap_checked_cap = cap;
+    return true;
+}
+
+static bool rec_lap_selected(int i) {
+    return i >= 0 && i < g.rec_lap_checked_cap && g.rec_lap_checked && g.rec_lap_checked[i];
+}
+static void rec_lap_toggle(int i) {
+    if (i < 0 || i >= g.rec_lap_n) return;
+    if (!rec_checked_reserve(i + 1)) return;
+    g.rec_lap_checked[i] = !g.rec_lap_checked[i];
+}
+
 static void rec_capture_lap(void) {
-    if (!g.rec_lap_data || g.rec_lap_n >= REC_FUSION_LAPS) return;
     if (!g.sessionTrack_valid || g.sessionTrack.nscale <= 1e-9f) return;
+    if (!rec_lap_reserve(g.rec_lap_n + 1) || !rec_checked_reserve(g.rec_lap_n + 1)) return;
     reclap_t *l = &g.rec_lap_data[g.rec_lap_n];
     l->time = g.rec_lap_time;
     for (int i = 0; i < TRK_N; i++) {
@@ -1374,6 +1442,7 @@ static void rec_capture_lap(void) {
         l->points[i].y = (g.sessionTrack.points[i].y - g.sessionTrack.noy) / g.sessionTrack.nscale;
     }
     l->valid = !g.rec_lap_bad_fix && g.rec_lap_samples > 0;
+    g.rec_lap_checked[g.rec_lap_n] = l->valid;
     g.rec_lap_n++;
     g.rec_lap_samples = 0;
     g.rec_lap_bad_fix = false;
@@ -1382,7 +1451,7 @@ static void rec_capture_lap(void) {
 static int rec_selected_count(void) {
     int n = 0;
     for (int i = 0; i < g.rec_lap_n; i++)
-        if ((g.rec_lap_sel & (1u << i)) && g.rec_lap_data[i].valid) n++;
+        if (rec_lap_selected(i) && g.rec_lap_data[i].valid) n++;
     return n;
 }
 
@@ -1392,7 +1461,7 @@ static bool rec_build_fusion(void) {
     static pt_t avg[TRK_N];
     memset(avg, 0, sizeof(avg));
     for (int i = 0; i < g.rec_lap_n; i++) {
-        if (!(g.rec_lap_sel & (1u << i)) || !g.rec_lap_data[i].valid) continue;
+        if (!rec_lap_selected(i) || !g.rec_lap_data[i].valid) continue;
         for (int k = 0; k < TRK_N; k++) {
             avg[k].x += g.rec_lap_data[i].points[k].x;
             avg[k].y += g.rec_lap_data[i].points[k].y;
@@ -1548,14 +1617,14 @@ static void render_rec_lap_select(void) {
     static pt_t tmp[TRK_N];
     int first = -1;
     for (int i = 0; i < g.rec_lap_n; i++) {
-        if (g.rec_lap_sel & (1u << i)) { first = i; break; }
+        if (rec_lap_selected(i)) { first = i; break; }
     }
     if (first < 0 && g.rec_lap_n) first = 0;
     if (first >= 0) {
         for (int i = 0; i < TRK_N; i++) tmp[i] = rec_norm_point(g.rec_lap_data[first].points[i]);
         map_fit_points(&s_map, tmp, TRK_N, 0.2f);
         for (int l = 0; l < g.rec_lap_n; l++) {
-            if (!(g.rec_lap_sel & (1u << l))) continue;
+            if (!rec_lap_selected(l)) continue;
             for (int i = 0; i < TRK_N; i++) tmp[i] = rec_norm_point(g.rec_lap_data[l].points[i]);
             map_trace(&s_map, tmp, TRK_N, l == first ? PAL.curtrace : PAL.histtrace, 2);
         }
@@ -1569,7 +1638,7 @@ static void render_rec_lap_select(void) {
         bool cur = i == g.rec_sel_cursor;
         if (i < g.rec_lap_n) {
             bool valid = g.rec_lap_data[i].valid;
-            bool on = valid && (g.rec_lap_sel & (1u << i)) != 0;
+            bool on = valid && rec_lap_selected(i);
             uint16_t edge = !valid ? PAL.line2 : (cur ? PAL.white : PAL.line);
             uint16_t fill = !valid ? PAL.stage : (cur ? PAL.seltint : PAL.surface);
             gfx_pxbox(x, y, CW - x - 6, rh - 4, edge, 1, fill);
@@ -1912,7 +1981,7 @@ static void render_lap_select(void) {
     map_centerline(&s_map, PAL.centerline, 2);
     for (int i = 0; i < g.engine.nLaps; i++)
         map_trace(&s_map, g.engine.laps[i].trace, g.engine.laps[i].nTrace,
-                  g.lapChecked[i] ? PAL.cyan : PAL.histtrace, 2);
+                  (i < g.lapChecked_cap && g.lapChecked[i]) ? PAL.cyan : PAL.histtrace, 2);
     title_c("SELECT LAPS", 6);
     int start, end;
     windowed(g.engine.nLaps, g.sel, 5, &start, &end);
@@ -1924,7 +1993,8 @@ static void render_lap_select(void) {
         int ty = y + (ph - 11) / 2;
         bool cur = i == g.sel;
         gfx_pxbox(lx, y, lw, ph, cur ? PAL.white : PAL.line, 1, PAL.surface);
-        gfx_fill(lx + 8, ty + 1, 8, 8, g.lapChecked[i] ? PAL.green : PAL.checkboxoff);
+        gfx_fill(lx + 8, ty + 1, 8, 8,
+                 (i < g.lapChecked_cap && g.lapChecked[i]) ? PAL.green : PAL.checkboxoff);
         snprintf(b, sizeof b, "L%d", g.engine.laps[i].index);
         gfx_text(lx + 24, ty, b, PAL.dim, 1);
         u_fmt_time(b, sizeof b, g.engine.laps[i].time);
@@ -2113,7 +2183,7 @@ static void render_track_detail(void) {
         int v = vehicle_of(r->vehicle);
         if (v < 0 || v >= VEH_COUNT) continue;
         bool rev = (r->vehicle & VEH_REVERSE_FLAG) ? true : (t->reverse != 0);
-        for (int k = 0; k < r->lapCount && k < HISTORY_LAPS; k++) {
+        for (int k = 0; k < r->lapCount && r->lapTime; k++) {
             if (r->lapTime[k] <= 0) continue;
             if (best[v][rev ? 1 : 0] < 0 || r->lapTime[k] < best[v][rev ? 1 : 0])
                 best[v][rev ? 1 : 0] = r->lapTime[k];
@@ -2297,12 +2367,15 @@ static void render_history(void) {
     if (g.hist_sel < 0) g.hist_sel = 0;
     if (g.nlog && g.hist_sel >= g.nlog) g.hist_sel = g.nlog - 1;
     histrec_t *rec = g.nlog ? &g.log[g.nlog - 1 - g.hist_sel] : NULL;
+    static pt_t s_hist_sel_trace[TRACE_MAX];
+    int sel_nt = 0;
     if (rec) {
         s_map.track = find_track_by_name(rec->trackName);
-        map_fit_points(&s_map, rec->trace, rec->nTrace, 0.3f);
+        sel_nt = log_store_build_trace(rec->raw_slot, s_hist_sel_trace, TRACE_MAX);
+        map_fit_points(&s_map, s_hist_sel_trace, sel_nt, 0.3f);
     }
     map_begin(&s_map);
-    if (rec) hist_draw96(&s_map, rec->trace, rec->nTrace, PAL.purple);
+    if (rec && sel_nt > 0) hist_draw96(&s_map, s_hist_sel_trace, sel_nt, PAL.purple);
     gfx_text(lx, 2, "RACE LOG", PAL.cyan, 1);
     snprintf(b, sizeof b, "%d/%d", g.nlog, log_store_capacity());
     gfx_text_right(TOP_R, 2, b, PAL.dim, 0);
@@ -2346,53 +2419,11 @@ static void history_build_preview(int rec_idx, histrec_t *r) {
     for (int i = 0; i < 8; i++) s_hist_prev_n[i] = 0;
     if (!r) return;
     race_hdr_t h;
-    int slot = -1;
-    double best_diff = 1e30;
-    int fallback = -1;
-    double fallback_diff = 1e30;
-    race_hdr_t fallback_h = {0};
-    int name_fallback = -1;
-    double name_fallback_diff = 1e30;
-    race_hdr_t name_fallback_h = {0};
-    int raw_count = race_store_count();
-    for (int i = 0; i < raw_count; i++) {
-        race_hdr_t hh;
-        if (!race_store_info(i, &hh)) continue;
-        double diff = fabs((double)hh.duration_ms / 1000.0 - (double)r->duration);
-        ESP_LOGI("hist", "raw %d '%s' %dL %.1fs diff=%.1fs", i, hh.track_name,
-                 hh.lap_count, (double)hh.duration_ms / 1000.0, diff);
-        if (hh.lap_count == r->lapCount && diff < fallback_diff) {
-            fallback_diff = diff; fallback = i; fallback_h = hh;
-        }
-        if (strcmp(hh.track_name, r->trackName) == 0 && diff < name_fallback_diff) {
-            name_fallback_diff = diff; name_fallback = i; name_fallback_h = hh;
-        }
-        if (strcmp(hh.track_name, r->trackName) == 0 && hh.lap_count == r->lapCount) {
-            bool better = diff < best_diff - 0.01;
-            bool same_time_richer = fabs(diff - best_diff) <= 0.01 &&
-                                    (slot < 0 || hh.sample_count > h.sample_count);
-            if (better || same_time_richer) {
-                best_diff = diff; slot = i; h = hh;
-            }
-        }
-    }
-    if (slot < 0 && fallback >= 0 && fallback_diff <= 15.0) {
-        slot = fallback; best_diff = fallback_diff; h = fallback_h;
-        ESP_LOGW("hist", "using lap-count match for '%s'", r->trackName);
-    }
-    if (slot < 0 && name_fallback >= 0 && name_fallback_diff <= 30.0) {
-        slot = name_fallback; best_diff = name_fallback_diff; h = name_fallback_h;
-        ESP_LOGW("hist", "using track-name match for '%s' (%dL vs %dL)",
-                 r->trackName, h.lap_count, r->lapCount);
-    }
-    if (slot < 0) {
-        ESP_LOGW("hist", "no raw session for log '%s' %dL %.1fs (%d raw)",
-                 r->trackName, r->lapCount, (double)r->duration, raw_count);
-        return;
-    }
-    ESP_LOGI("hist", "preview raw slot=%d diff=%.2fs laps=%d", slot, best_diff, h.lap_count);
+    int slot = (r->raw_slot >= 0) ? r->raw_slot : log_store_raw_slot_for_index(rec_idx);
+    if (slot < 0 || !race_store_info(slot, &h)) return;
     int64_t l1cut = 0;
-    if (h.lap_count > 0 && h.lap_time[0] > 0.0f) {
+    race_lap_t lap1;
+    if (h.lap_count > 0 && race_store_get_lap(slot, 1, &lap1) && lap1.time > 0.0f) {
         int64_t last = -1;
         for (uint32_t i = 0; i < h.sample_count; i++) {
             race_sample_t sm;
@@ -2400,18 +2431,18 @@ static void history_build_preview(int rec_idx, histrec_t *r) {
             if (sm.lap == 1 && (sm.flags & 1)) last = sm.t_ms;
         }
         if (last >= 0) {
-            int64_t cut = last - (int64_t)(h.lap_time[0] * 1000.0f);
+            int64_t cut = last - (int64_t)(lap1.time * 1000.0f);
             if (cut > 0) l1cut = cut;
         }
     }
-    track_t *tr = (track_t *)malloc(sizeof(track_t));
+    track_t *tr = (track_t *)heap_caps_malloc(sizeof(track_t),
+                                              MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     bool have_tr = tr && tstore_load(h.track_slot, tr) && tr->geo;
     uint32_t cnt[8] = {0};
     for (uint32_t i = 0; i < h.sample_count; i++) {
         race_sample_t sm;
         if (!race_store_read_sample(slot, (int)i, &sm)) break;
-        if (sm.lap < 1 || sm.lap > 8 || sm.lap > h.lap_count ||
-            sm.lap > r->lapCount) continue;
+        if (sm.lap < 1 || sm.lap > 8 || sm.lap > h.lap_count) continue;
         if (!(sm.flags & 1)) continue;
         if (sm.lap == 1 && (int64_t)sm.t_ms < l1cut) continue;
         cnt[sm.lap - 1]++;
@@ -2420,8 +2451,7 @@ static void history_build_preview(int rec_idx, histrec_t *r) {
     for (uint32_t i = 0; i < h.sample_count; i++) {
         race_sample_t sm;
         if (!race_store_read_sample(slot, (int)i, &sm)) break;
-        if (sm.lap < 1 || sm.lap > 8 || sm.lap > h.lap_count ||
-            sm.lap > r->lapCount) continue;
+        if (sm.lap < 1 || sm.lap > 8 || sm.lap > h.lap_count) continue;
         if (!(sm.flags & 1)) continue;
         if (sm.lap == 1 && (int64_t)sm.t_ms < l1cut) continue;
         int li = sm.lap - 1;
@@ -2456,6 +2486,11 @@ static void render_history_detail(void) {
     char b[40];
     gfx_fill(0, 0, CW, CH, PAL.stage);
     histrec_t *r = (g.hist_rec >= 0 && g.hist_rec < g.nlog) ? &g.log[g.hist_rec] : NULL;
+    static pt_t s_hist_fb_trace[TRACE_MAX];
+    if (r && (!r->trace || r->nTrace <= 0)) {
+        int nt = log_store_build_trace(r->raw_slot, s_hist_fb_trace, TRACE_MAX);
+        if (nt > 0) { r->trace = s_hist_fb_trace; r->nTrace = nt; }
+    }
     const int mapw = CW * 55 / 100;
     const int rx = mapw + 10, rw = CW - rx - 8;
     map_init(&s_map, 0, 0, mapw, CH);
@@ -2526,9 +2561,10 @@ static void render_history_detail(void) {
         if (best) gfx_fill(rx, y, rw, ph, PAL.purple);
         else gfx_fill(rx, y, rw, ph, PAL.surface);
         if (cur) gfx_rect(rx, y, rw, ph, PAL.white);
-        bool shown = s_hist_prev_raw && (s_hist_mask & (1u << i)) != 0;
+        bool shown = s_hist_prev_raw && i < 8 && (s_hist_mask & (1u << i)) != 0;
+        uint16_t lc = (i < 8) ? lap_col[i] : PAL.dim;
         gfx_fill(rx + 5, ty + 1, 8, 8,
-                 s_hist_prev_raw ? (shown ? lap_col[i] : PAL.checkboxoff) : PAL.line);
+                 s_hist_prev_raw ? (shown ? lc : PAL.checkboxoff) : PAL.line);
         snprintf(b, sizeof b, "L%d", r->lapIndex[i]);
         gfx_text(rx + 19, ty, b, best ? PAL.white : PAL.dim, 1);
         u_fmt_time(b, sizeof b, r->lapTime[i]);
@@ -3665,9 +3701,11 @@ void screens_enter(scid_t id) {
         break;
     case SC_REC_LAP_SELECT:
         g.rec_sel_cursor = 0;
-        g.rec_lap_sel = 0;
-        for (int i = 0; i < g.rec_lap_n; i++)
-            if (g.rec_lap_data[i].valid) g.rec_lap_sel |= (1u << i);
+        if (rec_checked_reserve(g.rec_lap_n + 1)) {
+            for (int i = 0; i < g.rec_lap_checked_cap; i++) g.rec_lap_checked[i] = false;
+            for (int i = 0; i < g.rec_lap_n; i++)
+                if (g.rec_lap_data && g.rec_lap_data[i].valid) g.rec_lap_checked[i] = true;
+        }
         break;
     case SC_REC_PREVIEW:
         break;
@@ -3689,21 +3727,27 @@ void screens_enter(scid_t id) {
         s_race_exit_locked = false;
         if (g.engine_valid) {
             g.engine.logged = false;
-            if (g.engine.track) {
-                if (!race_store_begin(g.engine.track->store_slot,
-                                      g.engine.track->name,
-                                      id == SC_RACING ? 0 : 1,
-                                      &g.engine.track->id,
-                                      &g.engine.track->rev_id,
-                                      g.engine.track->revision))
-                    app_toast("RACE STORAGE FULL");
+            if (g.engine.track) track_img_prefetch(g.engine.track->store_slot);
+            if (g.engine.track && !race_begin_raw_current()) {
+                app_toast("RACE STORAGE FULL");
+                app_push_confirm("STORAGE FULL\nDELETE OLDEST LOG?", "DELETE", "CANCEL",
+                                 cb_race_del_oldest_yes, cb_race_del_oldest_no);
             }
         }
         break;
     case SC_LAP_SELECT:
         g.sel = 0;
-        for (int i = 0; i < MAX_LAPS; i++) g.lapChecked[i] = false;
-        for (int i = 0; i < g.engine.nLaps; i++) g.lapChecked[i] = true;
+        if (g.engine.nLaps > g.lapChecked_cap) {
+            bool *p = (bool *)heap_caps_calloc((size_t)g.engine.nLaps, sizeof(bool),
+                                               MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (p) {
+                free(g.lapChecked);
+                g.lapChecked = p;
+                g.lapChecked_cap = g.engine.nLaps;
+            }
+        }
+        for (int i = 0; i < g.lapChecked_cap; i++) g.lapChecked[i] = false;
+        for (int i = 0; i < g.engine.nLaps && i < g.lapChecked_cap; i++) g.lapChecked[i] = true;
         break;
     case SC_SECTION_MARKING:
         g.sec_n = 0; g.sec_prev = 0; g.sec_pos = 0.03f; g.sec_cand = NAN; g.sec_done = false;
@@ -3754,7 +3798,8 @@ void screens_enter(scid_t id) {
     case SC_BTN_DEBUG: break;
     case SC_FLASH: break;
     case SC_COVER_TEST: cover_test_capture(); break;
-    case SC_COLOR_TUNE: g.sel = 0; s_color_edit = false; break;
+    case SC_COLOR_TUNE: g.sel = 0; s_color_edit = false;
+        s_color_old_black = g.media_black_pct; s_color_old_near = g.media_near_black; break;
     case SC_HISTORY: break;
     case SC_HISTORY_DETAIL:
         g.sel = 0;
@@ -4073,6 +4118,14 @@ void screens_update(float dt) {
                  * when Settings volume is muted. */
                 buzzer_play_id_force(SND_LAP);
             }
+            if (race_store_stream_full() && race_store_active()) {
+                app_toast("STORAGE FULL - RECORDING STOPPED");
+                race_store_end(e);   /* save recorded part; pending if pool full */
+                app_reload_logs();
+                if (race_store_has_pending())
+                    app_push_confirm("STORAGE FULL\nDELETE OLDEST LOG?", "DELETE", "CANCEL",
+                                     cb_race_pending_del_yes, cb_race_pending_del_no);
+            }
         }
         break;
     case SC_LAP_SELECT:
@@ -4110,46 +4163,8 @@ void screens_update(float dt) {
 
 /* ---------- callbacks used by confirm modals ---------- */
 static void rec_make_log(void) {
-    int nsel = rec_selected_count();
-    if (!nsel || !g.log) return;
-    if (g.nlog >= HISTORY_RECORDS) {
-        memmove(&g.log[0], &g.log[1], sizeof(histrec_t) * (HISTORY_RECORDS - 1));
-        g.nlog = HISTORY_RECORDS - 1;
-    }
-    histrec_t *r = &g.log[g.nlog++];
-    memset(r, 0, sizeof(*r));
-    snprintf(r->trackName, sizeof(r->trackName), "%s", g.sessionTrack.name);
-    strcpy(r->date, "NEW");
-    r->mode = 0;
-    r->vehicle = (g.sessionVehicle & 0x0F) |
-                 (g.sessionTrack.reverse ? VEH_REVERSE_FLAG : 0);
-    r->nsec = g.sessionTrack.nsec;
-    for (int i = 0; i < r->nsec; i++) r->sections[i] = g.sessionTrack.sections[i];
-    float total = 0;
-    int best_lap = -1;
-    float best_time = 0;
-    for (int i = 0; i < g.rec_lap_n && r->lapCount < HISTORY_LAPS; i++) {
-        if (!(g.rec_lap_sel & (1u << i)) || !g.rec_lap_data[i].valid) continue;
-        int k = r->lapCount++;
-        r->lapTime[k] = g.rec_lap_data[i].time;
-        r->lapIndex[k] = i + 1;
-        total += g.rec_lap_data[i].time;
-        if (best_lap < 0 || g.rec_lap_data[i].time < best_time) {
-            best_lap = i; best_time = g.rec_lap_data[i].time;
-        }
-    }
-    r->duration = total;
-    if (best_lap >= 0) {
-        r->hasBest = true;
-        r->bestTime = best_time;
-        r->bestIndex = best_lap + 1;
-        for (int j = 0; j < TRACE_MAX; j++) {
-            int src = j * TRK_N / TRACE_MAX;
-            r->trace[j] = rec_norm_point(g.rec_lap_data[best_lap].points[src]);
-        }
-        r->nTrace = TRACE_MAX;
-    }
-    if (!log_store_save(r)) app_toast("LOG FLASH FULL");
+    /* Raw session already saved by race_store_end_newtrack; refresh derived logs. */
+    app_reload_logs();
 }
 
 static void cb_build_fused_track(void) {
@@ -4208,6 +4223,28 @@ static void cb_racing_yes(void) { app_go(SC_LAP_SELECT, 1); }
 static void cb_racing_no(void) { app_back(); }
 static void cb_save_race_log_yes(void) { open_vehicle_select(VEH_AFTER_SAVE_LOG); }
 static void cb_save_race_log_no(void) { g.engine.logged = true; app_go(SC_RACE_MENU, 1); }
+
+static bool race_begin_raw_current(void) {
+    if (!g.engine_valid || !g.engine.track) return false;
+    return race_store_begin(g.engine.track->store_slot, g.engine.track->name,
+                            g.cur == SC_RACING ? 0 : 1,
+                            &g.engine.track->id, &g.engine.track->rev_id,
+                            g.engine.track->revision);
+}
+static void cb_race_del_oldest_yes(void) {
+    if (race_store_delete_oldest()) app_reload_logs();
+    if (race_begin_raw_current()) app_toast("STORAGE READY");
+    else app_toast("STORAGE FULL");
+}
+static void cb_race_del_oldest_no(void) { app_toast("RECORDING WITHOUT RAW LOG"); }
+static void cb_race_pending_del_yes(void) {
+    if (race_store_delete_oldest()) {
+        app_reload_logs();
+        if (race_store_recover_pending()) { app_reload_logs(); app_toast("LOG SAVED"); return; }
+    }
+    app_toast("STORAGE STILL FULL");
+}
+static void cb_race_pending_del_no(void) { app_toast("SAVED PARTIAL LOG"); }
 
 static void race_finish_prompt(void) {
     engine_t *e = &g.engine;
@@ -4827,14 +4864,20 @@ void screens_handle(const event_t *ev) {
                 }
                 g.rec_state = 0;
                 if (g.rec_raw_slot >= 0) {
-                    float times[RACE_LAPS] = {0};
-                    int n = g.rec_lap_n > RACE_LAPS ? RACE_LAPS : g.rec_lap_n;
+                    int n = g.rec_lap_n;
+                    float *times = n > 0 ? (float *)heap_caps_calloc((size_t)n, sizeof(float),
+                                                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) : NULL;
                     float total = 0;
-                    for (int i = 0; i < n; i++) {
-                        times[i] = g.rec_lap_data[i].time;
-                        total += times[i];
+                    if (times) {
+                        for (int i = 0; i < n; i++) {
+                            times[i] = g.rec_lap_data[i].time;
+                            total += times[i];
+                        }
                     }
-                    race_store_end_newtrack(n, times, total);
+                    race_store_set_active_vehicle((g.sessionVehicle & 0x0F) |
+                        (g.sessionTrack.reverse ? VEH_REVERSE_FLAG : 0));
+                    race_store_end_newtrack(times ? n : 0, times, total);
+                    free(times);
                 }
                 app_toast("SELECT LAPS TO BUILD");
                 app_go(SC_REC_LAP_SELECT, 1);
@@ -4859,16 +4902,19 @@ void screens_handle(const event_t *ev) {
     case SC_LAP_SELECT: {
         if (d && e->nLaps) { g.sel = (g.sel + d + e->nLaps) % e->nLaps; return; }
         if (ev->type != EV_PRESS && ev->type != EV_DOUBLE) return;
-        if (ev->type == EV_PRESS && ev->button == BTN_PUSH && e->nLaps) { g.lapChecked[g.sel] = !g.lapChecked[g.sel]; }
+        if (ev->type == EV_PRESS && ev->button == BTN_PUSH && e->nLaps &&
+            g.sel >= 0 && g.sel < g.lapChecked_cap) {
+            g.lapChecked[g.sel] = !g.lapChecked[g.sel];
+        }
         else if (ev->type == EV_DOUBLE && ev->button == BTN_PUSH) {   /* 2x push = confirm */
-            int nsel = 0; for (int i = 0; i < e->nLaps; i++) if (g.lapChecked[i]) nsel++;
+            int nsel = 0; for (int i = 0; i < e->nLaps && i < g.lapChecked_cap; i++) if (g.lapChecked[i]) nsel++;
             if (nsel < 2) { app_toast("PICK AT LEAST 2 LAPS"); return; }
             /* average selected traces -> sessionTrack */
             const int M = 120;
             pt_t acc[120]; memset(acc, 0, sizeof(acc));
             int used = 0;
             for (int li = 0; li < e->nLaps; li++) {
-                if (!g.lapChecked[li]) continue;
+                if (li >= g.lapChecked_cap || !g.lapChecked[li]) continue;
                 lap_t *lap = &e->laps[li];
                 if (lap->nTrace < 4) continue;
                 used++;
@@ -4973,12 +5019,15 @@ void screens_handle(const event_t *ev) {
             if (slot >= 0) stored = tstore_save(slot, t);
             t->store_slot = stored ? slot : -1;
             if (stored) track_img_clear(slot);
-            if (g.ntracks < MAX_TRACKS) g.tracks[g.ntracks++] = *t;
+            if (app_tracks_reserve(g.ntracks + 1)) g.tracks[g.ntracks++] = *t;
             app_sort_tracks();
+            if (g.ntracks >= g.tracks_cap) app_tracks_reserve(g.ntracks + 1);
             if (g.rec_raw_slot >= 0) {
                 if (stored) {
                     race_store_bind_track(g.rec_raw_slot, slot, t->name,
                                           &t->id, &t->rev_id, t->revision);
+                    race_store_set_vehicle_slot(g.rec_raw_slot,
+                        (g.sessionVehicle & 0x0F) | (t->reverse ? VEH_REVERSE_FLAG : 0));
                 } else {
                     race_store_delete(g.rec_raw_slot);
                 }
@@ -5010,7 +5059,7 @@ void screens_handle(const event_t *ev) {
                     app_toast("NO FIX - LAP NOT SELECTABLE");
                     return;
                 }
-                g.rec_lap_sel ^= (1u << g.rec_sel_cursor);
+                rec_lap_toggle(g.rec_sel_cursor);
             } else {
                 if (rec_selected_count() == 0) { app_toast("SELECT AT LEAST 1 LAP"); return; }
                 app_push_confirm("BUILD TRACK FROM SELECTED LAPS?", "BUILD", "CANCEL",
@@ -5054,7 +5103,15 @@ void screens_handle(const event_t *ev) {
 
     case SC_TRACK_START: {
         if (ev->type == EV_PRESS && ev->button == BTN_BACK) {
-            if (s_start_edit) { s_start_edit = false; app_toast("FIELD SET"); return; }
+            if (s_start_edit) {
+                s_start_edit = false;
+                if (s_edit_field == 0) g.start_f = s_edit_old_f;
+                else if (s_edit_field == 1) s_edit_width = s_edit_old_width;
+                else if (s_edit_field == 2) s_edit_offset = s_edit_old_offset;
+                else if (s_edit_field == 3) s_edit_reverse = s_edit_old_reverse;
+                app_toast("EDIT CANCELLED");
+                return;
+            }
             app_back();
             return;
         }
@@ -5096,6 +5153,10 @@ void screens_handle(const event_t *ev) {
         if (ev->button != BTN_PUSH && ev->button != BTN_OK) return;
         if (s_edit_field != 4) {
             s_start_edit = true;
+            s_edit_old_f = g.start_f;
+            s_edit_old_width = s_edit_width;
+            s_edit_old_offset = s_edit_offset;
+            s_edit_old_reverse = s_edit_reverse;
             app_toast("ROTATE ADJUST");
             return;
         }
@@ -5210,8 +5271,10 @@ void screens_handle(const event_t *ev) {
             }
             if (ev->type == EV_PRESS && ev->button == BTN_BACK) {
                 s_color_edit = false;
-                app_save_settings();
-                app_back();
+                g.media_black_pct = s_color_old_black;
+                g.media_near_black = s_color_old_near;
+                btmap_set_color_tuning(g.media_near_black, g.media_black_pct);
+                app_toast("EDIT CANCELLED");
                 return;
             }
         }
@@ -5476,7 +5539,7 @@ void screens_chrome(void) {
         for (int i = 0; i < LED_COUNT; i++) g.leds[i] = e->leds[i];
         break;
     }
-    case SC_LAP_SELECT: { int n = 0; for (int i = 0; i < g.engine.nLaps; i++) if (g.lapChecked[i]) n++; snprintf(g.status, sizeof g.status, i18n_is_zh() ? "选择圈 - 已选 %d" : "SELECT LAPS - %d PICKED", n); break; }
+    case SC_LAP_SELECT: { int n = 0; for (int i = 0; i < g.engine.nLaps && i < g.lapChecked_cap; i++) if (g.lapChecked[i]) n++; snprintf(g.status, sizeof g.status, i18n_is_zh() ? "选择圈 - 已选 %d" : "SELECT LAPS - %d PICKED", n); break; }
     case SC_SECTION_MARKING: snprintf(g.status, sizeof g.status, "SECTION %d - %d%%", g.sec_n + 1, (int)(g.sec_pos * 100)); break;
     case SC_VEHICLE_SELECT: snprintf(g.status, sizeof g.status, i18n_is_zh() ? "车辆 - %s" : "VEHICLE - %s", VEH_NAMES[g.sel]); break;
     case SC_TRACK_NAMING: snprintf(g.status, sizeof g.status, i18n_is_zh() ? "命名赛道" : "NAME TRACK"); break;

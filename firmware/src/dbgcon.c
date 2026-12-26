@@ -28,6 +28,11 @@ typedef int dbgcon_unused_t;
 #include "config.h"
 #include "sim.h"
 #include "log_store.h"
+#include "storage_layout.h"
+#include "staging.h"
+#include "perf_store.h"
+#include "tstore.h"
+#include "esp_partition.h"
 #include "extflash.h"
 #include "buzzer.h"
 #include "mic.h"
@@ -39,6 +44,7 @@ typedef int dbgcon_unused_t;
 #include "freertos/task.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
 #include <string.h>
 #include <math.h>
 
@@ -369,6 +375,200 @@ static void cmd_heap(void) {
            g.row_n, g.row_cap, g.row_view_n, g.row_view_n2);
 }
 
+static void cmd_storinfo(void) {
+    uint32_t ptotal = 0, pused = 0;
+#if 0
+#endif
+    const esp_partition_t *pa = esp_partition_find_first(ESP_PARTITION_TYPE_APP,
+                                                         ESP_PARTITION_SUBTYPE_APP_FACTORY, NULL);
+    const esp_partition_t *ps = esp_partition_find_first(ESP_PARTITION_TYPE_DATA,
+                                                         ESP_PARTITION_SUBTYPE_ANY, PART_STORAGE_NAME);
+    const esp_partition_t *pg = esp_partition_find_first(ESP_PARTITION_TYPE_DATA,
+                                                         ESP_PARTITION_SUBTYPE_ANY, PART_STAGING_NAME);
+    printf("STORINFO layout=%d ext=%uMB moto=%uMB part_app=%uK storage=%uK staging=%uK\n",
+           storage_layout_ready() ? 1 : 0,
+           (unsigned)(storage_layout_ext_size() / (1024u * 1024u)),
+           (unsigned)(storage_layout_moto_bytes() / (1024u * 1024u)),
+           (unsigned)((pa ? pa->size : 0) / 1024u),
+           (unsigned)((ps ? ps->size : 0) / 1024u),
+           (unsigned)((pg ? pg->size : 0) / 1024u));
+    stg_meta_t *mp = (stg_meta_t *)heap_caps_malloc(sizeof(stg_meta_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (mp && staging_get_meta(mp))
+        printf("  staging: state=%u pool=%u data=%u ext_off=0x%06X ext_bytes=%u ext_blocks=%u cap=%u\n",
+               (unsigned)mp->state, (unsigned)mp->pool, (unsigned)mp->data_bytes,
+               (unsigned)mp->ext_off, (unsigned)mp->ext_bytes, (unsigned)mp->ext_blocks,
+               (unsigned)mp->capacity);
+    if (pg && mp) {
+        esp_partition_read(pg, 0, mp, sizeof(*mp));
+        uint32_t am = mp->magic, ah = mp->hash;
+        uint16_t av = mp->ver, ast = mp->state;
+        uint32_t aseq = mp->seq;
+        esp_partition_read(pg, 0x1000, mp, sizeof(*mp));
+        printf("  stg raw A: magic=%08x ver=%u state=%u seq=%u hash=%08x | B: magic=%08x ver=%u state=%u seq=%u hash=%08x\n",
+               (unsigned)am, (unsigned)av, (unsigned)ast, (unsigned)aseq, (unsigned)ah,
+               (unsigned)mp->magic, (unsigned)mp->ver, (unsigned)mp->state, (unsigned)mp->seq, (unsigned)mp->hash);
+    }
+    free(mp);
+    printf("  tracks: %d/%d (%s) img_slots=%d\n", tstore_count(), tstore_capacity(),
+           tstore_using_ext() ? "ext" : "int", (int)EXT_IMG_SLOTS);
+    printf("  race: count=%d used=%uKB free=%uKB pending=%d stream_full=%d\n",
+           race_store_count(), (unsigned)(race_store_used_bytes() / 1024u),
+           (unsigned)(race_store_free_bytes() / 1024u),
+           race_store_has_pending() ? 1 : 0, race_store_stream_full() ? 1 : 0);
+    printf("  row: count=%d used=%uKB free=%uKB pending=%d stream_full=%d\n",
+           row_store_count(), (unsigned)(row_store_used_bytes() / 1024u),
+           (unsigned)(row_store_free_bytes() / 1024u),
+           row_store_has_pending() ? 1 : 0, row_store_stream_full() ? 1 : 0);
+    printf("  perf: count=%d/%d logs=%d\n", perf_store_count(), (int)EXT_PERF_SLOTS,
+           log_store_count());
+}
+
+static void cmd_rawwalk(void) {
+    typedef struct { uint32_t magic; uint16_t ver,res; uint32_t count,used_blocks,active_off,active_blocks,active_bytes,active_samples,hash; } rsb_t;
+    typedef struct { uint32_t magic; uint16_t ver, valid; uint32_t id; uint16_t track_slot; uint8_t mode, sample_size; char track_name[12]; char date[20]; uint32_t start_epoch, duration_ms, sample_count; uint16_t rate, r0; uint32_t lap_count, lap_off, lap_bytes, samples_off, span, end_epoch; uint8_t st,flags,veh,rev; uint32_t rv,rw; } rh_t;
+    typedef struct { uint32_t off, span, start_epoch, crc; } rdir_t;
+    rsb_t sb;
+    if (!ext_flash_read(EXT_RAW_BASE, &sb, sizeof(sb))) { printf("rawwalk: read sb failed\n"); return; }
+    printf("RAW SB magic=%08x ver=%u count=%u used_blocks=%u active_off=0x%06X ablocks=%u abytes=%u asamples=%u\n",
+           (unsigned)sb.magic, sb.ver, (unsigned)sb.count, (unsigned)sb.used_blocks,
+           (unsigned)sb.active_off, (unsigned)sb.active_blocks,
+           (unsigned)sb.active_bytes, (unsigned)sb.active_samples);
+    int n = (int)sb.count;
+    if (n > 16) n = 16;
+    for (int i = 0; i < n; i++) {
+        rdir_t e;
+        if (!ext_flash_read(EXT_RAW_INDEX_OFF + (uint32_t)i * sizeof(e), &e, sizeof(e))) continue;
+        rh_t h;
+        bool hok = ext_flash_read(e.off, &h, sizeof(h));
+        printf("  idx[%d] off=0x%06X span=%u epoch=%u crc=%08x | hdr=%d magic=%08x ver=%u valid=%u name='%.12s' samples=%u laps=%u span=%u lap_off=0x%X lap_bytes=%u\n",
+               i, (unsigned)e.off, (unsigned)e.span, (unsigned)e.start_epoch, (unsigned)e.crc,
+               hok ? 1 : 0, (unsigned)h.magic, h.ver, h.valid, h.track_name,
+               (unsigned)h.sample_count, (unsigned)h.lap_count,
+               (unsigned)h.span, (unsigned)h.lap_off, (unsigned)h.lap_bytes);
+    }
+    if (sb.active_off) {
+        rh_t h;
+        bool hok = ext_flash_read(sb.active_off, &h, sizeof(h));
+        printf("  active hdr=%d valid=%u samples=%u laps=%u name='%.12s'\n",
+               hok ? 1 : 0, h.valid, (unsigned)h.sample_count,
+               (unsigned)h.lap_count, h.track_name);
+    }
+}
+
+static void cmd_genrace(int laps, int per_lap) {
+    if (laps < 1) laps = 1;
+    if (laps > 1000) laps = 1000;
+    if (per_lap < 1) per_lap = 6;
+    if (per_lap > 50) per_lap = 50;
+    if (!race_store_begin(0, "GEN", 1, NULL, NULL, 0)) {
+        printf("genrace: begin failed (full?)\n");
+        return;
+    }
+    float *times = (float *)calloc((size_t)laps, sizeof(float));
+    uint64_t t_us = 1000000000ULL;
+    uint32_t seq = 1;
+    for (int l = 1; l <= laps; l++) {
+        float lt = 0;
+        for (int k = 0; k < per_lap; k++) {
+            t_us += 100000ULL;
+            race_store_sample(31.2 + l * 0.0001 + k * 0.00001, 121.4 + k * 0.00001,
+                              40.0f + l, l, true, seq++, t_us, 1.5f, 10, 2);
+            lt += 0.1f;
+        }
+        if (times) times[l - 1] = lt;
+    }
+    race_store_end_newtrack(laps, times, (float)laps * (float)per_lap * 0.1f);
+    free(times);
+    app_reload_logs();
+    printf("genrace: laps=%d per=%d race_count=%d logs=%d pending=%d\n",
+           laps, per_lap, race_store_count(), g.nlog, race_store_has_pending() ? 1 : 0);
+}
+
+static void cmd_genlogs(int count, int laps) {
+    if (count < 1) count = 1;
+    if (count > 600) count = 600;
+    if (laps < 1) laps = 1;
+    if (laps > 64) laps = 64;
+    int made = 0;
+    for (int n = 0; n < count; n++) {
+        if (!race_store_begin(0, "BULK", 1, NULL, NULL, 0)) break;
+        float times[64];
+        uint64_t t_us = 1000000000ULL;
+        uint32_t seq = 1;
+        for (int l = 1; l <= laps; l++) {
+            times[l - 1] = 9.5f + (float)((n + l) % 7) * 0.01f;
+            for (int k = 0; k < 2; k++) {
+                t_us += 100000ULL;
+                race_store_sample(31.2, 121.4, 30.0f, l, true, seq++, t_us, 1.2f, 9, 2);
+            }
+        }
+        race_store_end_newtrack(laps, times, (float)laps * 9.5f);
+        made++;
+    }
+    app_reload_logs();
+    printf("genlogs: made=%d race_count=%d logs=%d pending=%d free=%uKB\n",
+           made, race_store_count(), g.nlog, race_store_has_pending() ? 1 : 0,
+           (unsigned)(race_store_free_bytes() / 1024u));
+}
+
+static void cmd_genrow(int count, int samples) {
+    if (count < 1) count = 1;
+    if (count > 500) count = 500;
+    if (samples < 1) samples = 3;
+    if (samples > 4000) samples = 4000;
+    int made = 0;
+    for (int n = 0; n < count; n++) {
+        char name[32];
+        snprintf(name, sizeof name, "GEN%03d", n);
+        if (!row_store_begin(name, (uint32_t)(1700000000u + n), true)) break;
+        for (int k = 0; k < samples; k++)
+            row_store_sample((uint32_t)(k * 100), 31.2 + k * 0.00001, 121.4,
+                             2.5f, 24, 50, true);
+        if (!row_store_end((float)samples * 0.25f, 24.0f, 26.0f, 2.5f, 3.0f,
+                           (uint32_t)(samples * 100)))
+            break;
+        made++;
+    }
+    g.row_rec_n = row_store_count();
+    printf("genrow: made=%d count=%d pending=%d free=%uKB\n", made,
+           row_store_count(), row_store_has_pending() ? 1 : 0,
+           (unsigned)(row_store_free_bytes() / 1024u));
+}
+
+static void cmd_racedrop(int samples) {
+    if (!race_store_begin(0, "DROP", 1, NULL, NULL, 0)) {
+        printf("racedrop: begin failed\n");
+        return;
+    }
+    uint64_t t_us = 1000000000ULL;
+    for (int k = 0; k < samples; k++) {
+        t_us += 100000ULL;
+        race_store_sample(31.2, 121.4 + k * 0.00001, 30.0f, 1 + k / 10,
+                          true, (uint32_t)(k + 1), t_us, 1.2f, 9, 2);
+    }
+    staging_flush();
+    printf("racedrop: staged %d samples, restarting without end...\n", samples);
+    vTaskDelay(pdMS_TO_TICKS(100));
+    esp_restart();
+}
+
+static void cmd_rowdrop(int samples) {
+    if (!row_store_begin("RDROP", 1700000000u, true)) {
+        printf("rowdrop: begin failed\n");
+        return;
+    }
+    for (int k = 0; k < samples; k++)
+        row_store_sample((uint32_t)(k * 100), 31.2, 121.4 + k * 0.00001,
+                         2.5f, 24, 50, true);
+    staging_flush();
+    printf("rowdrop: staged %d samples, restarting without end...\n", samples);
+    vTaskDelay(pdMS_TO_TICKS(100));
+    esp_restart();
+}
+
+static void cb_dbg_confirm_yes(void) { app_toast("CONFIRM YES"); }
+static void cb_dbg_confirm_no(void) { app_toast("CONFIRM NO"); }
+
 static void cmd_sys(void) {
     printf("SYS uptime=%.1fs reset_reason=%d screen=%d panel=%d overlay=%d sel=%d toast='%s'\n",
            (double)esp_timer_get_time() / 1e6, (int)esp_reset_reason(),
@@ -547,21 +747,11 @@ static void dispatch(char *cmd) {
         return;
     }
     if (!strcmp(cmd, "logbench")) {
-        /* real use case: how long does saving a full race-log record take? */
-        histrec_t rec;
-        memset(&rec, 0, sizeof(rec));
-        snprintf(rec.trackName, sizeof(rec.trackName), "BENCH");
-        snprintf(rec.date, sizeof(rec.date), "2026-01-01 00:00");
-        rec.mode = 1; rec.duration = 191.0f; rec.lapCount = HISTORY_LAPS;
-        for (int i = 0; i < HISTORY_LAPS; i++) { rec.lapTime[i] = 9.5f + i * 0.01f; rec.lapIndex[i] = i; }
-        rec.bestTime = rec.lapTime[2]; rec.bestIndex = 2; rec.hasBest = true;
-        rec.nsec = MAX_SECTIONS; rec.nTrace = TRACE_MAX;
         int64_t t0 = esp_timer_get_time();
-        bool ok = log_store_save(&rec);
+        int n = log_store_count();
         int64_t t1 = esp_timer_get_time();
-        printf("LOGBENCH save=%d in %lld us  (histrec=%d B, slot=%d B, laps=%d)\n",
-               ok, (long long)(t1 - t0), (int)sizeof(histrec_t),
-               log_store_slot_size(), HISTORY_LAPS);
+        printf("LOGBENCH derived logs=%d in %lld us (raw=%d)\n",
+               n, (long long)(t1 - t0), race_store_count());
         return;
     }
     if (!strcmp(cmd, "sdtest")) {
@@ -739,6 +929,99 @@ static void dispatch(char *cmd) {
         printf("logdel %d -> %d\n", idx, log_store_delete(idx));
         return;
     }
+    if (!strcmp(cmd, "heapcheck")) {
+        bool ok = heap_caps_check_integrity_all(true);
+        printf("heapcheck ok=%d int_free=%u psram_free=%u\n", ok ? 1 : 0,
+               (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+               (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+        return;
+    }
+    if (!strcmp(cmd, "deloldest")) {
+        char *a = strtok(NULL, " \t");
+        bool ok = false;
+        if (a && !strcmp(a, "row")) ok = row_store_delete_oldest();
+        else ok = race_store_delete_oldest();
+        if (!strcmp(a ? a : "race", "row")) g.row_rec_n = row_store_count();
+        else app_reload_logs();
+        printf("deloldest %s -> %d\n", a ? a : "race", ok ? 1 : 0);
+        return;
+    }
+    if (!strcmp(cmd, "recoverpending")) {
+        char *a = strtok(NULL, " \t");
+        bool ok;
+        if (a && !strcmp(a, "row")) {
+            ok = row_store_recover_pending();
+            g.row_rec_n = row_store_count();
+        } else {
+            ok = race_store_recover_pending();
+            app_reload_logs();
+        }
+        printf("recoverpending %s -> %d pending=%d\n", a ? a : "race", ok ? 1 : 0,
+               !strcmp(a ? a : "race", "row") ? (row_store_has_pending() ? 1 : 0)
+                                                : (race_store_has_pending() ? 1 : 0));
+        return;
+    }
+    if (!strcmp(cmd, "confirmtest")) {
+        app_push_confirm("TEST CONFIRM\nPUSH OK BACK NO", "YES", "NO",
+                         cb_dbg_confirm_yes, cb_dbg_confirm_no);
+        printf("confirmtest pushed\n");
+        return;
+    }
+    if (!strcmp(cmd, "storinfo")) { cmd_storinfo(); return; }
+    if (!strcmp(cmd, "rawwalk")) { cmd_rawwalk(); return; }
+    if (!strcmp(cmd, "storwipe")) {
+        staging_clear();
+        storage_layout_format_all();
+        printf("storwipe: invalidated external layout + staging, restarting...\n");
+        vTaskDelay(pdMS_TO_TICKS(100));
+        esp_restart();
+        return;
+    }
+    if (!strcmp(cmd, "chunklimit")) {
+        char *a = strtok(NULL, " \t");
+        char *b = strtok(NULL, " \t");
+        uint32_t v = b ? (uint32_t)strtoul(b, NULL, 0) : 0;
+        if (a && !strcmp(a, "race")) race_store_set_test_chunk_limit(v);
+        else if (a && !strcmp(a, "row")) row_store_set_test_chunk_limit(v);
+        else { printf("usage: chunklimit <race|row> <bytes>\n"); return; }
+        printf("chunklimit %s %u\n", a, (unsigned)v);
+        return;
+    }
+    if (!strcmp(cmd, "poollimit")) {
+        char *a = strtok(NULL, " \t");
+        char *b = strtok(NULL, " \t");
+        uint32_t v = b ? (uint32_t)strtoul(b, NULL, 0) : 0;
+        if (a && !strcmp(a, "race")) race_store_set_test_pool_limit(v);
+        else if (a && !strcmp(a, "row")) row_store_set_test_pool_limit(v);
+        else { printf("usage: poollimit <race|row> <bytes>\n"); return; }
+        printf("poollimit %s %u\n", a, (unsigned)v);
+        return;
+    }
+    if (!strcmp(cmd, "genrace")) {
+        char *a = strtok(NULL, " \t"); char *b = strtok(NULL, " \t");
+        cmd_genrace(a ? atoi(a) : 20, b ? atoi(b) : 6);
+        return;
+    }
+    if (!strcmp(cmd, "genlogs")) {
+        char *a = strtok(NULL, " \t"); char *b = strtok(NULL, " \t");
+        cmd_genlogs(a ? atoi(a) : 10, b ? atoi(b) : 1);
+        return;
+    }
+    if (!strcmp(cmd, "genrowrec")) {
+        char *a = strtok(NULL, " \t"); char *b = strtok(NULL, " \t");
+        cmd_genrow(a ? atoi(a) : 5, b ? atoi(b) : 3);
+        return;
+    }
+    if (!strcmp(cmd, "racedrop")) {
+        char *a = strtok(NULL, " \t");
+        cmd_racedrop(a ? atoi(a) : 400);
+        return;
+    }
+    if (!strcmp(cmd, "rowdrop")) {
+        char *a = strtok(NULL, " \t");
+        cmd_rowdrop(a ? atoi(a) : 200);
+        return;
+    }
     if (!strcmp(cmd, "theme")) {
         char *a = strtok(NULL, " \t");
         g.theme_light = (a && atoi(a)) ? 1 : 0;
@@ -754,11 +1037,16 @@ static void dispatch(char *cmd) {
     if (!strcmp(cmd, "sys")) { cmd_sys(); return; }
     if (!strcmp(cmd, "imu")) { cmd_imu(); return; }
     if (!strcmp(cmd, "perfake")) {
-        if (!g.perf_records) { printf("no perf record buffer\n"); return; }
         char *a = strtok(NULL, " \t");
         int n = a ? atoi(a) : 2;
         if (n < 1) n = 1;
-        if (n > PERF_REC_MAX) n = PERF_REC_MAX;
+        if (n > 64) n = 64;
+        perf_record_t *buf = (perf_record_t *)heap_caps_malloc(
+            sizeof(perf_record_t) * (size_t)n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!buf) { printf("oom\n"); return; }
+        free(g.perf_records);
+        g.perf_records = buf;
+        g.perf_rec_cap = n;
         for (int i = 0; i < n; i++) {
             perf_record_t *r = &g.perf_records[i];
             memset(r, 0, sizeof(*r));
@@ -771,6 +1059,28 @@ static void dispatch(char *cmd) {
         }
         g.perf_rec_n = n;   /* RAM only (no NVS save) for bench UI tests */
         printf("perfake n=%d (RAM only)\n", n);
+        return;
+    }
+    if (!strcmp(cmd, "perfadd")) {
+        char *a = strtok(NULL, " \t");
+        int n = a ? atoi(a) : 20;
+        if (n < 1) n = 1;
+        if (n > 1500) n = 1500;
+        perf_sample_t smp[8];
+        memset(smp, 0, sizeof(smp));
+        for (int i = 0; i < 8; i++) {
+            smp[i].t_ms = (uint16_t)(i * 125);
+            smp[i].speed10 = (int16_t)(i * 125);
+            smp[i].g100 = 120;
+        }
+        int ok = 0;
+        for (int i = 0; i < n; i++) {
+            int before = g.perf_rec_n;
+            app_perf_record_add(1, 0, 5, 1.0f + (float)(i % 5) * 0.1f,
+                                20.0f + (float)i, smp, 8);
+            if (g.perf_rec_n > before || g.perf_rec_n == i + 1) ok++;
+        }
+        printf("perfadd n=%d count=%d store=%d\n", n, g.perf_rec_n, perf_store_count());
         return;
     }
     if (!strcmp(cmd, "simrow")) {

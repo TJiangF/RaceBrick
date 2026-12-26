@@ -1,258 +1,266 @@
 #include "log_store.h"
-#include "extflash.h"
-#include <stddef.h>
+#include "race_store.h"
+#include "tstore.h"
+#include "storage_layout.h"
+#include "esp_heap_caps.h"
+#include "esp_log.h"
 #include <string.h>
 #include <stdio.h>
-#include "esp_log.h"
-#include "freertos/FreeRTOS.h"
-#include "freertos/semphr.h"
+#include <time.h>
 
-#define LOG_MAGIC 0x524C4F47u  /* 'RLOG' */
-#define LOG_VER   2            /* v2 = HISTORY_LAPS laps per record */
-#define LOG_LAPS_V1 16         /* v1 records on flash were written with 16 */
 static const char *TAG = "logstore";
-static int s_count = -1;
-static SemaphoreHandle_t s_lock;
 
-typedef struct {
-    uint32_t magic;
-    uint16_t ver;
-    uint16_t reserved;
-    uint32_t hash;
-    histrec_t rec;
-} log_rec_t;
-
-/* v1 layout, kept so records written before the lap-count bump stay readable. */
-typedef struct {
-    char  trackName[12];
-    char  date[20];
-    int   mode;
-    float duration;
-    int   lapCount;
-    float lapTime[LOG_LAPS_V1];
-    int   lapIndex[LOG_LAPS_V1];
-    float bestTime; int bestIndex; bool hasBest;
-    int   vehicle;
-    int   nsec;
-    float sections[MAX_SECTIONS];
-    float secBest[MAX_SECTIONS];
-    int   secBestLap[MAX_SECTIONS];
-    bool  secValid[MAX_SECTIONS];
-    pt_t  trace[TRACE_MAX];
-    int   nTrace;
-} histrec_v1_t;
-
-typedef struct {
-    uint32_t magic;
-    uint16_t ver;
-    uint16_t reserved;
-    uint32_t hash;
-    histrec_v1_t rec;
-} log_rec_v1_t;
-
-_Static_assert(sizeof(log_rec_t) <= LOG_SLOT_SIZE, "race log record exceeds slot");
-_Static_assert(sizeof(log_rec_v1_t) <= LOG_SLOT_SIZE, "v1 race log record exceeds slot");
-
-/* log_rec_t is ~2 KiB. Keeping two of them on the 3.5 KiB main-task stack
- * overflowed when KEEP RACE LOG? called log_store_save(). Use BSS scratch. */
-static log_rec_t    s_io;
-static log_rec_v1_t s_io1;
-static log_rec_t    s_tx;
-static histrec_t    s_tmp;
-
-/* Cached first free slot. log_store_save() used to walk every occupied slot
- * and read its full 2 KiB record to find room, so a save cost ~2.4 ms per
- * stored record (600 ms with a full 256-slot log). The scan now happens once
- * and the result is cached; a save only validates the cached slot. */
-static int s_next_free = -1;            /* -1 = unknown, needs a scan */
-
-static void log_lock(void) {
-    if (!s_lock) s_lock = xSemaphoreCreateRecursiveMutex();
-    if (s_lock) xSemaphoreTakeRecursive(s_lock, portMAX_DELAY);
-}
-
-static void log_unlock(void) {
-    if (s_lock) xSemaphoreGiveRecursive(s_lock);
-}
-
-static uint32_t fnv(const uint8_t *p, int n) {
-    uint32_t h = 2166136261u;
-    for (int i = 0; i < n; i++) { h ^= p[i]; h *= 16777619u; }
-    return h;
-}
-
-static uint32_t slot_addr(int slot) {
-    return LOG_BASE + (uint32_t)slot * LOG_SLOT_SIZE;
-}
-
-static void v1_to_v2(const histrec_v1_t *o, histrec_t *n) {
-    memset(n, 0, sizeof(*n));
-    memcpy(n, o, offsetof(histrec_v1_t, lapTime));
-    for (int i = 0; i < LOG_LAPS_V1; i++) {
-        n->lapTime[i] = o->lapTime[i];
-        n->lapIndex[i] = o->lapIndex[i];
+static int raw_log_slot(int index) {
+    int seen = 0;
+    int n = race_store_count();
+    for (int i = 0; i < n; i++) {
+        race_hdr_t h;
+        if (!race_store_info(i, &h)) continue;
+        if (h.lap_count == 0) continue;
+        if (seen == index) return i;
+        seen++;
     }
-    memcpy((char *)n + offsetof(histrec_t, bestTime),
-           (const char *)o + offsetof(histrec_v1_t, bestTime),
-           sizeof(histrec_v1_t) - offsetof(histrec_v1_t, bestTime));
-}
-
-/* Read one slot, accepting both the v1 (16 laps) and v2 layouts. */
-static bool read_rec(uint32_t addr, histrec_t *out) {
-    if (!ext_flash_read(addr, &s_io, sizeof(s_io))) return false;
-    if (s_io.magic != LOG_MAGIC) return false;
-    if (s_io.ver == LOG_VER) {
-        if (s_io.hash != fnv((const uint8_t *)&s_io, (int)offsetof(log_rec_t, hash))) return false;
-        if (out) *out = s_io.rec;
-        return true;
-    }
-    if (s_io.ver == 1) {
-        if (!ext_flash_read(addr, &s_io1, sizeof(s_io1))) return false;
-        if (s_io1.hash != fnv((const uint8_t *)&s_io1, (int)offsetof(log_rec_v1_t, hash))) return false;
-        if (out) v1_to_v2(&s_io1.rec, out);
-        return true;
-    }
-    return false;
-}
-
-/* Cheap occupancy probe: reads only the magic (one 512 B block) instead of
- * the whole 2 KiB record. A record whose hash is damaged still counts as
- * occupied, so it is never silently overwritten. */
-static bool slot_occupied(uint32_t addr) {
-    uint32_t magic = 0;
-    if (!ext_flash_read(addr, &magic, sizeof(magic))) return false;
-    return magic == LOG_MAGIC;
-}
-
-static int find_free_slot(void) {
-    for (int i = 0; i < LOG_SLOTS; i++)
-        if (!slot_occupied(slot_addr(i))) return i;
     return -1;
 }
 
-static bool write_rec(uint32_t addr, const histrec_t *rec) {
-    memset(&s_tx, 0, sizeof(s_tx));
-    s_tx.magic = LOG_MAGIC;
-    s_tx.ver = LOG_VER;
-    s_tx.rec = *rec;
-    s_tx.hash = fnv((const uint8_t *)&s_tx, (int)offsetof(log_rec_t, hash));
-    if (!ext_flash_erase_sector(addr)) return false;
-    return ext_flash_write(addr, &s_tx, sizeof(s_tx));
+int log_store_raw_slot_for_index(int index) { return raw_log_slot(index); }
+
+static int derived_count(void) {
+    int n = race_store_count();
+    int c = 0;
+    for (int i = 0; i < n; i++) {
+        race_hdr_t h;
+        if (race_store_info(i, &h) && h.lap_count > 0) c++;
+    }
+    return c;
 }
 
-int log_store_capacity(void) { return LOG_SLOTS; }
-int log_store_slot_size(void) { return (int)LOG_SLOT_SIZE; }
-uint32_t log_store_used_bytes(void) { return (uint32_t)log_store_count() * LOG_SLOT_SIZE; }
-uint32_t log_store_total_bytes(void) { return (uint32_t)LOG_SLOTS * LOG_SLOT_SIZE; }
+int log_store_count(void) { return derived_count(); }
+int log_store_capacity(void) { return race_store_capacity(); }
+int log_store_slot_size(void) { return 0; }
+uint32_t log_store_used_bytes(void) { return race_store_used_bytes(); }
+uint32_t log_store_total_bytes(void) { return EXT_RAW_SIZE; }
 
-int log_store_count(void) {
-    log_lock();
-    if (s_count >= 0) { log_unlock(); return s_count; }
-    int n = 0;
-    for (int i = 0; i < LOG_SLOTS; i++) {
-        if (read_rec(slot_addr(i), NULL)) n++;
+void log_store_free_rec(histrec_t *r) {
+    if (!r) return;
+    free(r->lapTime);
+    free(r->lapIndex);
+    free(r->trace);
+    r->lapTime = NULL;
+    r->lapIndex = NULL;
+    r->trace = NULL;
+}
+
+void log_store_free_all(histrec_t *arr, int n) {
+    if (!arr) return;
+    for (int i = 0; i < n; i++) log_store_free_rec(&arr[i]);
+    free(arr);
+}
+
+
+/* Load the track referenced by a raw session header. Uses a PSRAM slot list
+ * so the 1008-slot directory never lands on the main task stack. */
+static bool load_track_for_hdr(const race_hdr_t *h, track_t *tr) {
+    if (!h || !tr) return false;
+    if (h->track_slot < TSTORE_EXT_SLOTS && tstore_load(h->track_slot, tr)) return true;
+    int nheads = tstore_count();
+    if (nheads <= 0) return false;
+    int *slots = (int *)heap_caps_malloc(sizeof(int) * (size_t)nheads,
+                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!slots) return false;
+    int ns = tstore_head_slots(slots, nheads);
+    bool have = false;
+    for (int k = 0; k < ns; k++) {
+        if (tstore_load(slots[k], tr) && strcmp(tr->name, h->track_name) == 0) {
+            have = true; break;
+        }
     }
-    s_count = n;
-    log_unlock();
-    return n;
+    free(slots);
+    return have;
+}
+
+static void fill_date(uint32_t epoch, char out[20]) {
+    if (!epoch) { strcpy(out, "REC"); return; }
+    time_t t = (time_t)epoch;
+    struct tm tm;
+    localtime_r(&t, &tm);
+    strftime(out, 20, "%Y-%m-%d %H:%M", &tm);
+}
+
+static bool fill_from_raw(int slot, const race_hdr_t *h, histrec_t *r) {
+    memset(r, 0, sizeof(*r));
+    snprintf(r->trackName, sizeof(r->trackName), "%s", h->track_name);
+    fill_date(h->start_epoch, r->date);
+    r->mode = h->mode;
+    r->duration = h->duration_ms / 1000.0f;
+    r->lapCount = (int)h->lap_count;
+    r->raw_slot = slot;
+    r->vehicle = (int)h->vehicle | (h->reverse ? VEH_REVERSE_FLAG : 0);
+    if (r->lapCount > 0) {
+        r->lapTime = (float *)heap_caps_malloc(sizeof(float) * (size_t)r->lapCount,
+                                               MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        r->lapIndex = (int *)heap_caps_malloc(sizeof(int) * (size_t)r->lapCount,
+                                              MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!r->lapTime || !r->lapIndex) {
+            log_store_free_rec(r);
+            r->lapCount = 0;
+            return false;
+        }
+        memset(r->lapTime, 0, sizeof(float) * (size_t)r->lapCount);
+        memset(r->lapIndex, 0, sizeof(int) * (size_t)r->lapCount);
+        uint32_t nlap = 0;
+        race_lap_t *laps = race_store_load_laps(slot, &nlap);
+        float best = 0;
+        int best_i = -1;
+        for (int i = 0; i < r->lapCount; i++) {
+            r->lapIndex[i] = i + 1;
+            if (laps && (uint32_t)i < nlap) {
+                bool del = (laps[i].flags & 1) != 0;
+                r->lapTime[i] = del ? 0.0f : laps[i].time;
+            }
+            if (r->lapTime[i] > 0 && (best <= 0 || r->lapTime[i] < best)) {
+                best = r->lapTime[i];
+                best_i = i + 1;
+            }
+        }
+        free(laps);
+        if (best_i > 0) { r->hasBest = true; r->bestTime = best; r->bestIndex = best_i; }
+    }
+    /* section metadata from the track library (display only) */
+    track_t *tr = (track_t *)heap_caps_malloc(sizeof(track_t),
+                                              MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (tr) {
+        if (load_track_for_hdr(h, tr)) {
+            r->nsec = tr->nsec;
+            if (r->nsec > MAX_SECTIONS) r->nsec = MAX_SECTIONS;
+            for (int i = 0; i < r->nsec; i++) r->sections[i] = tr->sections[i];
+        }
+        free(tr);
+    }
+    return true;
+}
+
+int log_store_load_all(histrec_t **out) {
+    if (out) *out = NULL;
+    if (!out) return 0;
+    int nraw = race_store_count();
+    int cnt = 0;
+    for (int i = 0; i < nraw; i++) {
+        race_hdr_t h;
+        if (race_store_info(i, &h) && h.lap_count > 0) cnt++;
+    }
+    if (cnt <= 0) return 0;
+    histrec_t *arr = (histrec_t *)heap_caps_calloc((size_t)cnt, sizeof(histrec_t),
+                                                   MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!arr) return 0;
+    int k = 0;
+    for (int i = 0; i < nraw && k < cnt; i++) {
+        race_hdr_t h;
+        if (!race_store_info(i, &h) || h.lap_count == 0) continue;
+        if (!fill_from_raw(i, &h, &arr[k])) continue;
+        k++;
+    }
+    *out = arr;
+    return k;
 }
 
 int log_store_load(histrec_t *out, int cap) {
-    log_lock();
-    if (!out || cap <= 0) { log_unlock(); return 0; }
-    int total = 0, free_slot = -1;
-    for (int i = 0; i < LOG_SLOTS; i++) {
-        if (read_rec(slot_addr(i), NULL)) total++;
-        else if (free_slot < 0) free_slot = i;
+    if (!out || cap <= 0) return 0;
+    histrec_t *all = NULL;
+    int n = log_store_load_all(&all);
+    if (!all) return 0;
+    int skip = n > cap ? n - cap : 0;
+    int k = 0;
+    for (int i = skip; i < n && k < cap; i++) {
+        out[k] = all[i];
+        all[i].lapTime = NULL;
+        all[i].lapIndex = NULL;
+        all[i].trace = NULL;
+        k++;
     }
-    s_next_free = free_slot;              /* free: the counting pass already read every slot */
-    int skip = total > cap ? total - cap : 0;
-    int n = 0;
-    for (int i = 0; i < LOG_SLOTS; i++) {
-        if (!read_rec(slot_addr(i), &s_tmp)) continue;
-        if (skip) { skip--; continue; }
-        out[n++] = s_tmp;
-    }
-    s_count = total;
-    ESP_LOGI(TAG, "loaded %d/%d logs, %u/%u KiB used", n, total,
-             (unsigned)((uint32_t)total * LOG_SLOT_SIZE / 1024),
-             (unsigned)((uint32_t)LOG_SLOTS * LOG_SLOT_SIZE / 1024));
-    log_unlock();
-    return n;
+    log_store_free_all(all, n);
+    return k;
 }
 
-
-
-bool log_store_delete(int index) {
-    log_lock();
-    if (index < 0) { log_unlock(); return false; }
-    int seen = 0;
-    bool ok = false;
-    for (int i = 0; i < LOG_SLOTS; i++) {
-        if (!read_rec(slot_addr(i), NULL)) continue;
-        if (seen++ == index) {
-            ok = ext_flash_erase_sector(slot_addr(i));
-            if (ok && (s_next_free < 0 || i < s_next_free)) s_next_free = i;
-            break;
-        }
-    }
-    if (ok) s_count = -1;
-    log_unlock();
-    return ok;
-}
-
-bool log_store_clear(void) {
-    log_lock();
-    bool ok = true;
-    for (int i = 0; i < LOG_SLOTS; i++) {
-        if (!ext_flash_erase_sector(slot_addr(i))) ok = false;
-    }
-    s_count = 0;
-    s_next_free = 0;
-    log_unlock();
-    return ok;
+bool log_store_save(const histrec_t *rec) {
+    (void)rec;
+    /* Raw session is the single source of truth; nothing to persist here. */
+    return true;
 }
 
 int log_store_rename(const char *old_name, const char *new_name) {
-    log_lock();
-    if (!old_name || !new_name || !new_name[0]) { log_unlock(); return 0; }
-    int changed = 0;
-    for (int i = 0; i < LOG_SLOTS; i++) {
-        if (!read_rec(slot_addr(i), &s_tmp)) continue;
-        if (strcmp(s_tmp.trackName, old_name) != 0) continue;
-        snprintf(s_tmp.trackName, sizeof(s_tmp.trackName), "%s", new_name);
-        if (write_rec(slot_addr(i), &s_tmp)) changed++;   /* also upgrades v1 -> v2 */
-    }
-    if (changed) { s_count = -1; log_store_count(); }
-    log_unlock();
-    return changed;
+    return race_store_rename(old_name, new_name);
 }
 
-bool log_store_save(const histrec_t *rec_in) {
-    log_lock();
-    if (!rec_in) { log_unlock(); return false; }
-    if (s_next_free < 0) s_next_free = find_free_slot();
-    int slot = s_next_free;
-    if (slot >= LOG_SLOTS || slot_occupied(slot_addr(slot))) {
-        s_next_free = find_free_slot();   /* cache went stale (record added behind our back) */
-        slot = s_next_free;
+bool log_store_delete(int index) {
+    int slot = raw_log_slot(index);
+    if (slot < 0) return false;
+    return race_store_delete(slot);
+}
+
+bool log_store_clear(void) {
+    bool ok = true;
+    int n = race_store_count();
+    for (int i = n - 1; i >= 0; i--) {
+        race_hdr_t h;
+        if (!race_store_info(i, &h)) continue;
+        if (h.lap_count > 0 && !race_store_delete(i)) ok = false;
     }
-    if (slot < 0) {
-        ESP_LOGW(TAG, "race log flash is full");
-        log_unlock();
-        return false;
+    return ok;
+}
+
+int log_store_build_trace(int raw_slot, pt_t *out, int max_pts) {
+    if (!out || max_pts <= 0) return 0;
+    race_hdr_t h;
+    if (!race_store_info(raw_slot, &h) || h.sample_count == 0) return 0;
+    uint32_t nlap = 0;
+    race_lap_t *laps = race_store_load_laps(raw_slot, &nlap);
+    int best_lap = 0;
+    float best = 0;
+    for (uint32_t i = 0; i < nlap; i++) {
+        if (!(laps[i].flags & 1) && laps[i].time > 0 &&
+            (best <= 0 || laps[i].time < best)) {
+            best = laps[i].time; best_lap = (int)i + 1;
+        }
     }
-    if (!write_rec(slot_addr(slot), rec_in)) {
-        ESP_LOGE(TAG, "write slot %d failed", slot);
-        s_next_free = -1;
-        log_unlock();
-        return false;
+    free(laps);
+    if (!best_lap) best_lap = 1;
+    track_t *tr = (track_t *)heap_caps_malloc(sizeof(track_t),
+                                              MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    bool have_tr = false;
+    if (tr) have_tr = load_track_for_hdr(&h, tr);
+    uint32_t total = 0;
+    for (uint32_t i = 0; i < h.sample_count; i++) {
+        race_sample_t sm;
+        if (!race_store_read_sample(raw_slot, (int)i, &sm)) break;
+        if (!(sm.flags & 1)) continue;
+        if (best_lap > 0 && sm.lap != best_lap) continue;
+        total++;
     }
-    s_next_free = slot + 1;
-    if (s_next_free >= LOG_SLOTS) s_next_free = -1;
-    if (s_count < 0) log_store_count();
-    if (s_count < LOG_SLOTS) s_count++;
-    ESP_LOGI(TAG, "saved '%s' to slot %d (%d bytes)", s_tx.rec.trackName, slot, (int)sizeof(s_tx));
-    log_unlock();
-    return true;
+    if (!total) {
+        for (uint32_t i = 0; i < h.sample_count; i++) {
+            race_sample_t sm;
+            if (!race_store_read_sample(raw_slot, (int)i, &sm)) break;
+            if (sm.flags & 1) total++;
+        }
+    }
+    if (!total) { free(tr); return 0; }
+    uint32_t step = total > (uint32_t)max_pts ? (total + (uint32_t)max_pts - 1) / (uint32_t)max_pts : 1;
+    uint32_t seen = 0;
+    int n = 0;
+    for (uint32_t i = 0; i < h.sample_count && n < max_pts; i++) {
+        race_sample_t sm;
+        if (!race_store_read_sample(raw_slot, (int)i, &sm)) break;
+        if (!(sm.flags & 1)) continue;
+        if (best_lap > 0 && sm.lap != best_lap) continue;
+        if ((seen++ % step) != 0) continue;
+        double lat = sm.lat_e7 / 1e7, lon = sm.lon_e7 / 1e7;
+        if (have_tr && tr && tr->geo && tr->nscale > 1e-9f)
+            out[n] = track_geo_to_norm(tr, lat, lon);
+        else
+            out[n] = (pt_t){ (float)lon, (float)lat };
+        n++;
+    }
+    free(tr);
+    return n;
 }

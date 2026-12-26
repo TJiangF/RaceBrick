@@ -21,6 +21,9 @@
 #include "nvs.h"
 #include "log_store.h"
 #include "race_store.h"
+#include "storage_layout.h"
+#include "staging.h"
+#include "perf_store.h"
 #include "math.h"
 #include "string.h"
 #include <stdio.h>
@@ -38,70 +41,37 @@ app_t g;
 volatile bool g_ui_freeze = false;
 
 /* ================= records ================= */
-/* Section bests are accumulated by the engine over every lap, so they cover
- * the whole race and not just the first MAX_LAPS trace slots. */
-static void section_best_from_engine(const engine_t *e, histrec_t *r) {
-    for (int i = 0; i < MAX_SECTIONS; i++) {
-        if (i < r->nsec) {
-            r->secValid[i] = e->secValid[i];
-            r->secBest[i] = e->secBest[i];
-            r->secBestLap[i] = e->secBestLap[i];
-        } else {
-            r->secValid[i] = false;
-            r->secBest[i] = 0;
-            r->secBestLap[i] = 0;
-        }
+/* Raw sessions in the external racing pool are the single source of truth.
+ * app_reload_logs() rebuilds the PSRAM summary cache from them. */
+void app_reload_logs(void) {
+    if (g.log) {
+        log_store_free_all(g.log, g.nlog);
+        g.log = NULL;
     }
+    g.nlog = 0;
+    int n = log_store_load_all(&g.log);
+    g.nlog = n;
+    if (n > 0 && !g.log) g.nlog = 0;
+}
+
+bool app_tracks_reserve(int need) {
+    if (need <= g.tracks_cap && g.tracks) return true;
+    int cap = g.tracks_cap > 0 ? g.tracks_cap : 16;
+    while (cap < need) cap *= 2;
+    track_t *p = (track_t *)heap_caps_malloc(sizeof(track_t) * (size_t)cap,
+                                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!p) return false;
+    if (g.tracks && g.ntracks > 0)
+        memcpy(p, g.tracks, sizeof(track_t) * (size_t)g.ntracks);
+    free(g.tracks);
+    g.tracks = p;
+    g.tracks_cap = cap;
+    return true;
 }
 
 static void record_from_engine(const char *date, float duration, int mode) {
-    if (!g.log || g.engine.nLaps == 0) return;
-    if (g.nlog >= HISTORY_RECORDS) {
-        memmove(&g.log[0], &g.log[1], sizeof(histrec_t) * (HISTORY_RECORDS - 1));
-        g.nlog = HISTORY_RECORDS - 1;
-    }
-    histrec_t *r = &g.log[g.nlog++];
-    memset(r, 0, sizeof(*r));
-    snprintf(r->trackName, sizeof(r->trackName), "%s", g.engine.track->name);
-    snprintf(r->date, sizeof(r->date), "%s", date);
-    r->mode = mode;
-    r->duration = duration;
-    int lapCount = g.engine.lapLogN;
-    if (lapCount < 0) lapCount = 0;
-    if (lapCount > HISTORY_LAPS) lapCount = HISTORY_LAPS;
-    r->lapCount = lapCount;
-    r->vehicle = (g.sessionVehicle & 0x0F) |
-                 (g.engine.track->reverse ? 0x100 : 0);
-    r->hasBest = g.engine.hasBestLap;
-    r->bestTime = g.engine.bestTime;
-    r->bestIndex = g.engine.bestIndex;
-    for (int i = 0; i < lapCount; i++) {
-        r->lapTime[i] = g.engine.lapLogTime[i];
-        r->lapIndex[i] = g.engine.lapLogIndex[i];
-    }
-    r->nsec = g.engine.track->nsec;
-    for (int i = 0; i < r->nsec; i++) r->sections[i] = g.engine.track->sections[i];
-    section_best_from_engine(&g.engine, r);
-    /* Only the first MAX_LAPS laps keep a trace, so fall back to the fastest
-     * stored lap when the race best sits outside those slots. */
-    const lap_t *best = NULL;
-    if (g.engine.hasBestLap && g.engine.bestIndex >= 1 &&
-        g.engine.bestIndex <= g.engine.nLaps) {
-        best = &g.engine.laps[g.engine.bestIndex - 1];
-    } else {
-        for (int i = 0; i < g.engine.nLaps; i++) {
-            if (!best || (g.engine.laps[i].time > 0 &&
-                          g.engine.laps[i].time < best->time)) best = &g.engine.laps[i];
-        }
-    }
-    if (best) {
-        int nt = best->nTrace;
-        if (nt < 0) nt = 0;
-        if (nt > TRACE_MAX) nt = TRACE_MAX;
-        r->nTrace = nt;
-        memcpy(r->trace, best->trace, sizeof(pt_t) * nt);
-    }
-    if (!log_store_save(r)) ESP_LOGW("app", "race log flash save failed");
+    (void)date; (void)duration; (void)mode;
+    app_reload_logs();
 }
 
 bool app_rec_reserve(int need) {
@@ -131,7 +101,8 @@ void app_rec_reset(void) {
     g.rec_flash_color = 1;
     g.rec_disp_hdg = 0;
     g.rec_lap_n = 0;
-    g.rec_lap_sel = 0;
+    if (g.rec_lap_checked && g.rec_lap_checked_cap > 0)
+        memset(g.rec_lap_checked, 0, sizeof(bool) * (size_t)g.rec_lap_checked_cap);
     g.rec_sel_cursor = 0;
     g.rec_last_fix_seq = 0;
     g.rec_prev_fix_us = 0;
@@ -143,6 +114,9 @@ void app_rec_reset(void) {
 
 void app_record_race(int mode) {
     if (!g.engine_valid || g.engine.logged) return;
+    int vcode = (g.sessionVehicle & 0x0F) |
+                ((g.engine.track && g.engine.track->reverse) ? VEH_REVERSE_FLAG : 0);
+    race_store_set_active_vehicle(vcode);
     race_store_end(&g.engine);
     g.engine.logged = true;
     char date[20];
@@ -208,6 +182,10 @@ void app_go(scid_t id, int dir) {
 void app_back(void) {
     if (g.back_n > 0) {
         scid_t dest = g.back[--g.back_n];
+        if ((int)dest < 0 || dest >= SC_COUNT || dest == SC_CONFIRM) {
+            app_go_home_to(0);
+            return;
+        }
         g.prev_cur = g.cur;
         g.cur = dest;
         g.dir = -1;
@@ -835,221 +813,55 @@ void app_save_settings(void) {
 }
 
 /* ================= boot ================= */
-
-static bool keep_migrated_log(const histrec_t *r, int *vehicle) {
-    if (!r) return false;
-    if (strcmp(r->trackName, "DS Karting") == 0 && r->lapCount == 8) {
-        *vehicle = 1; return true;
-    }
-    if (strcmp(r->trackName, "DS Karting") == 0 && r->lapCount == 3) {
-        *vehicle = 0; return true;
-    }
-    if (strcmp(r->trackName, "Y") == 0 && r->lapCount == 2 && r->duration > 120.0f) {
-        *vehicle = 3; return true;
-    }
-    return false;
-}
-
-static int migrated_reverse(const char *name) {
-    for (int i = 0; i < g.ntracks; i++)
-        if (strcmp(g.tracks[i].name, name) == 0) return g.tracks[i].reverse ? 1 : 0;
-    return 0;
-}
-
-void app_migrate_records_once(void) {
-    nvs_handle_t h;
-    if (nvs_open("maint", NVS_READWRITE, &h) != ESP_OK) return;
-    uint8_t done = 0;
-    if (nvs_get_u8(h, "race_cleanup_v1", &done) == ESP_OK && done) {
-        nvs_close(h);
-        return;
-    }
-    histrec_t *keep = (histrec_t *)heap_caps_malloc(
-        sizeof(histrec_t) * HISTORY_RECORDS, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!keep) { nvs_close(h); return; }
-    int nk = 0;
-    for (int i = 0; i < g.nlog; i++) {
-        int veh = 0;
-        if (!keep_migrated_log(&g.log[i], &veh)) continue;
-        histrec_t r = g.log[i];
-        r.vehicle = (veh & 0x0F) |
-                    (migrated_reverse(r.trackName) ? 0x100 : 0);
-        keep[nk++] = r;
-    }
-    log_store_clear();
-    for (int i = 0; i < nk; i++) log_store_save(&keep[i]);
-    free(keep);
-    g.nlog = log_store_load(g.log, HISTORY_RECORDS);
-
-    int raw_n = race_store_count();
-    for (int slot = 0; slot < raw_n; slot++) {
-        race_hdr_t rh;
-        if (!race_store_info(slot, &rh)) continue;
-        if (rh.lap_count == 0 || rh.sample_count == 0) race_store_delete(slot);
-    }
-    nvs_set_u8(h, "race_cleanup_v1", 1);
-    nvs_commit(h);
-    nvs_close(h);
-    ESP_LOGI("maint", "race records migrated: %d logs kept, empty sessions removed", nk);
-}
-
-
-static int recover_vehicle(const char *name, int laps) {
-    if (strcmp(name, "DS Karting") == 0 && laps == 8) return 1;
-    if (strcmp(name, "DS Karting") == 0 && laps == 3) return 0;
-    if (strcmp(name, "Y") == 0 && laps == 2) return 3;
-    return -1;
-}
-
-void app_recover_logs_once(void) {
-    nvs_handle_t h;
-    if (nvs_open("maint", NVS_READWRITE, &h) != ESP_OK) return;
-    uint8_t done = 0;
-    if (nvs_get_u8(h, "race_recover_v1", &done) == ESP_OK && done) {
-        nvs_close(h);
-        return;
-    }
-    int made = 0;
-    int raw_n = race_store_count();
-    for (int slot = 0; slot < raw_n; slot++) {
-        race_hdr_t rh;
-        if (!race_store_info(slot, &rh) || rh.lap_count == 0) continue;
-        int veh = recover_vehicle(rh.track_name, rh.lap_count);
-        if (veh < 0) continue;
-        histrec_t r;
-        memset(&r, 0, sizeof(r));
-        snprintf(r.trackName, sizeof(r.trackName), "%s", rh.track_name);
-        strcpy(r.date, "REC");
-        r.mode = rh.mode;
-        r.duration = rh.duration_ms / 1000.0f;
-        r.lapCount = rh.lap_count > HISTORY_LAPS ? HISTORY_LAPS : rh.lap_count;
-        r.vehicle = (veh & 0x0F) |
-                    (migrated_reverse(rh.track_name) ? 0x100 : 0);
-        int best_lap = 0;
-        float best_time = 0;
-        for (int i = 0; i < r.lapCount; i++) {
-            r.lapTime[i] = rh.lap_time[i];
-            r.lapIndex[i] = i + 1;
-            if (r.lapTime[i] > 0 && (best_time <= 0 || r.lapTime[i] < best_time)) {
-                best_time = r.lapTime[i];
-                best_lap = i + 1;
-            }
-        }
-        if (best_lap > 0) {
-            r.hasBest = true;
-            r.bestTime = best_time;
-            r.bestIndex = best_lap;
-            track_t *tr = NULL;
-            for (int i = 0; i < g.ntracks; i++)
-                if (strcmp(g.tracks[i].name, rh.track_name) == 0) { tr = &g.tracks[i]; break; }
-            int total = 0;
-            for (uint32_t i = 0; i < rh.sample_count; i++) {
-                race_sample_t sm;
-                if (!race_store_read_sample(slot, (int)i, &sm)) break;
-                if (sm.lap == best_lap && (sm.flags & 1)) total++;
-            }
-            int step = total > TRACE_MAX ? (total + TRACE_MAX - 1) / TRACE_MAX : 1;
-            int seen = 0, n = 0;
-            for (uint32_t i = 0; i < rh.sample_count && n < TRACE_MAX; i++) {
-                race_sample_t sm;
-                if (!race_store_read_sample(slot, (int)i, &sm)) break;
-                if (sm.lap != best_lap || !(sm.flags & 1)) continue;
-                if ((seen++ % step) != 0) continue;
-                double lat = sm.lat_e7 / 1e7, lon = sm.lon_e7 / 1e7;
-                if (tr && tr->geo && tr->nscale > 1e-9f) {
-                    r.trace[n++] = track_geo_to_norm(tr, lat, lon);
-                } else {
-                    pt_t q = { (float)lon, (float)lat };
-                    r.trace[n++] = q;
-                }
-            }
-            r.nTrace = n;
-        }
-        if (log_store_save(&r)) made++;
-    }
-    g.nlog = log_store_load(g.log, HISTORY_RECORDS);
-    nvs_set_u8(h, "race_recover_v1", 1);
-    nvs_commit(h);
-    nvs_close(h);
-    ESP_LOGI("maint", "recovered %d Race Logs from raw sessions", made);
-}
-
-typedef struct {
-    uint32_t count;
-    perf_record_t rec[PERF_REC_MAX];
-} perf_blob_t;
+/* Legacy 16MB-flash migration functions are intentionally no-ops in the new
+ * storage layout (old card data is not migrated; cloud/admin restore uses the
+ * track/session import endpoints). */
+void app_migrate_records_once(void) {}
+void app_recover_logs_once(void) {}
 
 static void perf_records_load(void) {
-    nvs_handle_t h;
-    if (nvs_open("rb", NVS_READONLY, &h) != ESP_OK) return;
-    perf_blob_t *blob = (perf_blob_t *)heap_caps_malloc(
-        sizeof(perf_blob_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (blob) {
-        size_t len = sizeof(*blob);
-        if (nvs_get_blob(h, "perfrec2", blob, &len) == ESP_OK &&
-            len >= offsetof(perf_blob_t, rec) && blob->count <= PERF_REC_MAX) {
-            g.perf_rec_n = (int)blob->count;
-            if (g.perf_rec_n > 0 && g.perf_records)
-                memcpy(g.perf_records, blob->rec,
-                       sizeof(perf_record_t) * (size_t)g.perf_rec_n);
-        }
-        free(blob);
+    if (g.perf_records) {
+        free(g.perf_records);
+        g.perf_records = NULL;
     }
-    nvs_close(h);
-}
-
-static void perf_records_save(void) {
-    nvs_handle_t h;
-    if (nvs_open("rb", NVS_READWRITE, &h) != ESP_OK) return;
-    perf_blob_t *blob = (perf_blob_t *)heap_caps_calloc(
-        1, sizeof(perf_blob_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (blob) {
-        blob->count = (uint32_t)g.perf_rec_n;
-        if (g.perf_rec_n > 0)
-            memcpy(blob->rec, g.perf_records,
-                   sizeof(perf_record_t) * (size_t)g.perf_rec_n);
-        nvs_set_blob(h, "perfrec2", blob, sizeof(*blob));
-        nvs_commit(h);
-        free(blob);
+    g.perf_rec_n = 0;
+    g.perf_rec_cap = 0;
+    int n = perf_store_load(&g.perf_records);
+    if (n > 0 && g.perf_records) {
+        g.perf_rec_n = n;
+        g.perf_rec_cap = n;
     }
-    nvs_close(h);
 }
 
 void app_perf_record_add(int mode, int speed_a, int speed_b,
                          float seconds, float distance_m,
                          const perf_sample_t *samples, int sample_count) {
-    if (!g.perf_records) return;
-    if (g.perf_rec_n >= PERF_REC_MAX) {
-        memmove(&g.perf_records[1], &g.perf_records[0],
-                sizeof(perf_record_t) * (PERF_REC_MAX - 1));
-        g.perf_rec_n = PERF_REC_MAX - 1;
-    } else {
-        memmove(&g.perf_records[1], &g.perf_records[0],
-                sizeof(perf_record_t) * (size_t)g.perf_rec_n);
-        g.perf_rec_n++;
-    }
-    perf_record_t *r = &g.perf_records[0];
-    memset(r, 0, sizeof(*r));
-    r->mode = (uint8_t)mode;
-    r->speed_a = (int16_t)speed_a;
-    r->speed_b = (int16_t)speed_b;
-    r->seconds = seconds;
-    r->distance_m = distance_m;
-    r->timestamp = (uint32_t)time(NULL);
-    snprintf(r->car, sizeof(r->car), "unknown");
+    perf_record_t r;
+    memset(&r, 0, sizeof(r));
+    r.mode = (uint8_t)mode;
+    r.speed_a = (int16_t)speed_a;
+    r.speed_b = (int16_t)speed_b;
+    r.seconds = seconds;
+    r.distance_m = distance_m;
+    r.timestamp = (uint32_t)time(NULL);
+    snprintf(r.car, sizeof(r.car), "unknown");
     if (samples && sample_count > 0) {
         if (sample_count > PERF_CURVE_POINTS) sample_count = PERF_CURVE_POINTS;
-        r->sample_count = (uint16_t)sample_count;
-        memcpy(r->samples, samples, sizeof(perf_sample_t) * (size_t)sample_count);
+        r.sample_count = (uint16_t)sample_count;
+        memcpy(r.samples, samples, sizeof(perf_sample_t) * (size_t)sample_count);
     }
-    perf_records_save();
+    if (!perf_store_add(&r)) {
+        ESP_LOGW("perf", "perf record store full");
+        return;
+    }
+    perf_records_load();
 }
 
 bool app_perf_rename(int index, const char *car) {
     if (!g.perf_records || index < 0 || index >= g.perf_rec_n) return false;
     snprintf(g.perf_records[index].car, sizeof(g.perf_records[index].car), "%s",
              car && car[0] ? car : "unknown");
-    perf_records_save();
+    perf_store_update(index, &g.perf_records[index]);
     return true;
 }
 
@@ -1086,10 +898,11 @@ void app_init(void) {
     }
     settings_load();
     rf_switch_set(g.set_rfant ? 1 : 0);   /* apply persisted antenna choice */
+    storage_layout_init();
+    storage_layout_summary_init();
+    staging_init();
     font_extra_load();
-    g.perf_records = (perf_record_t *)heap_caps_malloc(
-        sizeof(perf_record_t) * PERF_REC_MAX,
-        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    perf_store_init();
     perf_records_load();
     btmap_set_color_tuning(g.media_near_black, g.media_black_pct);
     theme_set_style(g.ui_style);
@@ -1125,67 +938,56 @@ void app_init(void) {
         }
     }
     gnss_init(&g.gnss);
-    if (!g.rec_lap_data) {
-        g.rec_lap_data = (reclap_t *)heap_caps_malloc(sizeof(reclap_t) * REC_FUSION_LAPS,
-                                                  MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    }
-    if (!g.log) {
-        g.log = (histrec_t *)heap_caps_malloc(sizeof(histrec_t) * HISTORY_RECORDS,
-                                              MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        if (!g.log) ESP_LOGE("main", "race log RAM alloc failed");
-    }
+    if (!g.tracks) app_tracks_reserve(16);
     if (!g.tracks) {
-        g.tracks = (track_t *)heap_caps_malloc(sizeof(track_t) * MAX_TRACKS,
-                                                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        if (!g.tracks) {
-            ESP_LOGE("main", "track table alloc failed");
-            return;
-        }
+        ESP_LOGE("main", "track table alloc failed");
+        return;
     }
     seed_tracks();
     g.tracks[0].store_slot = -1;   /* seed sample until a flash track exists */
-    /* Load tracks from external flash; if empty, persist the built-in sample
-     * once so the external-flash path is exercised on first boot. */
     if (tstore_begin()) {
         if (tstore_count() == 0) {
             if (tstore_save(0, &g.tracks[0])) {
                 g.tracks[0].store_slot = 0;
-                ESP_LOGI("tstore", "external flash sample track saved: %s",
+                ESP_LOGI("tstore", "external racing-area sample track saved: %s",
                          g.tracks[0].name);
             }
         }
         g.ntracks = 0;
-        int head_slots[TSTORE_EXT_SLOTS];
-        int nheads = tstore_head_slots(head_slots, TSTORE_EXT_SLOTS);
-        for (int k = 0; k < nheads && g.ntracks < MAX_TRACKS; k++) {
-            int s = head_slots[k];
-            if (tstore_load(s, &g.tracks[g.ntracks])) {
-                g.tracks[g.ntracks].store_slot = s;
-                g.ntracks++;
+        int nheads = tstore_count();
+        int *head_slots = (int *)heap_caps_malloc(sizeof(int) * (size_t)(nheads > 0 ? nheads : 1),
+                                                  MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (head_slots) {
+            int got = tstore_head_slots(head_slots, nheads);
+            if (got > 0 && !app_tracks_reserve(got)) got = 0;
+            for (int k = 0; k < got; k++) {
+                int s = head_slots[k];
+                if (tstore_load(s, &g.tracks[g.ntracks])) {
+                    g.tracks[g.ntracks].store_slot = s;
+                    g.ntracks++;
+                }
             }
+            free(head_slots);
         }
         app_sort_tracks();
-        if (g.ntracks > 0) {
-            track_t *verify = (track_t *)malloc(sizeof(track_t));
-            if (verify) {
-                if (tstore_load(0, verify) && verify->N == TRK_N) {
-                    ESP_LOGI("tstore", "flash track verify OK: slot=0 points=%d len=%.1fm",
-                             verify->N, (double)verify->lengthM);
-                }
-                free(verify);
-            }
-        }
     }
-    /* Give legacy raw sessions stable UUIDs/track revision references without
-     * touching their 16-byte telemetry stream. */
+    /* Initialize raw racing + rowing stores, then recover any pending staging
+     * session left by a reset/power loss before deriving Race Logs. */
     race_store_migrate();
-    race_store_hash_migrate();
-
-    if (g.log) {
-        /* histrec is deliberately device-local: it powers the on-device
-         * RACE LOG list/detail preview. It is not uploaded to the App/Cloud. */
-        g.nlog = log_store_load(g.log, HISTORY_RECORDS);
+    row_store_init();
+    /* Recover any un-moved staging session (or external in-progress record)
+     * before deriving Race Logs / rowing list. */
+    {
+        uint8_t pool = STG_POOL_NONE;
+        uint16_t st = STG_STATE_EMPTY;
+        if (staging_available() && staging_state(&pool, &st, NULL) && st != STG_STATE_EMPTY) {
+            if (pool == STG_POOL_RACE) race_store_recover_pending();
+            else if (pool == STG_POOL_ROW) row_store_recover_pending();
+        }
+        if (race_store_has_pending()) race_store_recover_pending();
+        if (row_store_has_pending()) row_store_recover_pending();
     }
+    app_reload_logs();
     nav_start();
     nav_set_mode(g.nav_mode, g.nav_sat);
     nav_set_zoom_level(g.nav_zoom);
