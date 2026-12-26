@@ -706,27 +706,34 @@ bool tstore_commit(int *slot_io, track_t *t) {
     tstore_lock();
     track_t *old = (track_t *)heap_caps_malloc(sizeof(track_t),
                                                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!old) { tstore_unlock(); return false; }
+    track_t *nt = (track_t *)heap_caps_malloc(sizeof(track_t),
+                                              MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!old || !nt) { free(old); free(nt); tstore_unlock(); return false; }
     int old_slot = *slot_io;
     if (!tstore_load(old_slot, old) || rb_uuid_is_zero(&old->id) ||
         old->revision == 0 || rb_uuid_is_zero(&old->rev_id)) {
-        free(old); tstore_unlock(); return false;
+        free(old); free(nt); tstore_unlock(); return false;
     }
-    t->id = old->id;
-    t->parent_rev_id = old->rev_id;
-    t->revision = old->revision + 1;
-    rb_uuid_new(&t->rev_id);
+    *nt = *t;
+    nt->id = old->id;
+    nt->parent_rev_id = old->rev_id;
+    nt->revision = old->revision + 1;
+    rb_uuid_new(&nt->rev_id);
     int slot = tstore_first_free();
-    if (slot < 0) { free(old); tstore_unlock(); return false; }
-    t->store_slot = slot;
-    bool ok = tstore_save(slot, t);
+    if (slot < 0) { free(old); free(nt); tstore_unlock(); return false; }
+    nt->store_slot = slot;
+    bool ok = tstore_save(slot, nt);
+    if (ok) *t = *nt;
     free(old);
+    free(nt);
     if (!ok) { tstore_unlock(); return false; }
     prune_track_revisions(&t->id);
     s_count = s_nheads;
     *slot_io = slot;
     tstore_unlock();
-    if (slot != old_slot) track_img_reassign(old_slot, slot);
+    if (slot != old_slot &&
+        !track_img_reassign_for(&t->id, old_slot, slot))
+        ESP_LOGW(TAG, "satellite image reassign failed %d -> %d", old_slot, slot);
     return true;
 }
 
@@ -753,7 +760,7 @@ bool tstore_delete(int slot) {
         }
     }
     s_count = s_nheads;
-    track_img_clear(slot);
     tstore_unlock();
+    if (erased > 0) track_img_clear_for(slot, &id);
     return erased > 0;
 }

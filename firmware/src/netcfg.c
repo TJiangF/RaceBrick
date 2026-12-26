@@ -976,10 +976,7 @@ static esp_err_t h_api_track(httpd_req_t *req) {
             if (!heading_updated && reverse >= 0 && old_reverse != t->reverse) {
                 t->line_hdg += (float)M_PI;
             }
-            int previous_slot = id;
             ok = tstore_commit(&id, t);
-            if (ok && id != previous_slot)
-                track_img_reassign(previous_slot, id);
             if (ok && has_name && strcmp(old_name, t->name) != 0) {
                 log_store_rename(old_name, t->name);
                 if (g.log) {
@@ -1014,7 +1011,6 @@ static esp_err_t h_api_track(httpd_req_t *req) {
     }
     if (req->method == HTTP_DELETE) {
         bool ok = id >= 0 && tstore_delete(id);
-        if (ok) track_img_clear(id);
         httpd_resp_set_type(req, "application/json");
         return httpd_resp_send(req, ok ? "{\"ok\":1}" : "{\"ok\":0}", HTTPD_RESP_USE_STRLEN);
     }
@@ -1942,7 +1938,7 @@ static esp_err_t h_api_track_import(httpd_req_t *req) {
                 }
                 free(prior);
                 ok = tstore_save(slot, t);
-                if (ok && !same_track) track_img_clear(slot);
+                if (ok && !same_track) track_img_clear_legacy_slot(slot);
             }
         }
     }
@@ -1999,8 +1995,14 @@ static esp_err_t h_api_track_image(httpd_req_t *req) {
         got += r;
     }
     bool ok = false;
-    if (got == len)
-        ok = track_img_save(id, buf, len, (float)x0, (float)y0, (float)x1, (float)y1);
+    if (got == len) {
+        track_t *tr = (track_t *)heap_caps_malloc(sizeof(track_t),
+                                                  MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        bool have_tr = tr && tstore_load(id, tr);
+        ok = track_img_save_for(id, have_tr ? &tr->id : NULL, buf, len,
+                                (float)x0, (float)y0, (float)x1, (float)y1);
+        free(tr);
+    }
     free(buf);
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_send(req, ok ? "{\"ok\":1}" : "{\"ok\":0}", HTTPD_RESP_USE_STRLEN);
@@ -2082,7 +2084,14 @@ static esp_err_t h_api_track_image_info(httpd_req_t *req) {
     int id = query_int(req, "id", -1);
     int w = 0, h = 0;
     float x0 = 0, y0 = 0, x1 = 0, y1 = 0;
-    bool ok = id >= 0 && track_img_info(id, &w, &h, &x0, &y0, &x1, &y1);
+    bool ok = false;
+    if (id >= 0) {
+        track_t *tr = (track_t *)heap_caps_malloc(sizeof(track_t),
+                                                  MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (tr && tstore_load(id, tr))
+            ok = track_img_info_for(id, &tr->id, &w, &h, &x0, &y0, &x1, &y1);
+        free(tr);
+    }
     char resp[192];
     if (ok) {
         snprintf(resp, sizeof resp,

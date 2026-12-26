@@ -126,7 +126,8 @@ static bool sat_draw_view(int x, int y, int w, int h, const track_t *t,
     const uint16_t *img = NULL;
     int iw = 0, ih = 0;
     float x0, y0, x1, y1;
-    if (!track_img_get(t->store_slot, &img, &iw, &ih, &x0, &y0, &x1, &y1) ||
+    if (!track_img_get_for(t->store_slot, &t->id, &img, &iw, &ih,
+                           &x0, &y0, &x1, &y1) ||
         !img || iw <= 0 || ih <= 0) return false;
     float inv = 1.0f / scale;
     float bw = 1.0f / (x1 - x0);

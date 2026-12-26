@@ -3784,7 +3784,8 @@ void screens_enter(scid_t id) {
         s_race_exit_locked = false;
         if (g.engine_valid) {
             g.engine.logged = false;
-            if (g.engine.track) track_img_prefetch(g.engine.track->store_slot);
+            if (g.engine.track) track_img_prefetch_for(g.engine.track->store_slot,
+                                                       &g.engine.track->id);
             if (g.engine.track && !race_begin_raw_current()) {
                 app_toast("RACE STORAGE FULL");
                 app_push_confirm("STORAGE FULL\nDELETE OLDEST LOG?", "DELETE", "CANCEL",
@@ -5075,7 +5076,9 @@ void screens_handle(const event_t *ev) {
             int slot = tstore_first_free();
             if (slot >= 0) stored = tstore_save(slot, t);
             t->store_slot = stored ? slot : -1;
-            if (stored) track_img_clear(slot);
+            /* Only legacy slot-keyed images belong to a slot being reused;
+             * UUID-bound images of other tracks must never be cleared here. */
+            if (stored) track_img_clear_legacy_slot(slot);
             if (app_tracks_reserve(g.ntracks + 1)) g.tracks[g.ntracks++] = *t;
             app_sort_tracks();
             if (g.ntracks >= g.tracks_cap) app_tracks_reserve(g.ntracks + 1);
@@ -5240,13 +5243,23 @@ void screens_handle(const event_t *ev) {
                 t->line_hdg = h;
             }
             int old_slot = t->store_slot;
+            bool committed = false;
             if (old_slot >= 0) {
                 int commit_slot = old_slot;
-                tstore_commit(&commit_slot, t);
+                committed = tstore_commit(&commit_slot, t);
+                if (committed) t->store_slot = commit_slot;
             }
-            for (int j = 0; j < g.ntracks; j++)
-                if (g.tracks[j].store_slot == old_slot) g.tracks[j] = *t;
-            app_toast("TRACK SETTINGS SAVED");
+            for (int j = 0; j < g.ntracks; j++) {
+                if (g.tracks[j].store_slot == old_slot ||
+                    (!rb_uuid_is_zero(&t->id) && rb_uuid_equal(&g.tracks[j].id, &t->id)))
+                    g.tracks[j] = *t;
+            }
+            if (g.engine_valid && g.engine.track &&
+                (g.engine.track->store_slot == old_slot ||
+                 (!rb_uuid_is_zero(&t->id) && rb_uuid_equal(&g.engine.track->id, &t->id))))
+                *g.engine.track = *t;
+            app_toast((old_slot < 0 || committed) ? "TRACK SETTINGS SAVED"
+                                                  : "TRACK SAVE FAILED");
         }
         if (s_track_edit_from_menu) app_back();
         else open_vehicle_select(VEH_AFTER_RACE);
