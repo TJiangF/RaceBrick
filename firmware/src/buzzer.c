@@ -95,6 +95,7 @@ typedef struct {
     int ms;             /* 0 = continuous tone */
     const note_t *seq;
     int nseq;
+    int timbre;         /* 0 = sine, 1 = horn harmonics (MAX DUDUDU) */
 } playjob_t;
 
 static playjob_t s_pending;
@@ -192,6 +193,7 @@ static note_t s_osc_notes[OSC_MAX_NOTES];
 static int s_osc_kind;
 static int s_osc_nseq, s_osc_i;
 static int s_osc_freq;
+static int s_osc_timbre;
 static uint32_t s_osc_phase, s_osc_inc;
 static int32_t s_osc_total, s_osc_pos, s_osc_left;
 static int s_osc_amp;        /* Q15 peak amplitude */
@@ -411,6 +413,15 @@ static bool IRAM_ATTR out_alarm(gptimer_handle_t timer,
                         s_osc_phase += s_osc_inc;
                         int idx = (int)((s_osc_phase >> 25) & 127u);
                         int32_t sv = s_sine[idx];
+                        if (s_osc_timbre) {
+                            /* Subtle horn timbre (only MAX DUDUDU): 80% fund +
+                             * 14% 2nd + 6% 3rd harmonic; weights sum to 256 so
+                             * amplitude stays bounded and other sounds stay sine. */
+                            int idx2 = (int)(((s_osc_phase * 2u) >> 25) & 127u);
+                            int idx3 = (int)(((s_osc_phase * 3u) >> 25) & 127u);
+                            sv = (sv * 205 + (int32_t)s_sine[idx2] * 36 +
+                                  (int32_t)s_sine[idx3] * 15) >> 8;
+                        }
                         sv = (sv * s_osc_amp) >> 15;
                         int32_t env = 256;
                         if (s_osc_kind != OSC_TONE_CONT) {
@@ -862,6 +873,7 @@ static void run_job(const playjob_t *job, uint32_t token) {
         }
         s_osc_i = 0;
         s_osc_freq = job->freq;
+        s_osc_timbre = job->timbre;
         s_osc_amp = (int)(((int64_t)vol * 32767 * 85 / 100) / 100); /* 0.85 FS */
         if (s_osc_amp > 28000) s_osc_amp = 28000;
         s_osc_valid = false;
@@ -1164,7 +1176,7 @@ void buzzer_off(void) {
     __sync_synchronize();
 }
 
-void buzzer_play(const note_t *seq, int n) {
+static void play_melody(const note_t *seq, int n, int timbre) {
     if (!seq || n <= 0) return;
     if ((int)s_vol <= 0) return;
     playjob_t j;
@@ -1174,8 +1186,11 @@ void buzzer_play(const note_t *seq, int n) {
     j.nseq = n;
     j.vol_override = -1;
     j.gain = 1.0f;
+    j.timbre = timbre;
     enqueue_job(&j);
 }
+
+void buzzer_play(const note_t *seq, int n) { play_melody(seq, n, 0); }
 
 void buzzer_play_pcm8(const int8_t *pcm, int n, int rate_hz, float gain) {
     if (!pcm || n <= 0 || rate_hz <= 0 || !s_mtx) return;
@@ -1223,28 +1238,47 @@ void buzzer_play_id(int id) {
     static const note_t confirm[] = {{880, 70}, {1175, 130}};
     static const note_t calib[]   = {{523, 90}, {659, 90}, {784, 90}, {1047, 170}};
     static const note_t fix[]     = {{784, 80}, {988, 80}, {1319, 180}};
+    /* Carte Blanq & Maxx Power / Nils van Zandt - "33 Max Verstappen":
+     * 128 bpm 4/4, 2-bar phrase = 8 beats = 3750 ms (beat = 468.75 ms),
+     * 3 full phrases = 11250 ms = 90000 samples @ 8 kHz.
+     * Phrase onset grid (ms): A4 @ 0, A4 @ 352, A4 @ 703, E5 @ 938,
+     * rest ~1.17 s, E5 @ 2109, E5 @ 2461, C5 @ 2813, B4 @ 3281,
+     * next phrase @ 3750. Horn stabs A/E/C 220-260 ms, B 340 ms. */
     static const note_t maxd[] = {
-        {440, 130}, {440, 130}, {440, 130}, {0, 20}, {659, 190}, {0, 30},
-        {659, 120}, {659, 120}, {523, 140}, {494, 140}, {0, 45},
-        {440, 130}, {440, 130}, {440, 130}, {0, 20}, {659, 190}, {0, 30},
-        {659, 120}, {659, 120}, {523, 140}, {494, 140}, {0, 45},
-        {440, 130}, {440, 130}, {440, 130}, {0, 20}, {659, 190}, {0, 30},
-        {659, 120}, {659, 120}, {523, 140}, {494, 140}, {0, 45},
-        {440, 130}, {440, 130}, {440, 130}, {0, 20}, {659, 190}, {0, 30},
-        {659, 120}, {659, 120}, {523, 140}, {494, 140}, {0, 45},
-        {440, 130}, {440, 130}, {440, 130}, {0, 20}, {659, 190}, {0, 30},
-        {659, 120}, {659, 120}, {523, 140}, {494, 140}, {0, 45},
-        {440, 130}, {440, 130}, {440, 130}, {0, 20}, {659, 190}, {0, 30},
-        {659, 120}, {659, 120}, {523, 140}, {494, 140}, {0, 45},
-        {440, 130}, {440, 130}, {440, 130}, {0, 20}, {659, 220}, {0, 40},
-        {659, 150}, {659, 150}, {523, 170}, {494, 170}, {440, 520},
+        /* phrase 1: 0..3750 ms */
+        {440, 250}, {0, 102},   /* A4 @    0, next @  352 */
+        {440, 250}, {0, 101},   /* A4 @  352, next @  703 */
+        {440, 220}, {0, 15},    /* A4 @  703, next @  938 */
+        {659, 250}, {0, 921},   /* E5 @  938, next @ 2109 (rest after "tu-tu-du-du") */
+        {659, 250}, {0, 102},   /* E5 @ 2109, next @ 2461 */
+        {659, 250}, {0, 102},   /* E5 @ 2461, next @ 2813 */
+        {523, 260}, {0, 208},   /* C5 @ 2813, next @ 3281 */
+        {494, 340}, {0, 129},   /* B4 @ 3281, next @ 3750 */
+        /* phrase 2: 3750..7500 ms */
+        {440, 250}, {0, 102},
+        {440, 250}, {0, 101},
+        {440, 220}, {0, 15},
+        {659, 250}, {0, 921},
+        {659, 250}, {0, 102},
+        {659, 250}, {0, 102},
+        {523, 260}, {0, 208},
+        {494, 340}, {0, 129},
+        /* phrase 3: 7500..11250 ms */
+        {440, 250}, {0, 102},
+        {440, 250}, {0, 101},
+        {440, 220}, {0, 15},
+        {659, 250}, {0, 921},
+        {659, 250}, {0, 102},
+        {659, 250}, {0, 102},
+        {523, 260}, {0, 208},
+        {494, 340}, {0, 129},
     };
     static const note_t lap[] = {{988, 110}, {1319, 120}, {1568, 180}};
     switch (id) {
     case SND_CONFIRM: buzzer_play(confirm, 2); break;
     case SND_CALIB:   buzzer_play(calib, 4); break;
     case SND_FIX:     buzzer_play(fix, 3); break;
-    case SND_MAX_DUDUDU: buzzer_play(maxd, (int)(sizeof(maxd) / sizeof(maxd[0]))); break;
+    case SND_MAX_DUDUDU: play_melody(maxd, (int)(sizeof(maxd) / sizeof(maxd[0])), 1); break;
     case SND_LAP:     buzzer_play(lap, 3); break;
     default: break;
     }
