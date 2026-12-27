@@ -236,7 +236,10 @@
 /* ---------------- interaction timing (ms), identical to the web demo ------- */
 #define LONG_PRESS_MS   600
 #define REPEAT_MS       110
-#define DOUBLE_MS       260   /* two PUSH presses within this window = EV_DOUBLE */
+#define DOUBLE_MS       260   /* legacy double-click window */
+/* Multi-click discriminator for PUSH/OK: 1=EV_PRESS, 2=EV_DOUBLE, 3=EV_TRIPLE.
+ * Uses absolute esp_timer timing so it stays reliable at psave 10Hz. */
+#define MULTI_CLICK_MS  300
 
 /* ---------------- simulation (mirrors RC.CONFIG) ---------------- */
 #define TRK_N           480       /* resampled geometry points per track */

@@ -116,7 +116,7 @@ typedef struct {
 
     /* ---- per-screen scratch ---- */
     int sel, cursor, entered;
-    int set_brightness, set_ledcolor, set_ledbright; bool set_wifi, set_bt;
+    int set_brightness, set_ledbright; bool set_wifi, set_bt;
     bool power_save;           /* Settings 0: radios off, 30% backlight, 10% LED, 10Hz */
     int set_rfant;             /* RF antenna: 0 = internal, 1 = external (NVS rfant) */
     bool set_edit; int set_edit_old;   /* Settings value editing (left/right) */

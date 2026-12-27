@@ -1,5 +1,7 @@
 /* Input layer. Emits the exact same events as the web demo:
- *   PRESS   short press (on release)
+ *   PRESS   single short press (after multi-click timeout)
+ *   DOUBLE  two quick PUSH presses (after multi-click timeout)
+ *   TRIPLE  three quick PUSH presses (emitted immediately on 3rd release)
  *   LONG    held >= LONG_PRESS_MS
  *   REPEAT  continuous repeat for Up/Down after LONG
  *   RELEASED physical release
@@ -22,7 +24,7 @@ typedef enum {
     BTN_OK = BTN_PUSH,                 /* legacy alias used by the web demo */
     BTN_COUNT = 7
 } btn_id_t;
-typedef enum { EV_PRESS, EV_LONG, EV_REPEAT, EV_RELEASED, EV_DOUBLE } ev_type_t;
+typedef enum { EV_PRESS, EV_LONG, EV_REPEAT, EV_RELEASED, EV_DOUBLE, EV_TRIPLE } ev_type_t;
 
 typedef struct {
     ev_type_t type;

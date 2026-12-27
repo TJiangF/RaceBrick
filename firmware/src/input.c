@@ -17,8 +17,10 @@ typedef struct {
     float t0;
     bool  longFired;
     float nextRepeat;
-    bool  dblPending;     /* PUSH: a short press is waiting to see if a 2nd follows */
-    float dblDeadline;
+    /* PUSH/OK multi-click (absolute esp_timer timestamps, robust at 10Hz). */
+    int   clickCount;         /* 0 idle, 1 pending single, 2 pending double */
+    int64_t clickDeadlineUs;
+    int64_t clickSuppressUs;  /* ignore extra clicks right after a triple */
 } bstate_t;
 
 static bstate_t s_btn[BTN_COUNT];
@@ -68,8 +70,9 @@ void input_init(void) {
         s_btn[i].t0 = 0;
         s_btn[i].longFired = false;
         s_btn[i].nextRepeat = 0;
-        s_btn[i].dblPending = false;
-        s_btn[i].dblDeadline = 0;
+        s_btn[i].clickCount = 0;
+        s_btn[i].clickDeadlineUs = 0;
+        s_btn[i].clickSuppressUs = 0;
         s_raw[i] = false;
         s_logical[i] = false;
     }
@@ -142,8 +145,9 @@ void input_flush(void) {
         s_btn[i].t0 = 0;
         s_btn[i].longFired = false;
         s_btn[i].nextRepeat = 0;
-        s_btn[i].dblPending = false;
-        s_btn[i].dblDeadline = 0;
+        s_btn[i].clickCount = 0;
+        s_btn[i].clickDeadlineUs = 0;
+        s_btn[i].clickSuppressUs = 0;
     }
     s_enc_pending = 0;
     s_enc_acc = 0;
@@ -201,13 +205,26 @@ void input_release(btn_id_t b) {
     if (s->down) {
         if (!s->longFired) {
             if (b == BTN_PUSH) {
-                /* defer the single press briefly so a quick 2nd press = EV_DOUBLE */
-                if (s->dblPending && s_clock < s->dblDeadline) {
-                    s->dblPending = false;
-                    emit_locked(EV_DOUBLE, b);
+                int64_t now = esp_timer_get_time();
+                int64_t win = (int64_t)MULTI_CLICK_MS * 1000;
+                if (now < s->clickSuppressUs) {
+                    /* 4th+ click right after a triple: swallow it. */
+                } else if (s->clickCount > 0 && now <= s->clickDeadlineUs) {
+                    s->clickCount++;
+                    if (s->clickCount == 2) {
+                        s->clickDeadlineUs = now + win;
+                    } else if (s->clickCount >= 3) {
+                        s->clickCount = 0;
+                        s->clickDeadlineUs = 0;
+                        s->clickSuppressUs = now + win;
+                        emit_locked(EV_TRIPLE, b);
+                    }
                 } else {
-                    s->dblPending = true;
-                    s->dblDeadline = s_clock + DOUBLE_MS;
+                    /* Previous sequence timed out before input_tick ran. */
+                    if (s->clickCount == 1) emit_locked(EV_PRESS, b);
+                    else if (s->clickCount == 2) emit_locked(EV_DOUBLE, b);
+                    s->clickCount = 1;
+                    s->clickDeadlineUs = now + win;
                 }
             } else {
                 emit_locked(EV_PRESS, b);
@@ -220,18 +237,27 @@ void input_release(btn_id_t b) {
 }
 
 void input_tick(float dt_ms) {
+    int64_t now = esp_timer_get_time();
     portENTER_CRITICAL(&s_lock);
     s_clock += dt_ms;
     for (int i = 0; i < BTN_COUNT; i++) {
         bstate_t *s = &s_btn[i];
-        if (s->dblPending && !s->down && s_clock >= s->dblDeadline) {
-            s->dblPending = false;
-            emit_locked(EV_PRESS, (btn_id_t)i);   /* no 2nd press -> plain single */
+        if (i == BTN_PUSH && s->clickCount > 0 && !s->down &&
+            now >= s->clickDeadlineUs) {
+            if (s->clickCount == 1) emit_locked(EV_PRESS, BTN_PUSH);
+            else if (s->clickCount == 2) emit_locked(EV_DOUBLE, BTN_PUSH);
+            s->clickCount = 0;
+            s->clickDeadlineUs = 0;
         }
         if (!s->down) continue;
         float held = s_clock - s->t0;
         if (!s->longFired && held >= LONG_PRESS_MS) {
             s->longFired = true;
+            if (i == BTN_PUSH) {
+                /* A hold wins over any partial click sequence. */
+                s->clickCount = 0;
+                s->clickDeadlineUs = 0;
+            }
             emit_locked(EV_LONG, (btn_id_t)i);
             if (repeatable((btn_id_t)i)) s->nextRepeat = s_clock + REPEAT_MS;
         } else if (s->longFired && repeatable((btn_id_t)i)) {

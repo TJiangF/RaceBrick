@@ -106,7 +106,6 @@ static void open_vehicle_select(int after) {
     s_vehicle_after = after;
     app_go(SC_VEHICLE_SELECT, 1);
 }
-static const char *LED_COLOR_NAMES[4] = {"COLOR", "WHITE", "RED", "GREEN"};
 static bool race_begin_raw_current(void);
 static void cb_race_del_oldest_yes(void);
 static void cb_race_del_oldest_no(void);
@@ -1104,7 +1103,7 @@ static void render_track_edit(void) {
  * The visible structure is now: root (BRIGHTNESS, POWER SAVE + 5 categories),
  * category subpages, with a 4.5-row scrolling viewport. */
 enum {
-    SET_PS = 0, SET_AUDIOOUT, SET_BRIGHT, SET_LEDCOL, SET_LEDBR, SET_THEME, SET_WIFI, SET_BT,
+    SET_PS = 0, SET_AUDIOOUT, SET_BRIGHT, SET_LEDBR, SET_THEME, SET_WIFI, SET_BT,
     SET_SOUND, SET_GPS, SET_LAUNCHG, SET_IMUDBG, SET_GPSDBG, SET_CHINAMAP,
     SET_UISTYLE, SET_BTNDBG, SET_FLASH, SET_COVER, SET_MEDIACOL, SET_LANG,
     SET_RFANT, SET_4GTEST, SETTINGS_COUNT
@@ -1115,7 +1114,7 @@ enum {
 };
 static const char *settings_key(int i) {
     static const char *k[SETTINGS_COUNT] = {
-        "POWER SAVE", "AUDIO OUT", "BRIGHTNESS", "LED COLOR", "LED BRIGHT", "THEME",
+        "POWER SAVE", "AUDIO OUT", "BRIGHTNESS", "LED BRIGHT", "THEME",
         "WIFI SETUP", "BLUETOOTH", "SOUND", "GPS RATE", "LAUNCH G",
         "IMU DEBUG", "GPS DEBUG", "CHINA MAP", "UI STYLE", "BTN DEBUG",
         "FLASH MAP", "COVER TEST", "MEDIA COLOR", "LANGUAGE", "RF ANTENNA",
@@ -1129,7 +1128,6 @@ static void settings_val(int i, char *out) {
     case SET_PS: strcpy(out, g.power_save ? "ON" : "OFF"); break;
     case SET_AUDIOOUT: strcpy(out, g.audio_out ? "SPEAKER" : "HEADPHONE"); break;
     case SET_BRIGHT: snprintf(out, 16, "%d%%", app_effective_brightness()); break;
-    case SET_LEDCOL: strcpy(out, LED_COLOR_NAMES[g.set_ledcolor]); break;
     case SET_LEDBR: snprintf(out, 16, "%d%%", app_effective_led_brightness()); break;
     case SET_THEME: strcpy(out, g.theme_light ? "LIGHT" : "DARK"); break;
     case SET_WIFI: strcpy(out, g.power_save ? "OFF" : ">"); break;
@@ -1160,8 +1158,8 @@ static void settings_val(int i, char *out) {
 
 /* Root: BRIGHTNESS, POWER SAVE, then 5 category rows (root index 2..6 maps
  * to category 1..5). Subpage orders strictly follow the user-confirmed spec. */
-static const int settings_display_ids[6] = {
-    SET_THEME, SET_UISTYLE, SET_MEDIACOL, SET_LEDCOL, SET_LEDBR, SET_LANG
+static const int settings_display_ids[5] = {
+    SET_THEME, SET_UISTYLE, SET_MEDIACOL, SET_LEDBR, SET_LANG
 };
 static const int settings_conn_ids[4] = {
     SET_WIFI, SET_BT, SET_RFANT, SET_4GTEST
@@ -1186,7 +1184,7 @@ static const char *settings_cat_names[5] = {
 static int settings_page_len(void) {
     switch (g.settings_cat) {
     case SET_CAT_ROOT: return SETTINGS_ROOT_COUNT;
-    case SET_CAT_DISPLAY: return 6;
+    case SET_CAT_DISPLAY: return 5;
     case SET_CAT_CONNECTIVITY: return 4;
     case SET_CAT_AUDIO: return 2;
     case SET_CAT_DRIVE: return 2;
@@ -3344,6 +3342,8 @@ static void media_lyric_menu(void) {
 }
 
 static void media_exec(const char *cmd, const char *msg, int hit) {
+    ESP_LOGI("media", "exec %s (hit=%d) bt_subscribed=%d", cmd, hit,
+             btmap_subscribed() ? 1 : 0);
     if (!btmap_subscribed()) { app_toast("NO BT LINK"); return; }
     s_media_hit = hit;
     s_media_hit_us = esp_timer_get_time();
@@ -3372,7 +3372,14 @@ static void render_media(void) {
         return;
     }
     gfx_fill(0, 0, CW, CH, media_bg_color());
-    gfx_text(10, 1, "ROT VOL - PUSH PLAY - HOLD MENU", PAL.dim, 0);
+    {
+        const char *hint = i18n_tr("PUSH PLAY 2x NEXT 3x PREV");
+        char hb[64];
+        int avail = app_top_chrome_left() - 8 - 4;
+        if (avail < 80) avail = 80;
+        fit_text_width(hb, sizeof hb, hint, avail, 0);
+        gfx_text(8, 1, hb, PAL.dim, 0);
+    }
     bool playing = btmap_media_playing();
     uint16_t accent = btmap_album_accent565();
     uint16_t bar_col = accent ? accent :
@@ -4801,6 +4808,16 @@ void screens_handle(const event_t *ev) {
             if (ev->button == BTN_PUSH) g.entered = true;
             else if (ev->button == BTN_BACK) app_back();
         } else {
+            if (ev->type == EV_DOUBLE &&
+                (ev->button == BTN_PUSH || ev->button == BTN_OK)) {
+                media_exec("NEXT", "NEXT", 2);     /* 2x PUSH = next track */
+                return;
+            }
+            if (ev->type == EV_TRIPLE &&
+                (ev->button == BTN_PUSH || ev->button == BTN_OK)) {
+                media_exec("PREV", "PREV", 0);     /* 3x PUSH = previous track */
+                return;
+            }
             if (ev->type != EV_PRESS) return;
             if (ev->button == BTN_BACK) { app_back(); return; }
             int hit = -1;
@@ -5150,7 +5167,6 @@ void screens_handle(const event_t *ev) {
                     buzzer_set_output_mode(g.audio_out ? BUZZER_OUT_SPEAKER : BUZZER_OUT_HEADPHONE);
                     app_toast(g.audio_out ? "SPEAKER" : "HEADPHONE");
                 }
-                else if (id == SET_LEDCOL) g.set_ledcolor = (g.set_ledcolor + 1) % 4;
                 else if (id == SET_THEME) { g.theme_light = !g.theme_light; theme_set(g.theme_light); }
                 else if (id == SET_WIFI) {
                     if (g.power_save) app_toast("POWER SAVE ON");
@@ -5211,7 +5227,7 @@ void screens_handle(const event_t *ev) {
                         app_toast("4G TEST BUSY");
                     }
                 }
-                if (id == SET_AUDIOOUT || id == SET_LEDCOL || id == SET_THEME ||
+                if (id == SET_AUDIOOUT || id == SET_THEME ||
                     id == SET_BT || id == SET_GPS || id == SET_UISTYLE ||
                     id == SET_LANG || id == SET_RFANT)
                     app_save_settings();

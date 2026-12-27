@@ -485,7 +485,8 @@ static bool home_nav_blocked(void) {
 void app_dispatch(const event_t *ev) {
     if (netcfg_transfer_active()) return;
     if (input_boot_locked()) {
-        if (ev->type == EV_PRESS || ev->type == EV_LONG || ev->type == EV_DOUBLE)
+        if (ev->type == EV_PRESS || ev->type == EV_LONG || ev->type == EV_DOUBLE ||
+            ev->type == EV_TRIPLE)
             app_boot_cal_ignored(ev->button);
         return;
     }
@@ -821,10 +822,10 @@ static void ledfx_update(void) {
     case SC_SETTINGS:
         if (g.set_edit) {
             float p = 0;
-            /* Root row 0 = BRIGHTNESS; DISPLAY row 4 = LED BRIGHT;
+            /* Root row 0 = BRIGHTNESS; DISPLAY row 3 = LED BRIGHT;
              * DRIVE & SENSORS row 1 = LAUNCH G. */
             if (g.settings_cat == 0 && g.sel == 0) p = g.set_brightness / 100.0f;
-            else if (g.settings_cat == 1 && g.sel == 4) p = g.set_ledbright / 100.0f;
+            else if (g.settings_cat == 1 && g.sel == 3) p = g.set_ledbright / 100.0f;
             else if (g.settings_cat == 4 && g.sel == 1) p = (g.perf_trig_g100 - 5) / 45.0f;
             ledfx_white_bar(p, true);
         } else {
@@ -1067,7 +1068,7 @@ static uint32_t static_screen_key(scid_t id, bool *cacheable) {
         for (int si = 0; si < 5; si++) KH(g.settings_cat_sel[si]);
         KH(g.power_save);
         KH(g.audio_out);
-        KH(g.set_brightness); KH(g.set_ledcolor); KH(g.set_ledbright);
+        KH(g.set_brightness); KH(g.set_ledbright);
         KH(g.set_bt); KH(g.gps_rate_hz); KH(g.perf_trig_g100);
         KH(g.theme_light); KH(g.ui_style); KH(g.set_lang);
         KH(rf_switch_get());
@@ -1231,7 +1232,6 @@ static void settings_load(void) {
     if (nvs_get_i32(h, "uistyle", &v) == ESP_OK) g.ui_style = v ? 1 : 0;
     if (nvs_get_i32(h, "lang", &v) == ESP_OK) g.set_lang = v ? 1 : 0;
     if (nvs_get_i32(h, "bl", &v) == ESP_OK) g.set_brightness = v;
-    if (nvs_get_i32(h, "ledcol", &v) == ESP_OK) g.set_ledcolor = v;
     if (nvs_get_i32(h, "ledbr", &v) == ESP_OK) g.set_ledbright = v;
     if (nvs_get_i32(h, "wifi", &v) == ESP_OK) g.set_wifi = v ? 1 : 0;
     if (nvs_get_i32(h, "bt2", &v) == ESP_OK) g.set_bt = v ? 1 : 0;
@@ -1275,7 +1275,6 @@ void app_save_settings(void) {
     nvs_set_i32(h, "uistyle", g.ui_style);
     nvs_set_i32(h, "lang", g.set_lang);
     nvs_set_i32(h, "bl", g.set_brightness);
-    nvs_set_i32(h, "ledcol", g.set_ledcolor);
     nvs_set_i32(h, "ledbr", g.set_ledbright);
     nvs_set_i32(h, "wifi", g.set_wifi);
     nvs_set_i32(h, "bt2", g.set_bt);
@@ -1424,7 +1423,6 @@ void app_init(void) {
     u_srand(g.seed);
     g.simSpeed = 1.0f;
     g.set_brightness = START_BRIGHTNESS;
-    g.set_ledcolor = 0;
     g.set_ledbright = START_LED_BRIGHT;
     g.set_sound_vol = START_SOUND_VOL;
     g.audio_out = 0;   /* default HEADPHONE (preserves previous tuned output) */
@@ -1703,7 +1701,7 @@ void app_autopilot(float dt) {
         /* note: sel starts on BRIGHTNESS (row 0); move down first so the demo
          * never touches the backlight while we are testing brightness = 0 */
         if (s_auto_step == 0 && s_auto_t > 1.4f) { auto_tap(BTN_OK); s_auto_step = 1; s_auto_t = 0; }
-        else if (s_auto_step == 1 && s_auto_t > 0.8f) { auto_tap(BTN_DOWN); s_auto_step = 2; s_auto_t = 0; }  /* LED COLOR */
+        else if (s_auto_step == 1 && s_auto_t > 0.8f) { auto_tap(BTN_DOWN); s_auto_step = 2; s_auto_t = 0; }  /* next row */
         else if (s_auto_step == 2 && s_auto_t > 0.8f) { auto_tap(BTN_DOWN); s_auto_step = 3; s_auto_t = 0; }  /* THEME */
         else if (s_auto_step == 3 && s_auto_t > 1.0f) { auto_tap(BTN_PUSH); s_auto_step = 4; s_auto_t = 0; }  /* toggle theme */
         else if (s_auto_step >= 4 && s_auto_step <= 7 && s_auto_t > 0.6f) { auto_tap(BTN_DOWN); s_auto_step++; s_auto_t = 0; } /* -> GNSS */
