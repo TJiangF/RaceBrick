@@ -157,6 +157,9 @@
 #define PIN_ENC_B     15
 #define ENC_EDGES_PER_DETENT 2
 #define ENC_DIR       1
+/* Ignore input events for this long after the main loop starts (cold-power
+ * button/encoder transients must never skip the boot IMU calibration screen). */
+#define BOOT_INPUT_LOCK_MS 450
 
 /* Keep the RaceBrick-XXXX SoftAP available even without saved home WiFi, so
  * the phone can connect directly for track/session sync. */

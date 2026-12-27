@@ -3,6 +3,7 @@
 #include "driver/gpio.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "esp_timer.h"
 
 #ifndef ENC_EDGES_PER_DETENT
 #define ENC_EDGES_PER_DETENT 2
@@ -31,6 +32,12 @@ static bool s_raw[BTN_COUNT];
 static bool s_logical[BTN_COUNT];
 static bool s_home_down;
 static bool s_home_mod;     /* HOME used with encoder: no BTN_HOME on release */
+static bool s_home_swallow; /* HOME held at boot/lock: swallow release tap */
+static int64_t s_lock_until_us;
+static uint32_t s_lock_total_ms;
+static int s_drop_lock;
+static int s_drop_flush;
+static int s_drop_btn = -1;
 static int  s_enc_prev;
 static int  s_enc_count;
 static int  s_enc_pending;
@@ -70,7 +77,12 @@ void input_init(void) {
     s_clock = 0;
     s_home_down = false;
     s_home_mod = false;
+    s_home_swallow = false;
     s_enc_acc = 0;
+    s_drop_lock = s_drop_flush = 0;
+    s_drop_btn = -1;
+    s_lock_total_ms = BOOT_INPUT_LOCK_MS;
+    s_lock_until_us = esp_timer_get_time() + (int64_t)BOOT_INPUT_LOCK_MS * 1000;
 
 #if BTN_ENABLE
     const int pins[3] = {PIN_BTN_PUSH, PIN_BTN_BACK, PIN_HOME};
@@ -84,6 +96,9 @@ void input_init(void) {
         };
         gpio_config(&cfg);
     }
+    /* Cold-power settle: let the pull-ups/RC debounce reach a steady level
+     * before taking the initial key state. */
+    vTaskDelay(pdMS_TO_TICKS(12));
     int lv_push = gpio_get_level((gpio_num_t)PIN_BTN_PUSH);
     int lv_back = gpio_get_level((gpio_num_t)PIN_BTN_BACK);
     int lv_home = gpio_get_level((gpio_num_t)PIN_HOME);
@@ -93,6 +108,8 @@ void input_init(void) {
     s_logical[BTN_PUSH] = s_raw[BTN_PUSH];
     s_logical[BTN_BACK] = s_raw[BTN_BACK];
     s_home_down = s_raw[BTN_HOME];
+    /* A key already held at boot is never treated as a fresh tap on release. */
+    s_home_swallow = s_home_down;
 
     const int enc_pins[2] = {PIN_ENC_A, PIN_ENC_B};
     for (int i = 0; i < 2; i++) {
@@ -113,6 +130,55 @@ void input_init(void) {
     s_enc_acc = 0;
     xTaskCreate(button_task, "buttons", 3072, NULL, 5, NULL);
 #endif
+}
+
+void input_flush(void) {
+    portENTER_CRITICAL(&s_lock);
+    int q = (s_tail - s_head + QN) % QN;
+    s_drop_flush += q;
+    s_head = s_tail = 0;
+    for (int i = 0; i < BTN_COUNT; i++) {
+        s_btn[i].down = false;
+        s_btn[i].t0 = 0;
+        s_btn[i].longFired = false;
+        s_btn[i].nextRepeat = 0;
+        s_btn[i].dblPending = false;
+        s_btn[i].dblDeadline = 0;
+    }
+    s_enc_pending = 0;
+    s_enc_acc = 0;
+    s_home_mod = false;
+    if (s_raw[BTN_HOME]) {
+        s_home_down = true;
+        s_home_swallow = true;
+    } else {
+        s_home_down = false;
+        s_home_swallow = false;
+    }
+    s_logical[BTN_PUSH] = s_raw[BTN_PUSH];
+    s_logical[BTN_BACK] = s_raw[BTN_BACK];
+    portEXIT_CRITICAL(&s_lock);
+}
+
+void input_lock(uint32_t ms) {
+    if (ms > 5000) ms = 5000;
+    s_lock_total_ms = ms;
+    s_lock_until_us = esp_timer_get_time() + (int64_t)ms * 1000;
+}
+
+bool input_boot_locked(void) {
+    return esp_timer_get_time() < s_lock_until_us;
+}
+
+void input_boot_diag(int *scan_dropped, int *flush_dropped, int *last_btn,
+                     int *lock_remaining_ms, int *lock_total_ms) {
+    int64_t rem = s_lock_until_us - esp_timer_get_time();
+    if (rem < 0) rem = 0;
+    if (scan_dropped) *scan_dropped = s_drop_lock;
+    if (flush_dropped) *flush_dropped = s_drop_flush;
+    if (last_btn) *last_btn = s_drop_btn;
+    if (lock_remaining_ms) *lock_remaining_ms = (int)(rem / 1000);
+    if (lock_total_ms) *lock_total_ms = (int)s_lock_total_ms;
 }
 
 void input_press(btn_id_t b) {
@@ -257,10 +323,13 @@ static void input_scan_once(void) {
         -1,  0,  0,  1,
          0,  1, -1,  0,
     };
-
     int push_next = -1, back_next = -1;   /* -1 none, 0 release, 1 press */
+    bool locked = (esp_timer_get_time() < s_lock_until_us);
 
     portENTER_CRITICAL(&s_lock);
+    bool push_prev = s_logical[BTN_PUSH];
+    bool back_prev = s_logical[BTN_BACK];
+    bool home_prev = s_home_down;
     s_raw[BTN_PUSH] = push;
     s_raw[BTN_BACK] = back;
     s_raw[BTN_HOME] = home;
@@ -269,6 +338,32 @@ static void input_scan_once(void) {
     int eq = qdec[(s_enc_prev << 2) | estate];
     s_enc_prev = estate;
     s_enc_count += eq;
+
+    if (locked) {
+        /* Boot hygiene: absorb cold-power transients and held keys without
+         * emitting any event; resync state so release does not become a tap. */
+        if ((push && !push_prev) || (back && !back_prev) ||
+            (home && !home_prev) || eq != 0) {
+            s_drop_lock++;
+            if (push && !push_prev) s_drop_btn = BTN_PUSH;
+            else if (back && !back_prev) s_drop_btn = BTN_BACK;
+            else if (home && !home_prev) s_drop_btn = BTN_HOME;
+            else s_drop_btn = eq > 0 ? BTN_DOWN : BTN_UP;
+        }
+        s_home_down = home;
+        s_home_mod = false;
+        s_home_swallow = home;
+        s_logical[BTN_PUSH] = push;
+        s_logical[BTN_BACK] = back;
+        /* Note: do not clear s_btn[] here; injected input_press()/release() is
+         * filtered by app_dispatch's input_boot_locked() guard and counted in
+         * boot_cal ignored=..., while physical keys are suppressed above. */
+        s_enc_pending = 0;
+        s_enc_acc = 0;
+        portEXIT_CRITICAL(&s_lock);
+        return;
+    }
+
     s_enc_pending += eq;
     s_enc_acc += eq;
 
@@ -280,6 +375,7 @@ static void input_scan_once(void) {
         int step = s_enc_acc > 0 ? 1 : -1;
         s_enc_acc -= step * ENC_EDGES_PER_DETENT;
         int dir = step * (ENC_DIR < 0 ? -1 : 1);
+        if (s_home_swallow) continue;   /* ignore rotation while boot-held HOME */
         if (home) {
             s_home_mod = true;
             emit_locked(EV_PRESS, dir > 0 ? BTN_RIGHT : BTN_LEFT);
@@ -290,8 +386,9 @@ static void input_scan_once(void) {
 
     /* Plain HOME tap (released without rotating) -> BTN_HOME. */
     if (s_home_down && !home) {
-        if (!s_home_mod) emit_locked(EV_PRESS, BTN_HOME);
+        if (!s_home_mod && !s_home_swallow) emit_locked(EV_PRESS, BTN_HOME);
         s_home_mod = false;
+        s_home_swallow = false;
     }
     if (!home) s_home_mod = false;
     s_home_down = home;

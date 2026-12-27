@@ -15,6 +15,7 @@
  */
 #pragma once
 #include <stdbool.h>
+#include <stdint.h>
 
 typedef enum {
     BTN_UP = 0, BTN_DOWN, BTN_LEFT, BTN_RIGHT, BTN_PUSH, BTN_BACK, BTN_HOME,
@@ -41,6 +42,13 @@ typedef struct {
 
 void input_init(void);
 void input_tick(float dt_ms);
+/* Startup hygiene: clear queued events / held state, and ignore new presses
+ * until the boot lock expires. Diagnostics are exposed for `sys boot_cal`. */
+void input_flush(void);
+void input_lock(uint32_t ms);
+bool input_boot_locked(void);
+void input_boot_diag(int *scan_dropped, int *flush_dropped, int *last_btn,
+                     int *lock_remaining_ms, int *lock_total_ms);
 void input_poll_hw(void);              /* kept for compatibility; BTN_ENABLE uses a 1 kHz task */
 void input_press(btn_id_t b);
 void input_release(btn_id_t b);

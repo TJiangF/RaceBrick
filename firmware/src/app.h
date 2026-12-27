@@ -313,6 +313,13 @@ void app_save_settings(void);
 
 /* Apply a real MPU6050 boot sample: zero bias + gravity-referenced axes. */
 void app_apply_imu_reference(const imu6_t *mean);
+/* Boot calibration diagnostics (RTC-backed, printed by dbgcon `sys`). */
+void app_boot_cal_report(char *out, int cap);
+void app_boot_cal_enter(void);
+void app_boot_cal_leave(int to_screen);
+void app_boot_cal_complete(const char *how);
+void app_boot_cal_skip(btn_id_t key, const char *reason);
+void app_boot_cal_ignored(btn_id_t key);
 /* Project raw chip acceleration into vehicle axes; returns false if no basis. */
 bool app_imu_axes(float ax, float ay, float az, float *right, float *forward, float *up);
 

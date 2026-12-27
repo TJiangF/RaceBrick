@@ -2,6 +2,8 @@
 #include "config.h"
 #include "driver/i2c_master.h"
 #include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 
 static const char *TAG = "mpu6050";
 
@@ -53,6 +55,14 @@ bool mpu6050_init(void) {
             wr(0x1C, 0x00);   /* ACCEL_CONFIG: +/-2 g */
             s_ok = true;
             ESP_LOGI(TAG, "MPU6050 found @0x%02X (WHO_AM_I=0x%02X)", addr, who);
+            /* Cold-power wake settling: PWR_MGMT_1 leaves sleep after ~30 ms
+             * and the DLPF/accel output takes a few 125 Hz frames to settle. */
+            vTaskDelay(pdMS_TO_TICKS(100));
+            for (int i = 0; i < 8; i++) {
+                mpu6050_read_raw_counts(NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+                vTaskDelay(pdMS_TO_TICKS(8));
+            }
+            ESP_LOGI(TAG, "MPU6050 ready (100ms wake wait + 8 discarded frames)");
             return true;
         }
         ESP_LOGW(TAG, "no MPU6050 @0x%02X (WHO_AM_I=0x%02X)", addr, who);

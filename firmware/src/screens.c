@@ -3574,31 +3574,45 @@ static bool imu_win_is_stable(void) {
             if (fabsf(dg) > pg) pg = fabsf(dg);
         }
     }
-    /* 6.0 board reports a rest gravity magnitude of ~1.242 g (sensor offset /
-     * scale differs from nominal 1.0 g), so compare against the boot reference
-     * magnitude recorded in app_init (g.i_ox/i_oy/i_oz) instead of a fixed 1 g.
-     * Low variance / peak / gyro checks still reject real motion. */
-    float amag = sqrtf(ma[0] * ma[0] + ma[1] * ma[1] + ma[2] * ma[2]);
-    float ref_mag = sqrtf(g.i_ox * g.i_ox + g.i_oy * g.i_oy + g.i_oz * g.i_oz);
-    float expect = ref_mag;
-    float tol = IMU_STABLE_GRAVITY;
-    if (!(ref_mag > 0.5f && ref_mag < 3.0f)) {   /* no valid boot reference */
-        expect = 1.0f;
-        tol = 0.30f;
-    }
-    if (fabsf(amag - expect) > tol) {
-        static int64_t last_grav_warn;
-        int64_t now = esp_timer_get_time();
-        if (now - last_grav_warn > 2000000) {
-            last_grav_warn = now;
-            ESP_LOGW("imu", "not still: |a|=%.3f ref=%.3f tol=%.2f", amag, expect, tol);
-        }
-        return false;
-    }
+    /* Reject real motion first (peak + variance + gyro). The gravity check
+     * below only catches weird/static sensor states and never blocks motion
+     * rejection. */
     if (pa > IMU_STABLE_PEAK_A || pg > IMU_STABLE_PEAK_G) return false;
     for (int k = 0; k < 3; k++) {
         if (sqrtf(va[k] / (float)s_imu_win_n) > IMU_STABLE_TILT) return false;
         if (sqrtf(vg[k] / (float)s_imu_win_n) > IMU_STABLE_GYRO) return false;
+    }
+
+    /* 6.0 board reports a rest gravity magnitude of ~1.22 g (sensor offset /
+     * scale differs from nominal 1.0 g), so compare against the boot reference
+     * magnitude recorded in app_init (g.i_ox/i_oy/i_oz) instead of a fixed 1 g.
+     * If the boot reference is invalid (<0.5 or >3) or differs from the stable
+     * window by >0.30 g, fall back to the low-variance stable window (the
+     * completed calibration replaces the reference with its stable mean). */
+    float amag = sqrtf(ma[0] * ma[0] + ma[1] * ma[1] + ma[2] * ma[2]);
+    float ref_mag = sqrtf(g.i_ox * g.i_ox + g.i_oy * g.i_oy + g.i_oz * g.i_oz);
+    bool ref_ok = (ref_mag > 0.5f && ref_mag < 3.0f);
+    bool ref_far = ref_ok && fabsf(amag - ref_mag) > 0.30f;
+    if (!ref_ok || ref_far) {
+        if (amag < 0.5f || amag > 3.0f) return false;
+        static int64_t last_ref_warn;
+        int64_t now = esp_timer_get_time();
+        if (now - last_ref_warn > 2000000) {
+            last_ref_warn = now;
+            ESP_LOGW("imu", "boot ref fallback: |a|=%.3f ref=%.3f (%s); using stable window",
+                     amag, ref_mag, ref_ok ? "diff>0.30" : "invalid");
+        }
+        return true;
+    }
+    if (fabsf(amag - ref_mag) > IMU_STABLE_GRAVITY) {
+        static int64_t last_grav_warn;
+        int64_t now = esp_timer_get_time();
+        if (now - last_grav_warn > 2000000) {
+            last_grav_warn = now;
+            ESP_LOGW("imu", "not still: |a|=%.3f ref=%.3f tol=%.2f",
+                     amag, ref_mag, IMU_STABLE_GRAVITY);
+        }
+        return false;
     }
     return true;
 }
@@ -4059,6 +4073,7 @@ void screens_update(float dt) {
                 g.imu_progress = IMU_CALIB_MS;
                 g.imu_phase = 1;
                 g.imu_doneTimer = 0.8f;
+                app_boot_cal_complete("auto");
                 app_toast("IMU CALIBRATED");
                 if (g.set_snd_calib) buzzer_play_id(SND_CALIB);
             }
@@ -5662,6 +5677,7 @@ void screens_handle(const event_t *ev) {
             app_apply_imu_reference(&m);
             g.i_gmax = 0;
             g.imu_phase = 1; g.imu_doneTimer = 0.8f; g.imu_progress = IMU_CALIB_MS;
+            app_boot_cal_complete("push");
             app_toast("IMU CALIBRATED");
             if (g.set_snd_calib) buzzer_play_id(SND_CALIB);
         } else if (ev->type == EV_DOUBLE && ev->button == BTN_PUSH) {   /* 2x push = resample */
@@ -5670,6 +5686,7 @@ void screens_handle(const event_t *ev) {
             mpu_clear_calibration(&g.imu);
             app_toast("RESAMPLING");
         } else if (ev->button == BTN_BACK) {
+            app_boot_cal_skip(BTN_BACK, "back_key");
             app_toast("IMU SKIPPED");
             app_go_home_to(0);
         }

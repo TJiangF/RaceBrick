@@ -725,6 +725,11 @@ static void cmd_sys(void) {
     printf("    imu_phase=%d stable=%d progress=%.0f/%.0f ns=%d\n",
            g.imu_phase, g.imu_stable, (double)g.imu_progress, (double)IMU_CALIB_MS,
            g.imu_ns);
+    {
+        char bc[640];
+        app_boot_cal_report(bc, sizeof bc);
+        printf("    %s\n", bc);
+    }
     char ui[512];
     screens_dbg_ui(ui, sizeof ui);
     printf("    ui: %s\n", ui);

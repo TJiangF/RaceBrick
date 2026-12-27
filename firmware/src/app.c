@@ -38,12 +38,213 @@
 #include "esp_random.h"
 #include "esp_timer.h"
 #include "esp_log.h"
+#include "esp_attr.h"
+#include "esp_system.h"
 #include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
 app_t g;
 volatile bool g_ui_freeze = false;
+
+/* ================= boot IMU-CALIB diagnostics ================= */
+/* RTC_NOINIT survives software resets (and watchdog resets) without NVS wear.
+ * Cold power may leave garbage/invalid magic; current boot is still recorded. */
+#define BOOT_CAL_MAGIC 0x42434C32u
+typedef struct {
+    uint32_t magic;
+    uint32_t seq;
+    int32_t  last_reset_reason;
+    int32_t  last_entered;
+    int32_t  last_completed;
+    int32_t  last_skip_key;
+    char     last_skip_reason[24];
+    char     last_complete_via[12];
+    int64_t  last_screen_ms;
+    int32_t  this_reset_reason;
+    int32_t  this_entered;
+    int32_t  this_completed;
+    int32_t  this_skip_key;
+    char     this_skip_reason[24];
+    char     this_complete_via[12];
+    int64_t  this_enter_us;
+    int64_t  this_enter_ms;
+    int64_t  this_leave_us;
+    int64_t  this_screen_ms;
+    int32_t  this_ignored;
+    int32_t  this_last_ignored_key;
+} boot_cal_rtc_t;
+
+static RTC_NOINIT_ATTR boot_cal_rtc_t s_bootcal;
+static bool s_bootcal_ready;
+
+static const char *bootcal_key_name(int k) {
+    switch (k) {
+    case BTN_UP: return "UP";
+    case BTN_DOWN: return "DOWN";
+    case BTN_LEFT: return "LEFT";
+    case BTN_RIGHT: return "RIGHT";
+    case BTN_PUSH: return "PUSH";
+    case BTN_BACK: return "BACK";
+    case BTN_HOME: return "HOME";
+    default: return "-";
+    }
+}
+
+static const char *bootcal_reset_name(int r) {
+    switch (r) {
+    case 1: return "poweron";
+    case 2: return "ext";
+    case 3: return "sw";
+    case 4: return "panic";
+    case 5: return "int_wdt";
+    case 6: return "task_wdt";
+    case 7: return "wdt";
+    case 8: return "deepsleep";
+    case 9: return "brownout";
+    default: return "other";
+    }
+}
+
+static void boot_cal_begin(void) {
+    if (s_bootcal_ready) return;
+    s_bootcal_ready = true;
+    boot_cal_rtc_t prev;
+    bool have = (s_bootcal.magic == BOOT_CAL_MAGIC);
+    if (have) prev = s_bootcal;
+    else memset(&prev, 0, sizeof prev);
+    memset(&s_bootcal, 0, sizeof s_bootcal);
+    s_bootcal.magic = BOOT_CAL_MAGIC;
+    s_bootcal.seq = have ? prev.seq + 1 : 1;
+    if (have) {
+        s_bootcal.last_reset_reason = prev.this_reset_reason;
+        s_bootcal.last_entered = prev.this_entered;
+        s_bootcal.last_completed = prev.this_completed;
+        s_bootcal.last_skip_key = prev.this_skip_key;
+        snprintf(s_bootcal.last_skip_reason, sizeof s_bootcal.last_skip_reason,
+                 "%s", prev.this_skip_reason[0] ? prev.this_skip_reason : "-");
+        snprintf(s_bootcal.last_complete_via, sizeof s_bootcal.last_complete_via,
+                 "%s", prev.this_complete_via[0] ? prev.this_complete_via : "-");
+        s_bootcal.last_screen_ms = prev.this_screen_ms;
+    } else {
+        s_bootcal.last_reset_reason = -1;
+        s_bootcal.last_entered = -1;
+        s_bootcal.last_completed = -1;
+        s_bootcal.last_skip_key = -1;
+        snprintf(s_bootcal.last_skip_reason, sizeof s_bootcal.last_skip_reason, "no_rtc_prev");
+        snprintf(s_bootcal.last_complete_via, sizeof s_bootcal.last_complete_via, "-");
+        s_bootcal.last_screen_ms = -1;
+    }
+    s_bootcal.this_reset_reason = (int32_t)esp_reset_reason();
+    s_bootcal.this_skip_key = -1;
+    s_bootcal.this_last_ignored_key = -1;
+    ESP_LOGI("bootcal",
+             "begin seq=%u reset=%d(%s) last(entered=%d completed=%d skip=%s(%d) reason=%s screen_ms=%lld)",
+             (unsigned)s_bootcal.seq, (int)s_bootcal.this_reset_reason,
+             bootcal_reset_name((int)s_bootcal.this_reset_reason),
+             (int)s_bootcal.last_entered, (int)s_bootcal.last_completed,
+             bootcal_key_name((int)s_bootcal.last_skip_key),
+             (int)s_bootcal.last_skip_key, s_bootcal.last_skip_reason,
+             (long long)s_bootcal.last_screen_ms);
+}
+
+void app_boot_cal_enter(void) {
+    boot_cal_begin();
+    int64_t now = esp_timer_get_time();
+    s_bootcal.this_entered = 1;
+    s_bootcal.this_completed = 0;
+    s_bootcal.this_skip_key = -1;
+    s_bootcal.this_skip_reason[0] = 0;
+    s_bootcal.this_complete_via[0] = 0;
+    s_bootcal.this_enter_us = now;
+    s_bootcal.this_enter_ms = now / 1000;
+    s_bootcal.this_leave_us = 0;
+    s_bootcal.this_screen_ms = 0;
+    int sd = 0, fd = 0, lb = -1, lr = 0, lt = 0;
+    input_boot_diag(&sd, &fd, &lb, &lr, &lt);
+    ESP_LOGI("bootcal",
+             "ENTER IMU_CALIB reset=%d(%s) uptime=%lldms lock_rem=%dms scan_drop=%d flush_drop=%d last_drop=%s",
+             (int)s_bootcal.this_reset_reason,
+             bootcal_reset_name((int)s_bootcal.this_reset_reason),
+             (long long)(now / 1000), lr, sd, fd, bootcal_key_name(lb));
+}
+
+void app_boot_cal_leave(int to_screen) {
+    if (!s_bootcal_ready || !s_bootcal.this_entered || s_bootcal.this_leave_us != 0) return;
+    int64_t now = esp_timer_get_time();
+    s_bootcal.this_leave_us = now;
+    s_bootcal.this_screen_ms = (now - s_bootcal.this_enter_us) / 1000;
+    if (!s_bootcal.this_completed && s_bootcal.this_skip_key < 0) {
+        s_bootcal.this_skip_key = -1;
+        snprintf(s_bootcal.this_skip_reason, sizeof s_bootcal.this_skip_reason,
+                 "left_to_%d", to_screen);
+    }
+    ESP_LOGI("bootcal", "LEAVE IMU_CALIB to=%d completed=%d via=%s skip=%s(%d) reason=%s screen_ms=%lld",
+             to_screen, (int)s_bootcal.this_completed,
+             s_bootcal.this_complete_via[0] ? s_bootcal.this_complete_via : "-",
+             bootcal_key_name((int)s_bootcal.this_skip_key),
+             (int)s_bootcal.this_skip_key,
+             s_bootcal.this_skip_reason[0] ? s_bootcal.this_skip_reason : "-",
+             (long long)s_bootcal.this_screen_ms);
+}
+
+void app_boot_cal_complete(const char *how) {
+    if (!s_bootcal_ready) return;
+    s_bootcal.this_completed = 1;
+    snprintf(s_bootcal.this_complete_via, sizeof s_bootcal.this_complete_via,
+             "%s", how && *how ? how : "unknown");
+    ESP_LOGI("bootcal", "COMPLETE via=%s since_enter=%lldms ns=%d",
+             s_bootcal.this_complete_via,
+             s_bootcal.this_enter_us ? (long long)((esp_timer_get_time() - s_bootcal.this_enter_us) / 1000) : 0,
+             g.imu_ns);
+}
+
+void app_boot_cal_skip(btn_id_t key, const char *reason) {
+    if (!s_bootcal_ready) return;
+    s_bootcal.this_completed = 0;
+    s_bootcal.this_skip_key = (int32_t)key;
+    snprintf(s_bootcal.this_skip_reason, sizeof s_bootcal.this_skip_reason,
+             "%s", reason && *reason ? reason : "skip");
+    ESP_LOGW("bootcal", "SKIP key=%s(%d) reason=%s since_enter=%lldms",
+             bootcal_key_name((int)key), (int)key, s_bootcal.this_skip_reason,
+             s_bootcal.this_enter_us ? (long long)((esp_timer_get_time() - s_bootcal.this_enter_us) / 1000) : 0);
+}
+
+void app_boot_cal_ignored(btn_id_t key) {
+    if (!s_bootcal_ready) return;
+    s_bootcal.this_ignored++;
+    s_bootcal.this_last_ignored_key = (int32_t)key;
+    ESP_LOGI("bootcal", "IGNORED key=%s during boot input lock", bootcal_key_name((int)key));
+}
+
+void app_boot_cal_report(char *out, int cap) {
+    if (!out || cap <= 0) return;
+    boot_cal_begin();
+    int sd = 0, fd = 0, lb = -1, lr = 0, lt = 0;
+    input_boot_diag(&sd, &fd, &lb, &lr, &lt);
+    snprintf(out, (size_t)cap,
+             "boot_cal seq=%u this(reset=%d/%s entered=%d completed=%d via=%s skip=%s(%d) reason=%s enter_ms=%lld screen_ms=%lld ignored=%d last_ign=%s) lock=%d/%dms scan_drop=%d flush_drop=%d last_drop=%s | last(reset=%d/%s entered=%d completed=%d via=%s skip=%s(%d) reason=%s screen_ms=%lld)",
+             (unsigned)s_bootcal.seq,
+             (int)s_bootcal.this_reset_reason,
+             bootcal_reset_name((int)s_bootcal.this_reset_reason),
+             (int)s_bootcal.this_entered, (int)s_bootcal.this_completed,
+             s_bootcal.this_complete_via[0] ? s_bootcal.this_complete_via : "-",
+             bootcal_key_name((int)s_bootcal.this_skip_key),
+             (int)s_bootcal.this_skip_key,
+             s_bootcal.this_skip_reason[0] ? s_bootcal.this_skip_reason : "-",
+             (long long)s_bootcal.this_enter_ms,
+             (long long)s_bootcal.this_screen_ms,
+             (int)s_bootcal.this_ignored,
+             bootcal_key_name((int)s_bootcal.this_last_ignored_key),
+             lr, lt, sd, fd, bootcal_key_name(lb),
+             (int)s_bootcal.last_reset_reason,
+             bootcal_reset_name((int)s_bootcal.last_reset_reason),
+             (int)s_bootcal.last_entered, (int)s_bootcal.last_completed,
+             s_bootcal.last_complete_via[0] ? s_bootcal.last_complete_via : "-",
+             bootcal_key_name((int)s_bootcal.last_skip_key),
+             (int)s_bootcal.last_skip_key, s_bootcal.last_skip_reason,
+             (long long)s_bootcal.last_screen_ms);
+}
 
 /* ================= records ================= */
 /* Raw sessions in the external racing pool are the single source of truth.
@@ -159,6 +360,7 @@ void app_sort_tracks(void) {
 
 void app_go(scid_t id, int dir) {
     if (g.cur == SC_SOUND && id != SC_SOUND) music_stop();
+    if (g.cur == SC_IMU_CALIB && id != SC_IMU_CALIB) app_boot_cal_leave((int)id);
     if (id != g.cur && g.cur != SC_CONFIRM) {
         /* Navigating to a screen already in the history must trim the
          * history instead of pushing a second copy. Otherwise "return to
@@ -183,6 +385,7 @@ void app_go(scid_t id, int dir) {
     g.dir = dir;
     g.screenT = 0;
     screens_enter(id);
+    if (id == SC_IMU_CALIB) app_boot_cal_enter();
 }
 
 void app_back(void) {
@@ -193,6 +396,7 @@ void app_back(void) {
             return;
         }
         if (g.cur == SC_SOUND && dest != SC_SOUND) music_stop();
+        if (g.cur == SC_IMU_CALIB && dest != SC_IMU_CALIB) app_boot_cal_leave((int)dest);
         g.prev_cur = g.cur;
         g.cur = dest;
         g.dir = -1;
@@ -280,9 +484,15 @@ static bool home_nav_blocked(void) {
 
 void app_dispatch(const event_t *ev) {
     if (netcfg_transfer_active()) return;
+    if (input_boot_locked()) {
+        if (ev->type == EV_PRESS || ev->type == EV_LONG || ev->type == EV_DOUBLE)
+            app_boot_cal_ignored(ev->button);
+        return;
+    }
     if (ev->type == EV_PRESS && ev->button == BTN_HOME) {
         if (g.overlay_active) { confirm_handle(ev); return; }   /* cancel / no */
         if (home_nav_blocked()) return;
+        if (g.cur == SC_IMU_CALIB) app_boot_cal_skip(BTN_HOME, "home_key");
         app_go_home_to(0);
         return;
     }
@@ -1201,6 +1411,7 @@ bool app_perf_rename(int index, const char *car) {
 }
 
 void app_init(void) {
+    boot_cal_begin();
     memset(&g, 0, sizeof(g));
     g.seed = esp_random();
     u_srand(g.seed);
@@ -1248,25 +1459,56 @@ void app_init(void) {
     mpu_init(&g.imu);
     g.imu_ok = mpu6050_init();
     if (g.imu_ok) {
-        /* Treat the boot pose as the IMU zero point: average a few samples and
-         * keep them as the offset. This removes gravity + mounting angle, so the
-         * live values become driving G (0 at rest, whatever the board is tilted). */
-        float sx = 0, sy = 0, sz = 0, rx = 0, ry = 0, rz = 0, tp;
-        int n = 0;
-        for (int i = 0; i < 16; i++) {
-            float ax, ay, az, gx, gy, gz;
-            if (mpu6050_read(&ax, &ay, &az, &gx, &gy, &gz, &tp)) {
-                sx += ax; sy += ay; sz += az; rx += gx; ry += gy; rz += gz; n++;
+        /* Treat the boot pose as the IMU zero point: average 24 settled
+         * frames (8 ms apart, after init's 100 ms wait + discarded frames).
+         * Retry once if the mean magnitude is clearly invalid. */
+        imu6_t mean;
+        bool got = false;
+        float mag = 0.0f;
+        int nused = 0;
+        for (int attempt = 0; attempt < 2; attempt++) {
+            if (attempt > 0) {
+                for (int i = 0; i < 8; i++) {
+                    float ax, ay, az, gx, gy, gz, tp;
+                    mpu6050_read(&ax, &ay, &az, &gx, &gy, &gz, &tp);
+                    vTaskDelay(pdMS_TO_TICKS(8));
+                }
             }
-            vTaskDelay(pdMS_TO_TICKS(6));
+            double sx = 0, sy = 0, sz = 0, rx = 0, ry = 0, rz = 0;
+            int n = 0;
+            for (int i = 0; i < 24; i++) {
+                float ax, ay, az, gx, gy, gz, tp;
+                if (mpu6050_read(&ax, &ay, &az, &gx, &gy, &gz, &tp)) {
+                    sx += ax; sy += ay; sz += az;
+                    rx += gx; ry += gy; rz += gz;
+                    n++;
+                }
+                vTaskDelay(pdMS_TO_TICKS(8));
+            }
+            if (n < 12) {
+                ESP_LOGW("imu", "boot zero sample failed attempt %d (n=%d)", attempt + 1, n);
+                continue;
+            }
+            mean.ax = (float)(sx / n); mean.ay = (float)(sy / n); mean.az = (float)(sz / n);
+            mean.gx = (float)(rx / n); mean.gy = (float)(ry / n); mean.gz = (float)(rz / n);
+            mag = sqrtf(mean.ax * mean.ax + mean.ay * mean.ay + mean.az * mean.az);
+            nused = n;
+            bool valid = (mag >= 0.5f && mag <= 3.0f);
+            ESP_LOGI("imu", "boot zero attempt %d: n=%d a(%.3f,%.3f,%.3f) |a|=%.3f g(%.1f,%.1f,%.1f)%s",
+                     attempt + 1, n, (double)mean.ax, (double)mean.ay, (double)mean.az,
+                     (double)mag, (double)mean.gx, (double)mean.gy, (double)mean.gz,
+                     valid ? "" : " INVALID");
+            if (valid || attempt == 1) { got = true; break; }
         }
-        if (n) {
-            imu6_t mean = { sx / n, sy / n, sz / n, rx / n, ry / n, rz / n };
+        if (got) {
             app_apply_imu_reference(&mean);
-            ESP_LOGI("imu", "boot zero: a(%d,%d,%d)mg  r(%d,%d,%d)mdps  vaxis=%d",
+            ESP_LOGI("imu", "boot zero: a(%d,%d,%d)mg |a|=%.3f r(%d,%d,%d)mdps vaxis=%d n=%d",
                      (int)(g.i_ox * 1000), (int)(g.i_oy * 1000), (int)(g.i_oz * 1000),
+                     (double)mag,
                      (int)(g.i_ogx * 1000), (int)(g.i_ogy * 1000), (int)(g.i_ogz * 1000),
-                     g.i_vaxis);
+                     g.i_vaxis, nused);
+        } else {
+            ESP_LOGE("imu", "boot zero failed; calibration will use fallback reference");
         }
     }
     gnss_init(&g.gnss);
@@ -1332,6 +1574,7 @@ void app_init(void) {
     /* bring the module up in its 1 Hz idle mode; a GNSS page bumps it later */
     gps_set_rate(1);
     app_go(SC_IMU_CALIB, 1);
+    input_flush();   /* drop any startup/button-task noise queued during app_init */
 #if RB_BOOT_VOICE
     /* Non-blocking boot voice: silent when stored volume is 0 (safe default
      * for plugged-in earphones), otherwise plays at the user's volume capped

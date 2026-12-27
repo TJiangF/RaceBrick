@@ -175,6 +175,16 @@ void app_main(void) {
 #ifdef ROW_DEBUG
     dbgcon_init();
 #endif
+    /* Boot hygiene: discard any events queued during init (cold-power button
+     * transients) and ignore new input for the first BOOT_INPUT_LOCK_MS so the
+     * initial IMU calibration screen is always visible. */
+    input_flush();
+    input_lock(BOOT_INPUT_LOCK_MS);
+    {
+        char bc[640];
+        app_boot_cal_report(bc, sizeof bc);
+        ESP_LOGI("bootcal", "main loop start input_lock=%dms: %s", BOOT_INPUT_LOCK_MS, bc);
+    }
     int64_t last = esp_timer_get_time();
     int64_t last_gps_log = 0;
     int64_t fps_window_us = last;
