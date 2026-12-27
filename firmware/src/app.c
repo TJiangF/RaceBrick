@@ -821,9 +821,11 @@ static void ledfx_update(void) {
     case SC_SETTINGS:
         if (g.set_edit) {
             float p = 0;
-            if (g.sel == 2) p = g.set_brightness / 100.0f;       /* SET_BRIGHT */
-            else if (g.sel == 4) p = g.set_ledbright / 100.0f;   /* SET_LEDBR */
-            else if (g.sel == 10) p = (g.perf_trig_g100 - 5) / 45.0f; /* SET_LAUNCHG */
+            /* Root row 0 = BRIGHTNESS; DISPLAY row 4 = LED BRIGHT;
+             * DRIVE & SENSORS row 1 = LAUNCH G. */
+            if (g.settings_cat == 0 && g.sel == 0) p = g.set_brightness / 100.0f;
+            else if (g.settings_cat == 1 && g.sel == 4) p = g.set_ledbright / 100.0f;
+            else if (g.settings_cat == 4 && g.sel == 1) p = (g.perf_trig_g100 - 5) / 45.0f;
             ledfx_white_bar(p, true);
         } else {
             ledfx_rainbow(70.0f);
@@ -1061,6 +1063,8 @@ static uint32_t static_screen_key(scid_t id, bool *cacheable) {
         *cacheable = true;
         KH(app_chrome_key());
         KH(g.sel); KH(g.entered); KH(g.set_edit);
+        KH(g.settings_cat); KH(g.settings_sel);
+        for (int si = 0; si < 5; si++) KH(g.settings_cat_sel[si]);
         KH(g.power_save);
         KH(g.audio_out);
         KH(g.set_brightness); KH(g.set_ledcolor); KH(g.set_ledbright);

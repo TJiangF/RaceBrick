@@ -85,7 +85,9 @@ typedef struct {
     int mic_test_phase;           /* 0 idle, 1 rec, 2 play, 3 done, 4 fail */
     int mic_test_pct;             /* 0..100 (5% steps) */
     scid_t back[16]; int back_n;
-    int settings_sel;
+    int settings_sel;             /* remembered root category selection (0..6) */
+    int settings_cat;             /* 0=root, 1=DISPLAY, 2=CONNECTIVITY, 3=AUDIO, 4=DRIVE, 5=DEBUG */
+    int settings_cat_sel[5];      /* remembered selection per category subpage */
     track_t *tracks; int ntracks; int tracks_cap;   /* PSRAM-backed dynamic */
     histrec_t *log; int nlog;   /* PSRAM dynamic derived race logs */
     engine_t engine; bool engine_valid;

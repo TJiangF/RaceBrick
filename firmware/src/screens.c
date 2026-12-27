@@ -1099,14 +1099,19 @@ static void render_track_edit(void) {
 }
 
 /* ================= SETTINGS ================= */
-/* Keep every hard-coded Settings index in one enum. POWER SAVE is item 0,
- * AUDIO OUT is item 1; legacy items shifted down by two:
- * BRIGHTNESS=2 .. 4G SPEED TEST=21 (SETTINGS_COUNT=22). */
+/* Keep every item ID stable (NVS keys/actions unchanged). SET_* IDs:
+ * POWER SAVE=0, AUDIO OUT=1, BRIGHTNESS=2 .. 4G SPEED TEST=21 (22 items).
+ * The visible structure is now: root (BRIGHTNESS, POWER SAVE + 5 categories),
+ * category subpages, with a 4.5-row scrolling viewport. */
 enum {
     SET_PS = 0, SET_AUDIOOUT, SET_BRIGHT, SET_LEDCOL, SET_LEDBR, SET_THEME, SET_WIFI, SET_BT,
     SET_SOUND, SET_GPS, SET_LAUNCHG, SET_IMUDBG, SET_GPSDBG, SET_CHINAMAP,
     SET_UISTYLE, SET_BTNDBG, SET_FLASH, SET_COVER, SET_MEDIACOL, SET_LANG,
     SET_RFANT, SET_4GTEST, SETTINGS_COUNT
+};
+enum {
+    SET_CAT_ROOT = 0, SET_CAT_DISPLAY = 1, SET_CAT_CONNECTIVITY = 2,
+    SET_CAT_AUDIO = 3, SET_CAT_DRIVE = 4, SET_CAT_DEBUG = 5
 };
 static const char *settings_key(int i) {
     static const char *k[SETTINGS_COUNT] = {
@@ -1116,6 +1121,7 @@ static const char *settings_key(int i) {
         "FLASH MAP", "COVER TEST", "MEDIA COLOR", "LANGUAGE", "RF ANTENNA",
         "4G SPEED TEST"
     };
+    if (i < 0 || i >= SETTINGS_COUNT) return "?";
     return k[i];
 }
 static void settings_val(int i, char *out) {
@@ -1151,27 +1157,127 @@ static void settings_val(int i, char *out) {
     default: strcpy(out, ">"); break;
     }
 }
+
+/* Root: BRIGHTNESS, POWER SAVE, then 5 category rows (root index 2..6 maps
+ * to category 1..5). Subpage orders strictly follow the user-confirmed spec. */
+static const int settings_display_ids[6] = {
+    SET_THEME, SET_UISTYLE, SET_MEDIACOL, SET_LEDCOL, SET_LEDBR, SET_LANG
+};
+static const int settings_conn_ids[4] = {
+    SET_WIFI, SET_BT, SET_RFANT, SET_4GTEST
+};
+static const int settings_audio_ids[2] = {
+    SET_AUDIOOUT, SET_SOUND
+};
+static const int settings_drive_ids[2] = {
+    SET_GPS, SET_LAUNCHG
+};
+static const int settings_debug_ids[6] = {
+    SET_IMUDBG, SET_GPSDBG, SET_BTNDBG, SET_FLASH, SET_COVER, SET_CHINAMAP
+};
+static const char *settings_cat_names[5] = {
+    "DISPLAY", "CONNECTIVITY", "AUDIO", "DRIVE & SENSORS", "DEBUG"
+};
+#define SETTINGS_ROOT_COUNT 7
+#define SETTINGS_ROW_H 40
+#define SETTINGS_VIEW_Y0 22
+#define SETTINGS_VIEW_H 180   /* 4.5 rows: 4 full (160) + half (20) */
+
+static int settings_page_len(void) {
+    switch (g.settings_cat) {
+    case SET_CAT_ROOT: return SETTINGS_ROOT_COUNT;
+    case SET_CAT_DISPLAY: return 6;
+    case SET_CAT_CONNECTIVITY: return 4;
+    case SET_CAT_AUDIO: return 2;
+    case SET_CAT_DRIVE: return 2;
+    case SET_CAT_DEBUG: return 6;
+    default: return SETTINGS_ROOT_COUNT;
+    }
+}
+static int settings_item_id_at(int idx) {
+    if (g.settings_cat == SET_CAT_ROOT) {
+        if (idx == 0) return SET_BRIGHT;
+        if (idx == 1) return SET_PS;
+        return -1;   /* category row */
+    }
+    int len = settings_page_len();
+    if (idx < 0 || idx >= len) return -1;
+    switch (g.settings_cat) {
+    case SET_CAT_DISPLAY: return settings_display_ids[idx];
+    case SET_CAT_CONNECTIVITY: return settings_conn_ids[idx];
+    case SET_CAT_AUDIO: return settings_audio_ids[idx];
+    case SET_CAT_DRIVE: return settings_drive_ids[idx];
+    case SET_CAT_DEBUG: return settings_debug_ids[idx];
+    default: return -1;
+    }
+}
+static int settings_current_id(void) { return settings_item_id_at(g.sel); }
+static void settings_save_sel(void) {
+    if (g.settings_cat == SET_CAT_ROOT) {
+        if (g.sel >= 0 && g.sel < SETTINGS_ROOT_COUNT) g.settings_sel = g.sel;
+    } else if (g.settings_cat >= SET_CAT_DISPLAY && g.settings_cat <= SET_CAT_DEBUG) {
+        int len = settings_page_len();
+        if (g.sel >= 0 && g.sel < len) g.settings_cat_sel[g.settings_cat - 1] = g.sel;
+    }
+}
+static void settings_entry_key(int idx, char *out, int cap) {
+    if (g.settings_cat == SET_CAT_ROOT && idx >= 2) {
+        snprintf(out, (size_t)cap, "%s", settings_cat_names[idx - 2]);
+        return;
+    }
+    snprintf(out, (size_t)cap, "%s", settings_key(settings_item_id_at(idx)));
+}
+static void settings_entry_val(int idx, char *out) {
+    if (g.settings_cat == SET_CAT_ROOT && idx >= 2) {
+        strcpy(out, ">");
+        return;
+    }
+    settings_val(settings_item_id_at(idx), out);
+}
+
 static void render_settings(void) {
     gfx_fill(0, 0, CW, CH, PAL.stage);
-    title_c("SETTINGS", 2);
-    const int K = 6, y0 = 20;
-    const int h = (HINT_Y - 4 - y0) / K;
-    int start, end;
-    windowed(SETTINGS_COUNT, g.sel, K, &start, &end);
-    int y = y0;
-    for (int i = start; i < end; i++) {
-        bool on = g.entered && i == g.sel;
-        int ph = h - 4;
-        panel_box(10, y, CW - 20, ph, on, false);
-        gfx_text(20, y + (ph - 14) / 2, settings_key(i), PAL.text, 2);
-        char v[16]; settings_val(i, v);
-        bool editing = g.entered && g.set_edit && i == g.sel;
-        gfx_text_right(CW - 18, y + (ph - 14) / 2, v, editing ? PAL.yellow : PAL.cyan, 2);
-        y += h;
+    title_c(g.settings_cat == SET_CAT_ROOT ? "SETTINGS"
+                                            : settings_cat_names[g.settings_cat - 1], 2);
+    int len = settings_page_len();
+    if (g.sel < 0) g.sel = 0;
+    if (g.sel >= len) g.sel = len - 1;
+
+    /* 4 full rows + one half row (9 half-row units = 180 logical px).
+     * scroll_half S: even => 4 full + bottom half; odd => top half + 4 full.
+     * Selected item is always fully visible. len<=4: show all, no half row. */
+    int S = 0;
+    if (len > 4) {
+        int maxS = 2 * len - 9;
+        S = 2 * g.sel - 4;
+        if (S < 0) S = 0;
+        if (S > maxS) S = maxS;
     }
-    /* scroll indicators */
-    if (start > 0) gfx_text(6, 9, "^", PAL.dim, 1);
-    if (end < SETTINGS_COUNT) gfx_text(CW - 10, y0 + K * h - 14, "v", PAL.dim, 1);
+    int clip_h = (len > 4) ? SETTINGS_VIEW_H : len * SETTINGS_ROW_H;
+    int max_h = HINT_Y - 4 - SETTINGS_VIEW_Y0;
+    if (clip_h > max_h) clip_h = max_h;
+    if (clip_h < 1) clip_h = 1;
+
+    gfx_set_clip(0, SETTINGS_VIEW_Y0, CW, clip_h);
+    const int half = SETTINGS_ROW_H / 2;
+    int first = S / 2;
+    int y = SETTINGS_VIEW_Y0 + (2 * first - S) * half;
+    for (int i = first; i < len && y < SETTINGS_VIEW_Y0 + clip_h; i++) {
+        int ph = SETTINGS_ROW_H - 4;
+        bool on = g.entered && i == g.sel;
+        bool ed = on && g.set_edit;
+        panel_box(10, y, CW - 20, ph, on, false);
+        if (ed) gfx_rect(9, y - 1, CW - 18, ph + 2, PAL.cyan);
+        char k[24];
+        settings_entry_key(i, k, sizeof k);
+        gfx_text(20, y + (ph - 14) / 2, k, PAL.text, 2);
+        char v[20];
+        settings_entry_val(i, v);
+        gfx_text_right(CW - 18, y + (ph - 14) / 2, v, ed ? PAL.yellow : PAL.cyan, 2);
+        y += SETTINGS_ROW_H;
+    }
+    gfx_set_clip(0, 0, CW, CH);
+
     hint_c(g.set_edit ? "ROTATE ADJUST - PUSH SAVE - BACK CANCEL"
                       : "ROTATE SELECT - PUSH OPEN - BACK", HINT_Y);
 }
@@ -3864,10 +3970,30 @@ void screens_enter(scid_t id) {
     case SC_RACE_MENU: g.sel = 0; break;
     case SC_NAV_MENU: g.sel = 0; break;
     case SC_TRACK_EDIT: g.sel = 0; g.entered = false; break;
-    case SC_SETTINGS:
-        if (g.settings_sel < 0 || g.settings_sel >= SETTINGS_COUNT) g.settings_sel = 0;
-        g.sel = g.settings_sel; g.entered = true; g.set_edit = false;
+    case SC_SETTINGS: {
+        /* Returning from a child page opened inside a category keeps that
+         * category (and its remembered selection). Entering Settings from
+         * anywhere else starts at the root (remembered root selection). */
+        bool from_child = (g.dir < 0) &&
+            (g.prev_cur == SC_SOUND || g.prev_cur == SC_WIFI_SETUP ||
+             g.prev_cur == SC_IMU_DEBUG || g.prev_cur == SC_GPS_DEBUG ||
+             g.prev_cur == SC_BTN_DEBUG || g.prev_cur == SC_FLASH ||
+             g.prev_cur == SC_COVER_TEST || g.prev_cur == SC_COLOR_TUNE ||
+             g.prev_cur == SC_LOCATION);
+        if (from_child && g.settings_cat >= SET_CAT_DISPLAY &&
+            g.settings_cat <= SET_CAT_DEBUG) {
+            int len = settings_page_len();
+            int cs = g.settings_cat_sel[g.settings_cat - 1];
+            if (cs < 0 || cs >= len) cs = 0;
+            g.sel = cs;
+        } else {
+            g.settings_cat = SET_CAT_ROOT;
+            if (g.settings_sel < 0 || g.settings_sel >= SETTINGS_ROOT_COUNT) g.settings_sel = 0;
+            g.sel = g.settings_sel;
+        }
+        g.entered = true; g.set_edit = false;
         break;
+    }
     case SC_MODE_SELECT: g.sel = 0; break;
     case SC_PERF:
         g.entered = false; g.perf_state = 0; g.perf_time = 0; g.perf_trig_cnt = 0;
@@ -4904,7 +5030,9 @@ void screens_handle(const event_t *ev) {
         } else if (ev->button == BTN_BACK) app_back();
         break;
 
-    case SC_SETTINGS:
+    case SC_SETTINGS: {
+        int len = settings_page_len();
+        int id = settings_current_id();
         if (!g.entered) {
             if (ev->type != EV_PRESS) return;
             if (ev->button == BTN_PUSH) g.entered = true;
@@ -4916,21 +5044,21 @@ void screens_handle(const event_t *ev) {
                     if (ev->button == BTN_DOWN || ev->button == BTN_RIGHT) dir = 1;
                     else if (ev->button == BTN_UP || ev->button == BTN_LEFT) dir = -1;
                     if (dir) {
-                        int step = g.sel == SET_LAUNCHG ? 5 : 10;
+                        int step = id == SET_LAUNCHG ? 5 : 10;
                         int delta = dir * step;
-                        if (g.sel == SET_BRIGHT) {
+                        if (id == SET_BRIGHT) {
                             if (g.power_save) { app_toast("POWER SAVE ON"); return; }
                             g.set_brightness += delta;
                             if (g.set_brightness < 10) g.set_brightness = 10;
                             if (g.set_brightness > 100) g.set_brightness = 100;
                             app_apply_lighting();
-                        } else if (g.sel == SET_LEDBR) {
+                        } else if (id == SET_LEDBR) {
                             if (g.power_save) { app_toast("POWER SAVE ON"); return; }
                             g.set_ledbright += delta;
                             if (g.set_ledbright < 0) g.set_ledbright = 0;
                             if (g.set_ledbright > 100) g.set_ledbright = 100;
                             app_apply_lighting();
-                        } else if (g.sel == SET_LAUNCHG) {
+                        } else if (id == SET_LAUNCHG) {
                             g.perf_trig_g100 += delta;
                             if (g.perf_trig_g100 < 5) g.perf_trig_g100 = 5;
                             if (g.perf_trig_g100 > 50) g.perf_trig_g100 = 50;
@@ -4946,9 +5074,9 @@ void screens_handle(const event_t *ev) {
                     }
                     if (ev->button == BTN_BACK) {
                         g.set_edit = false;
-                        if (g.sel == SET_BRIGHT) g.set_brightness = g.set_edit_old;
-                        else if (g.sel == SET_LEDBR) g.set_ledbright = g.set_edit_old;
-                        else if (g.sel == SET_LAUNCHG) g.perf_trig_g100 = g.set_edit_old;
+                        if (id == SET_BRIGHT) g.set_brightness = g.set_edit_old;
+                        else if (id == SET_LEDBR) g.set_ledbright = g.set_edit_old;
+                        else if (id == SET_LAUNCHG) g.perf_trig_g100 = g.set_edit_old;
                         app_apply_lighting();
                         app_toast("EDIT CANCELLED");
                         return;
@@ -4956,19 +5084,19 @@ void screens_handle(const event_t *ev) {
                 }
                 return;
             }
-            if (lr && (g.sel == SET_BRIGHT || g.sel == SET_LEDBR || g.sel == SET_LAUNCHG)) {
-                if (g.power_save && (g.sel == SET_BRIGHT || g.sel == SET_LEDBR)) {
+            if (lr && (id == SET_BRIGHT || id == SET_LEDBR || id == SET_LAUNCHG)) {
+                if (g.power_save && (id == SET_BRIGHT || id == SET_LEDBR)) {
                     app_toast("POWER SAVE ON");
                     return;
                 }
-                int step = g.sel == SET_LAUNCHG ? 5 : 10;
+                int step = id == SET_LAUNCHG ? 5 : 10;
                 int delta = lr * step;
-                if (g.sel == SET_BRIGHT) {
+                if (id == SET_BRIGHT) {
                     g.set_brightness += delta;
                     if (g.set_brightness < 10) g.set_brightness = 10;
                     if (g.set_brightness > 100) g.set_brightness = 100;
                     app_apply_lighting();
-                } else if (g.sel == SET_LEDBR) {
+                } else if (id == SET_LEDBR) {
                     g.set_ledbright += delta;
                     if (g.set_ledbright < 0) g.set_ledbright = 0;
                     if (g.set_ledbright > 100) g.set_ledbright = 100;
@@ -4979,76 +5107,90 @@ void screens_handle(const event_t *ev) {
                     if (g.perf_trig_g100 > 50) g.perf_trig_g100 = 50;
                 }
                 app_save_settings();
-                g.settings_sel = g.sel;
                 return;
             }
-            if (d) { g.sel = (g.sel + d + SETTINGS_COUNT) % SETTINGS_COUNT; g.settings_sel = g.sel; return; }
+            if (d) {
+                g.sel = (g.sel + d + len) % len;
+                settings_save_sel();
+                return;
+            }
             if (ev->type != EV_PRESS) return;
             if (ev->button == BTN_PUSH) {
-                g.settings_sel = g.sel;
-                if (g.sel == SET_PS) {
+                if (g.settings_cat == SET_CAT_ROOT && g.sel >= 2) {
+                    settings_save_sel();
+                    int cat = g.sel - 1;   /* root 2..6 -> category 1..5 */
+                    g.settings_cat = cat;
+                    int clen = settings_page_len();
+                    int cs = g.settings_cat_sel[cat - 1];
+                    if (cs < 0 || cs >= clen) cs = 0;
+                    g.sel = cs;
+                    g.set_edit = false;
+                    return;
+                }
+                settings_save_sel();
+                if (id == SET_PS) {
                     app_set_power_save(!g.power_save, true);
                     app_toast(g.power_save ? "POWER SAVE ON" : "POWER SAVE OFF");
                     return;
                 }
-                if (g.sel == SET_BRIGHT || g.sel == SET_LEDBR || g.sel == SET_LAUNCHG) {
-                    if (g.power_save && (g.sel == SET_BRIGHT || g.sel == SET_LEDBR)) {
+                if (id == SET_BRIGHT || id == SET_LEDBR || id == SET_LAUNCHG) {
+                    if (g.power_save && (id == SET_BRIGHT || id == SET_LEDBR)) {
                         app_toast("POWER SAVE ON");
                         return;
                     }
                     g.set_edit = true;
-                    g.set_edit_old = g.sel == SET_BRIGHT ? g.set_brightness :
-                        (g.sel == SET_LEDBR ? g.set_ledbright : g.perf_trig_g100);
-                    app_toast(g.sel == SET_BRIGHT ? "BRIGHTNESS - ROTATE ADJUST" :
-                              g.sel == SET_LEDBR ? "LED BRIGHT - ROTATE ADJUST" : "LAUNCH G - ROTATE ADJUST");
+                    g.set_edit_old = id == SET_BRIGHT ? g.set_brightness :
+                        (id == SET_LEDBR ? g.set_ledbright : g.perf_trig_g100);
+                    app_toast(id == SET_BRIGHT ? "BRIGHTNESS - ROTATE ADJUST" :
+                              id == SET_LEDBR ? "LED BRIGHT - ROTATE ADJUST" : "LAUNCH G - ROTATE ADJUST");
                     return;
                 }
-                if (g.sel == SET_AUDIOOUT) {
+                if (id == SET_AUDIOOUT) {
                     g.audio_out = g.audio_out ? 0 : 1;
                     buzzer_set_output_mode(g.audio_out ? BUZZER_OUT_SPEAKER : BUZZER_OUT_HEADPHONE);
                     app_toast(g.audio_out ? "SPEAKER" : "HEADPHONE");
                 }
-                else if (g.sel == SET_LEDCOL) g.set_ledcolor = (g.set_ledcolor + 1) % 4;
-                else if (g.sel == SET_THEME) { g.theme_light = !g.theme_light; theme_set(g.theme_light); }
-                else if (g.sel == SET_WIFI) {
+                else if (id == SET_LEDCOL) g.set_ledcolor = (g.set_ledcolor + 1) % 4;
+                else if (id == SET_THEME) { g.theme_light = !g.theme_light; theme_set(g.theme_light); }
+                else if (id == SET_WIFI) {
                     if (g.power_save) app_toast("POWER SAVE ON");
                     else app_go(SC_WIFI_SETUP, 1);
                 }
-                else if (g.sel == SET_BT) {
+                else if (id == SET_BT) {
                     if (g.power_save) app_toast("POWER SAVE ON");
                     else { g.set_bt = !g.set_bt; btmap_set_enabled(g.set_bt != 0); }
                 }
-                else if (g.sel == SET_SOUND) app_go(SC_SOUND, 1);
-                else if (g.sel == SET_GPS) {
+                else if (id == SET_SOUND) app_go(SC_SOUND, 1);
+                else if (id == SET_GPS) {
                     g.gps_rate_hz = g.gps_rate_hz == 1 ? 5 : g.gps_rate_hz == 5 ? 10 : g.gps_rate_hz == 10 ? 25 : 1;
                     app_toast(g.gps_rate_hz == 1 ? "GPS 1 HZ" : g.gps_rate_hz == 5 ? "GPS 5 HZ" :
                               g.gps_rate_hz == 10 ? "GPS 10 HZ" : "GPS 25 HZ");
                 }
-                else if (g.sel == SET_IMUDBG) app_go(SC_IMU_DEBUG, 1);
-                else if (g.sel == SET_GPSDBG) app_go(SC_GPS_DEBUG, 1);
-                else if (g.sel == SET_CHINAMAP) app_go(SC_LOCATION, 1);
-                else if (g.sel == SET_UISTYLE) {
+                else if (id == SET_IMUDBG) app_go(SC_IMU_DEBUG, 1);
+                else if (id == SET_GPSDBG) app_go(SC_GPS_DEBUG, 1);
+                else if (id == SET_CHINAMAP) app_go(SC_LOCATION, 1);
+                else if (id == SET_UISTYLE) {
                     g.ui_style = g.ui_style ? 0 : 1;
                     theme_set_style(g.ui_style);
                     theme_set(g.theme_light);
                     gfx_set_font(g.ui_style);
                     app_toast(g.ui_style ? "FORMULA 1 UI" : "PIXEL UI");
                 }
-                else if (g.sel == SET_BTNDBG) app_go(SC_BTN_DEBUG, 1);
-                else if (g.sel == SET_FLASH) app_go(SC_FLASH, 1);
-                else if (g.sel == SET_COVER) { cover_test_capture(); app_go(SC_COVER_TEST, 1); }
-                else if (g.sel == SET_MEDIACOL) app_go(SC_COLOR_TUNE, 1);
-                else if (g.sel == SET_LANG) {
+                else if (id == SET_BTNDBG) app_go(SC_BTN_DEBUG, 1);
+                else if (id == SET_FLASH) app_go(SC_FLASH, 1);
+                else if (id == SET_COVER) { cover_test_capture(); app_go(SC_COVER_TEST, 1); }
+                else if (id == SET_MEDIACOL) app_go(SC_COLOR_TUNE, 1);
+                else if (id == SET_LANG) {
                     g.set_lang = g.set_lang ? 0 : 1;
                     i18n_set_lang(g.set_lang);
                     app_toast(g.set_lang ? "中文界面" : "ENGLISH UI");
                 }
-                else if (g.sel == SET_RFANT) {
+                else if (id == SET_RFANT) {
                     g.set_rfant = !g.set_rfant;
                     rf_switch_set(g.set_rfant ? 1 : 0);
                     app_toast(g.set_rfant ? "EXT ANTENNA" : "INT ANTENNA");
                 }
-                else if (g.sel == SET_4GTEST) {
+                else if (id == SET_4GTEST) {
                     if (g.power_save) {
                         app_toast("POWER SAVE ON");
                     } else if (g.fourg_testing || ml307c_speedtest_running()) {
@@ -5069,13 +5211,24 @@ void screens_handle(const event_t *ev) {
                         app_toast("4G TEST BUSY");
                     }
                 }
-                if (g.sel == SET_AUDIOOUT || g.sel == SET_LEDCOL || g.sel == SET_THEME ||
-                    g.sel == SET_BT || g.sel == SET_GPS || g.sel == SET_UISTYLE ||
-                    g.sel == SET_LANG || g.sel == SET_RFANT)
+                if (id == SET_AUDIOOUT || id == SET_LEDCOL || id == SET_THEME ||
+                    id == SET_BT || id == SET_GPS || id == SET_UISTYLE ||
+                    id == SET_LANG || id == SET_RFANT)
                     app_save_settings();
-            } else if (ev->button == BTN_BACK) app_back();
+            } else if (ev->button == BTN_BACK) {
+                if (g.settings_cat != SET_CAT_ROOT) {
+                    g.settings_cat = SET_CAT_ROOT;
+                    if (g.settings_sel < 0 || g.settings_sel >= SETTINGS_ROOT_COUNT)
+                        g.settings_sel = 0;
+                    g.sel = g.settings_sel;
+                    g.set_edit = false;
+                } else {
+                    app_back();
+                }
+            }
         }
         break;
+    }
 
     case SC_MODE_SELECT:
         if (d) { g.sel = (g.sel + d + 2) % 2; return; }
