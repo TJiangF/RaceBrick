@@ -64,7 +64,7 @@ static void selftest(void) {
 }
 #endif
 
-static void boot_splash(void) {
+static void boot_splash(int brightness) {
     gfx_reset_view();
     gfx_set_offset(0, 0);
     gfx_set_scale(UI_SCALE);
@@ -82,13 +82,14 @@ static void boot_splash(void) {
     gfx_text_center(UI_W / 2, ty + 52, "PLEASE WAIT", RGB565(0x66, 0xe0, 0xd2), 1);
     gfx_reset_view();
     lcd_flush(gfx_fb());
-    lcd_set_brightness(START_BRIGHTNESS);
+    lcd_set_brightness(brightness);
 }
 
 void app_main(void) {
+    bool boot_ps = app_power_save_boot_pref();
     lcd_init();
     gfx_init();
-    boot_splash();
+    boot_splash(boot_ps ? POWER_SAVE_BRIGHTNESS : START_BRIGHTNESS);
 #if LCD_SELFTEST
     gfx_reset_view();
     selftest();
@@ -109,7 +110,8 @@ void app_main(void) {
     battery_init();
     mic_init();
     rf_switch_init();
-    ml307c_start(); /* UART0 (IO43 TX / IO44 RX) is exclusively owned by ML307C */
+    if (!boot_ps) ml307c_start(); /* UART0 (IO43 TX / IO44 RX) is exclusively owned by ML307C */
+    else ESP_LOGI("main", "power-save boot: 4G worker skipped");
     input_init();
     buzzer_init();
     int64_t t_init = esp_timer_get_time();
@@ -145,11 +147,15 @@ void app_main(void) {
                      (double)g.tracks[i].nscale, (double)g.tracks[i].nox,
                      (double)g.tracks[i].noy);
     }
+    if (!g.power_save) {
 #if WIFI_AP_ALWAYS
-    netcfg_start_ap();                           /* direct phone <-> ESP AP */
+        netcfg_start_ap();                           /* direct phone <-> ESP AP */
 #else
-    if (netcfg_has_creds()) netcfg_start_ap();   /* auto-connect on later boots */
+        if (netcfg_has_creds()) netcfg_start_ap();   /* auto-connect on later boots */
 #endif
+    } else {
+        ESP_LOGI("main", "power-save boot: WiFi AP/STA skipped (NVS credentials kept)");
+    }
     ESP_LOGI("main", "hist+netcfg took %lld ms; heap before BLE: int_free=%u int_min=%u dma_free=%u dma_min=%u psram_free=%u",
              (long long)((esp_timer_get_time() - t_netcfg) / 1000),
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
@@ -157,17 +163,18 @@ void app_main(void) {
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA),
              (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA),
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
-    btmap_set_enabled(g.set_bt != 0);             /* after WiFi reserves its memory */
+    if (!g.power_save) btmap_set_enabled(g.set_bt != 0); /* after WiFi reserves its memory */
+    else ESP_LOGI("main", "power-save boot: BLE skipped");
     cloud_sync_init();
-    discovery_start();
+    if (!g.power_save) discovery_start();
+    else ESP_LOGI("main", "power-save boot: UDP discovery skipped");
 
-    ESP_LOGI("racebrick", "RaceBrick UI up (%dx%d) reset_reason=%d",
-             LCD_W, LCD_H, (int)esp_reset_reason());
+    ESP_LOGI("racebrick", "RaceBrick UI up (%dx%d) reset_reason=%d power_save=%d",
+             LCD_W, LCD_H, (int)esp_reset_reason(), g.power_save ? 1 : 0);
 
 #ifdef ROW_DEBUG
     dbgcon_init();
 #endif
-    const float target_dt = 1.0f / (float)UI_FRAME_HZ;
     int64_t last = esp_timer_get_time();
     int64_t last_gps_log = 0;
     int64_t fps_window_us = last;
@@ -307,7 +314,9 @@ void app_main(void) {
         }
 
         int64_t spent = esp_timer_get_time() - now;
-        int64_t frame_us = (int64_t)(target_dt * 1e6f);
+        int hz = app_ui_fps();
+        if (hz <= 0) hz = UI_FRAME_HZ;
+        int64_t frame_us = 1000000 / hz;
         if (spent < frame_us) {
             vTaskDelay(pdMS_TO_TICKS((frame_us - spent + 999) / 1000));
         }

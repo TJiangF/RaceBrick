@@ -51,6 +51,9 @@ typedef struct {
 
 /* Install UART0 once and start the background worker (non-blocking). */
 void ml307c_start(void);
+/* Stop worker/AT/TLS/DTU and release UART0 for power save; NVS/APN config on
+ * the module is preserved. ml307c_start() resumes from scratch. */
+bool ml307c_suspend(void);
 bool ml307c_uart_ready(void);
 
 ml307c_state_t ml307c_state(void);

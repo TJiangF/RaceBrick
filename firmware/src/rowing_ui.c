@@ -36,8 +36,8 @@
 #define CW UI_W
 #define CH UI_H
 #define HINT_Y (CH - 30)
-/* Right edge for top-row text, clear of the app's battery/WiFi pill. */
-/* Right edge for top-row text, clear of the 4G + battery/WiFi pills. */
+/* Right edge for top-row text, clear of the top-right chrome
+ * (4G pill + WiFi logo + battery percentage pill). */
 #define TOP_R (app_top_chrome_left() - 5)
 #define ROW_HOLD_MS       1000.0f
 #define ROW_SAMPLE_US     100000LL      /* 10 Hz 落盘 */

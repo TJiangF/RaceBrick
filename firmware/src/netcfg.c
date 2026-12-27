@@ -84,6 +84,8 @@ int netcfg_take_key(void) {
 
 static httpd_handle_t s_httpd = NULL;
 static bool s_started = false;
+static bool s_hw_inited = false;
+static bool s_ap_ssid_set = false;
 static bool s_connecting = false;
 static bool s_connected = false;
 static bool s_connect_failed = false;
@@ -122,6 +124,10 @@ const char *netcfg_sta_ssid(void) { return s_sta_ssid; }
 bool netcfg_wifi_desired(void) { return s_sta_desired; }
 
 void netcfg_status(char *buf, int cap) {
+    if (!s_started) {
+        snprintf(buf, cap, "OFF");
+        return;
+    }
     if (s_connected) {
         if (s_sta_ssid[0]) snprintf(buf, cap, "CONNECTED %s %s", s_sta_ssid, s_ip);
         else snprintf(buf, cap, "CONNECTED %s", s_ip);
@@ -137,10 +143,8 @@ void netcfg_status(char *buf, int cap) {
         snprintf(buf, cap, "FAILED - RETRY %ds", sec);
     } else if (s_connect_failed) {
         snprintf(buf, cap, "FAILED - CHECK SSID/PASSWORD");
-    } else if (s_started) {
-        snprintf(buf, cap, "AP: %s", s_ap_ssid);
     } else {
-        snprintf(buf, cap, "NOT STARTED");
+        snprintf(buf, cap, "AP: %s", s_ap_ssid);
     }
 }
 
@@ -536,6 +540,7 @@ static void request_scan_async(void) {
 }
 
 int netcfg_wifi_scan(void) {
+    if (!s_started) return 0;
     /* Scanning must not inherit a stale FAILED auto-connect status. Abort a
      * pending STA attempt, but leave an established connection alone. */
     s_connect_failed = false;
@@ -2187,10 +2192,14 @@ static void start_httpd(void) {
     httpd_register_uri_handler(s_httpd, &u37);
 }
 
-void netcfg_start_ap(void) {
-    if (s_started) return;
-    ESP_ERROR_CHECK(esp_netif_init());
-    ESP_ERROR_CHECK(esp_event_loop_create_default());
+static void wifi_hw_init_once(void) {
+    if (s_hw_inited) return;
+    esp_err_t err = esp_netif_init();
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE)
+        ESP_ERROR_CHECK(err);
+    err = esp_event_loop_create_default();
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE)
+        ESP_ERROR_CHECK(err);
     esp_netif_create_default_wifi_ap();
     esp_netif_create_default_wifi_sta();
 
@@ -2199,10 +2208,18 @@ void netcfg_start_ap(void) {
     esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_evt, NULL, NULL);
     esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_evt, NULL, NULL);
     esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_LOST_IP, &wifi_evt, NULL, NULL);
+    s_hw_inited = true;
+}
 
-    uint8_t mac[6] = {0};
-    esp_wifi_get_mac(WIFI_IF_AP, mac);
-    snprintf(s_ap_ssid, sizeof s_ap_ssid, "RaceBrick-%02X%02X", mac[4], mac[5]);
+void netcfg_start_ap(void) {
+    if (s_started) return;
+    wifi_hw_init_once();
+    if (!s_ap_ssid_set) {
+        uint8_t mac[6] = {0};
+        esp_wifi_get_mac(WIFI_IF_AP, mac);
+        snprintf(s_ap_ssid, sizeof s_ap_ssid, "RaceBrick-%02X%02X", mac[4], mac[5]);
+        s_ap_ssid_set = true;
+    }
 
     wifi_config_t ap;
     memset(&ap, 0, sizeof(ap));
@@ -2221,24 +2238,38 @@ void netcfg_start_ap(void) {
 
     /* SoftAP is always kept. If a saved STA network exists, boot APSTA and
      * auto-connect it in the background (failures never stop the AP). */
+    s_connected = false;
+    s_connecting = false;
+    s_connect_failed = false;
+    s_sta_inflight = false;
+    s_ignore_next_disc = false;
+    s_sta_desired = false;
+    s_next_retry_us = 0;
+    s_retry_count = 0;
+    s_ip[0] = 0;
+    s_sta_ssid[0] = 0;
     if (have_creds) {
         setstr(sta.sta.ssid, sizeof(sta.sta.ssid), ssid);
         setstr(sta.sta.password, sizeof(sta.sta.password), pass);
         sta.sta.threshold.authmode = WIFI_AUTH_OPEN;
         snprintf(s_sta_ssid, sizeof s_sta_ssid, "%s", ssid);
         s_sta_desired = true;
-        s_connect_failed = false;
-        s_retry_count = 0;
-        s_next_retry_us = 0;
-        s_connected = false;
-        s_ip[0] = 0;
         s_connecting = true;
         s_connect_t0 = esp_timer_get_time();
     }
-    ESP_ERROR_CHECK(esp_wifi_set_mode(have_creds ? WIFI_MODE_APSTA : WIFI_MODE_AP));
+    esp_err_t err = esp_wifi_set_mode(have_creds ? WIFI_MODE_APSTA : WIFI_MODE_AP);
+    if (err != ESP_OK) ESP_LOGW(TAG, "set_mode failed: %s", esp_err_to_name(err));
     esp_wifi_set_config(WIFI_IF_AP, &ap);
     if (have_creds) esp_wifi_set_config(WIFI_IF_STA, &sta);
-    ESP_ERROR_CHECK(esp_wifi_start());
+    err = esp_wifi_start();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "esp_wifi_start failed: %s", esp_err_to_name(err));
+        s_connected = false;
+        s_connecting = false;
+        s_sta_desired = false;
+        s_sta_ssid[0] = 0;
+        return;
+    }
     s_started = true;
     esp_err_t tx = esp_wifi_set_max_tx_power(WIFI_AP_TX_POWER_QDBM);
     ESP_LOGI(TAG, "AP TX power set %d qdBm: %s", WIFI_AP_TX_POWER_QDBM, esp_err_to_name(tx));
@@ -2252,4 +2283,48 @@ void netcfg_start_ap(void) {
                  ssid, (unsigned)strlen(pass));
         sta_connect_now();
     }
+}
+
+/* Stop STA + SoftAP RF, HTTP server and scans while keeping NVS credentials.
+ * USB dbgcon remains available for recovery; netcfg_power_on() restores the
+ * normal APSTA/STA boot behaviour. */
+bool netcfg_power_off(void) {
+    s_transfer_busy = false;
+    s_transfer_until_us = 0;
+    if (s_httpd) {
+        httpd_stop(s_httpd);
+        s_httpd = NULL;
+    }
+    if (s_scan_busy) {
+        int64_t t0 = esp_timer_get_time();
+        while (s_scan_busy && esp_timer_get_time() - t0 < 2000000LL)
+            vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    s_scanning = false;
+    s_connected = false;
+    s_connecting = false;
+    s_connect_failed = false;
+    s_sta_desired = false;
+    s_sta_inflight = false;
+    s_ignore_next_disc = false;
+    s_next_retry_us = 0;
+    s_retry_count = 0;
+    s_ip[0] = 0;
+    s_sta_ssid[0] = 0;
+    s_naps = 0;
+    s_scan_us = 0;
+    if (!s_started) return true;
+    esp_wifi_disconnect();
+    esp_err_t err = esp_wifi_stop();
+    if (err != ESP_OK && err != ESP_ERR_WIFI_NOT_STARTED)
+        ESP_LOGW(TAG, "esp_wifi_stop: %s", esp_err_to_name(err));
+    s_started = false;
+    ESP_LOGI(TAG, "WiFi power OFF: STA/AP/HTTP stopped, NVS credentials kept");
+    return true;
+}
+
+bool netcfg_power_on(void) {
+    if (s_started) return true;
+    netcfg_start_ap();
+    return s_started;
 }

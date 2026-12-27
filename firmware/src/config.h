@@ -79,6 +79,12 @@
 #define UI_FRAME_HZ 60
 #endif
 
+/* Power save mode (Settings item 0 / dbgcon powersave): radios off,
+ * backlight/LED capped while preserving the user's saved values. */
+#define POWER_SAVE_BRIGHTNESS       30
+#define POWER_SAVE_LED_BRIGHTNESS   10
+#define POWER_SAVE_FPS              10
+
 /* WS2812 LED strip: DI on GPIO48 (6.0 LED_DI), first LED = leftmost. 14 LEDs. */
 #define LED_GPIO 48
 #define START_LED_BRIGHT 60   /* global LED brightness 0..100 */

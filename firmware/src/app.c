@@ -18,6 +18,7 @@
 #include "btmap.h"
 #include "netcfg.h"
 #include "ml307c.h"
+#include "discovery.h"
 #include "ws2812.h"
 #include "nvs_flash.h"
 #include "nvs.h"
@@ -585,7 +586,7 @@ static bool ledfx_lap_flash(void) {
 
 /* per-screen WS2812 effects, kept in sync with the on-screen LED bar */
 static void ledfx_update(void) {
-    ws2812_set_brightness(g.set_ledbright);
+    ws2812_set_brightness(app_effective_led_brightness());
     for (int i = 0; i < LED_COUNT; i++) ws2812_set(i, 0, 0, 0);
 
     switch (g.cur) {
@@ -607,9 +608,9 @@ static void ledfx_update(void) {
     case SC_SETTINGS:
         if (g.set_edit) {
             float p = 0;
-            if (g.sel == 0) p = g.set_brightness / 100.0f;
-            else if (g.sel == 2) p = g.set_ledbright / 100.0f;
-            else if (g.sel == 8) p = (g.perf_trig_g100 - 5) / 45.0f;
+            if (g.sel == 1) p = g.set_brightness / 100.0f;
+            else if (g.sel == 3) p = g.set_ledbright / 100.0f;
+            else if (g.sel == 9) p = (g.perf_trig_g100 - 5) / 45.0f;
             ledfx_white_bar(p, true);
         } else {
             ledfx_rainbow(70.0f);
@@ -656,21 +657,28 @@ static void ledfx_update(void) {
     ws2812_show();
 }
 
-/* Widths shared by render_battery() and app_top_chrome_left() so screens can
- * keep centred titles / top-right text clear of the 4G + battery/WiFi pills. */
-static int battery_pill_width(int mv, char *txt_out, int cap) {
-    if (mv <= 0) {
-        if (txt_out && cap > 0) snprintf(txt_out, (size_t)cap, "WIFI");
-        return gfx_text_w("WIFI", 0) + 6;
-    }
-    char v[12], s[24];
-    u_fmt_f(v, sizeof v, mv / 1000.0f, 2);
+/* Top-right chrome: [4G pill] [WiFi logo] [battery icon + percent].
+ * All widths are shared with app_top_chrome_left() so page titles and
+ * top-right text stay clear on 360x240 and 320x240 logical canvases. */
+#define CHROME_Y 4
+#define CHROME_MARGIN 4
+#define CHROME_GAP 4
+#define WIFI_LOGO_W 17
+#define WIFI_LOGO_H 13
+
+static int battery_pct_from_mv(int mv) {
+    if (mv <= 0) return -1;
     int pct = (mv - 3300) * 100 / (4200 - 3300);
     if (pct < 0) pct = 0;
     if (pct > 100) pct = 100;
-    snprintf(s, sizeof s, "%sV %d%%", v, pct);
-    if (txt_out && cap > 0) snprintf(txt_out, (size_t)cap, "%s", s);
-    return gfx_text_w(s, 0) + 16;
+    return pct;
+}
+
+static int battery_pill_width(void) {
+    /* Fixed width sized for "100%" so the pill/logo/4G do not jump when the
+     * percentage crosses 9/10/100. Left pad 4 + battery icon 14 + gap 2 +
+     * percent text + right pad 4. */
+    return 4 + 14 + 2 + gfx_text_w("100%", 0) + 4;
 }
 
 static int fourg_pill_width(void) {
@@ -678,14 +686,36 @@ static int fourg_pill_width(void) {
 }
 
 int app_top_chrome_left(void) {
-    int bw = battery_pill_width(battery_mv(), NULL, 0);
-    int batt_left = UI_W - 4 - bw;
-    return batt_left - 4 - fourg_pill_width();
+    int bw = battery_pill_width();
+    int batt_left = UI_W - CHROME_MARGIN - bw;
+    int wifi_left = batt_left - CHROME_GAP - WIFI_LOGO_W;
+    return wifi_left - CHROME_GAP - fourg_pill_width();
 }
 
-/* 4G status pill immediately left of the battery/WiFi pill at the top-right:
- * "4G" text + 5 CSQ signal bars; green=online, yellow=probing/configuring/
- * connecting, red=offline, grey=off/no module. */
+static int fourg_bars(int csq, bool online) {
+    if (csq >= 0 && csq <= 31)
+        return csq >= 28 ? 5 : csq >= 22 ? 4 : csq >= 16 ? 3
+             : csq >= 10 ? 2 : csq >= 4 ? 1 : 0;
+    if (online) return 3;   /* linked, CSQ not polled yet */
+    return 0;
+}
+
+uint32_t app_chrome_key(void) {
+    uint32_t h = 2166136261u;
+    #define KH(v) do { h ^= (uint32_t)(v); h *= 16777619u; } while (0)
+    int pct = battery_pct_from_mv(battery_mv());
+    KH(pct + 1);                         /* 0 = unknown (mv<=0) */
+    KH(netcfg_connected() ? 2 : netcfg_running() ? 1 : 0);
+    ml307c_state_t st = ml307c_state();
+    KH((int)st);
+    KH(fourg_bars(ml307c_csq(), st == ML307C_ONLINE));
+    KH(g.power_save ? 1 : 0);
+    #undef KH
+    return h;
+}
+
+/* 4G status pill: "4G" text + 5 CSQ signal bars; green=online, yellow=
+ * probing/configuring/connecting, red=offline, grey=off/no module/off. */
 static void render_4g_pill(int right_edge, int y) {
     ml307c_state_t st = ml307c_state();
     int csq = ml307c_csq();
@@ -695,13 +725,7 @@ static void render_4g_pill(int right_edge, int y) {
     uint16_t col = online ? PAL.green
                  : busy ? PAL.yellow
                  : (st == ML307C_OFFLINE ? PAL.red : PAL.dim);
-    int bars = 0;
-    if (csq >= 0 && csq <= 31) {
-        bars = csq >= 28 ? 5 : csq >= 22 ? 4 : csq >= 16 ? 3
-             : csq >= 10 ? 2 : csq >= 4 ? 1 : 0;
-    } else if (online) {
-        bars = 3;   /* linked, CSQ not polled yet */
-    }
+    int bars = fourg_bars(csq, online);
     const char *txt = "4G";
     int tw = gfx_text_w(txt, 0);
     int w = fourg_pill_width();
@@ -716,32 +740,74 @@ static void render_4g_pill(int right_edge, int y) {
     }
 }
 
+static uint16_t wifi_logo_color(void) {
+    if (netcfg_connected()) return PAL.green;
+    if (!netcfg_running()) return PAL.dim;   /* off / power save */
+    return PAL.red;                          /* enabled, not connected */
+}
+
+/* Standard WiFi fan (3 arcs + dot) drawn as a small logical bitmap so it
+ * scales cleanly on both 320x240 and 480x320 panels. */
+static const char *const WIFI_LOGO[WIFI_LOGO_H] = {
+    "......#####......",
+    "...###########...",
+    "..####.....####..",
+    ".###....#....###.",
+    ".#...#######...#.",
+    "...####...####...",
+    "...##.......##...",
+    "......#####......",
+    ".....#######.....",
+    ".................",
+    ".......###.......",
+    ".......###.......",
+    ".......###.......",
+};
+
+static void draw_wifi_logo(int x, int y, uint16_t col) {
+    for (int r = 0; r < WIFI_LOGO_H; r++) {
+        const char *row = WIFI_LOGO[r];
+        for (int c = 0; c < WIFI_LOGO_W; c++)
+            if (row[c] == '#') gfx_pixel(x + c, y + r, col);
+    }
+}
+
+static void draw_battery_icon(int x, int y, int pct, uint16_t col) {
+    /* Body x..x+11 / y..y+8, terminal nub 2x5 on the right. */
+    gfx_rect(x, y, 12, 9, col);
+    gfx_fill(x + 12, y + 2, 2, 5, col);
+    if (pct >= 0) {
+        int fw = (pct * 10 + 50) / 100;
+        if (pct > 0 && fw < 1) fw = 1;
+        if (fw > 10) fw = 10;
+        if (fw > 0) gfx_fill(x + 1, y + 2, fw, 5, col);
+    }
+}
+
 static void render_battery(void) {
     int mv = battery_mv();
-    bool wifi = netcfg_connected();
-    uint16_t wc = wifi ? PAL.green : PAL.red;
-    int y = 4;   /* global battery/WiFi indicator: top-right */
+    int pct = battery_pct_from_mv(mv);
+    int y = CHROME_Y;
 
-    if (mv <= 0) {
-        const char *s = "WIFI";
-        int w = battery_pill_width(mv, NULL, 0);
-        int x = UI_W - 4 - w;
-        gfx_pxbox(x, y, w, 16, PAL.line, 1, PAL.panel);
-        gfx_text(x + 3, y + 2, s, wc, 0);
-        render_4g_pill(x - 4, y);
-        return;
-    }
+    /* Battery pill: icon + percentage (no voltage), colored by percentage. */
+    int bw = battery_pill_width();
+    int bx = UI_W - CHROME_MARGIN - bw;
+    uint16_t bc = pct < 0 ? PAL.dim
+                : pct < 15 ? PAL.red
+                : pct < 30 ? PAL.orange : PAL.green;
+    gfx_pxbox(bx, y, bw, 16, PAL.line, 1, PAL.panel);
+    draw_battery_icon(bx + 4, y + 4, pct, bc);
+    char s[8];
+    if (pct < 0) snprintf(s, sizeof s, "--%%");
+    else snprintf(s, sizeof s, "%d%%", pct);
+    gfx_text(bx + 20, y + 2, s, bc, 0);
 
-    char s[24];
-    int w = battery_pill_width(mv, s, sizeof s);
-    int x = UI_W - 4 - w;
-    gfx_pxbox(x, y, w, 16, PAL.line, 1, PAL.panel);
-    gfx_vline(x + 4, y + 10, 4, wc);
-    gfx_vline(x + 7, y + 8, 6, wc);
-    gfx_vline(x + 10, y + 6, 8, wc);
-    uint16_t c = mv < 3400 ? PAL.red : (mv < 3600 ? PAL.orange : PAL.green);
-    gfx_text(x + 14, y + 2, s, c, 0);
-    render_4g_pill(x - 4, y);
+    /* Independent WiFi logo to the left of the battery pill. */
+    int wx = bx - CHROME_GAP - WIFI_LOGO_W;
+    draw_wifi_logo(wx, y + 1, wifi_logo_color());
+
+    /* 4G pill to the left of the WiFi logo. */
+    render_4g_pill(wx - CHROME_GAP, y);
 }
 
 int app_perf_clear_ms, app_perf_screens_ms, app_perf_chrome_ms;
@@ -780,7 +846,9 @@ static uint32_t static_screen_key(scid_t id, bool *cacheable) {
     #define KH(v) do { h ^= (uint32_t)(v); h *= 16777619u; } while (0)
     if (id == SC_SETTINGS) {
         *cacheable = true;
+        KH(app_chrome_key());
         KH(g.sel); KH(g.entered); KH(g.set_edit);
+        KH(g.power_save);
         KH(g.set_brightness); KH(g.set_ledcolor); KH(g.set_ledbright);
         KH(g.set_bt); KH(g.gps_rate_hz); KH(g.perf_trig_g100);
         KH(g.theme_light); KH(g.ui_style); KH(g.set_lang);
@@ -792,6 +860,7 @@ static uint32_t static_screen_key(scid_t id, bool *cacheable) {
     }
     if (id == SC_FLASH) {
         *cacheable = true;
+        KH(app_chrome_key());
         KH(g.theme_light); KH(g.ui_style); KH(g.set_lang);
         KH(tstore_count()); KH(tstore_capacity()); KH(tstore_using_ext());
         KH(perf_store_count());
@@ -803,6 +872,7 @@ static uint32_t static_screen_key(scid_t id, bool *cacheable) {
     }
     if (id == SC_SOUND) {
         *cacheable = true;
+        KH(app_chrome_key());
         KH(g.sel); KH(screens_sound_edit_active());
         KH(g.set_sound_vol); KH(g.set_snd_confirm);
         KH(g.set_snd_calib); KH(g.set_snd_fix);
@@ -814,6 +884,7 @@ static uint32_t static_screen_key(scid_t id, bool *cacheable) {
         /* Static cache while the Tracks page is idle (only re-render when the
          * selection, track table, satellite generation or theme changes). */
         *cacheable = true;
+        KH(app_chrome_key());
         KH(id); KH(id == SC_TRACK_LIST ? g.cursor : g.sel);
         KH(g.ntracks); KH(tstore_count()); KH(tstore_capacity());
         KH(g.theme_light); KH(g.ui_style); KH(g.set_lang);
@@ -915,9 +986,22 @@ void app_render(void) {
 }
 
 /* ================= persistent settings (NVS) ================= */
+static bool s_nvs_ready;
+
+static bool ensure_nvs(void) {
+    if (s_nvs_ready) return true;
+    esp_err_t nv = nvs_flash_init();
+    if (nv == ESP_ERR_NVS_NO_FREE_PAGES || nv == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        nvs_flash_erase();
+        nv = nvs_flash_init();
+    }
+    s_nvs_ready = (nv == ESP_OK);
+    return s_nvs_ready;
+}
+
 static void settings_load(void) {
     nvs_handle_t h;
-    if (nvs_open("rb", NVS_READONLY, &h) != ESP_OK) return;
+    if (!ensure_nvs() || nvs_open("rb", NVS_READONLY, &h) != ESP_OK) return;
     int32_t v;
     if (nvs_get_i32(h, "theme", &v) == ESP_OK) g.theme_light = v ? 1 : 0;
     if (nvs_get_i32(h, "uistyle", &v) == ESP_OK) g.ui_style = v ? 1 : 0;
@@ -927,6 +1011,7 @@ static void settings_load(void) {
     if (nvs_get_i32(h, "ledbr", &v) == ESP_OK) g.set_ledbright = v;
     if (nvs_get_i32(h, "wifi", &v) == ESP_OK) g.set_wifi = v ? 1 : 0;
     if (nvs_get_i32(h, "bt2", &v) == ESP_OK) g.set_bt = v ? 1 : 0;
+    if (nvs_get_i32(h, "psave", &v) == ESP_OK) g.power_save = v ? 1 : 0;
     if (nvs_get_i32(h, "rfant", &v) == ESP_OK) g.set_rfant = v ? 1 : 0;
     if (g.set_rfant < 0 || g.set_rfant > 1) g.set_rfant = 0;
     /* Rev.C: default buzzer OFF; old sndvol is migrated only after the user
@@ -960,7 +1045,7 @@ static void settings_load(void) {
 
 void app_save_settings(void) {
     nvs_handle_t h;
-    if (nvs_open("rb", NVS_READWRITE, &h) != ESP_OK) return;
+    if (!ensure_nvs() || nvs_open("rb", NVS_READWRITE, &h) != ESP_OK) return;
     nvs_set_i32(h, "theme", g.theme_light);
     nvs_set_i32(h, "uistyle", g.ui_style);
     nvs_set_i32(h, "lang", g.set_lang);
@@ -969,6 +1054,7 @@ void app_save_settings(void) {
     nvs_set_i32(h, "ledbr", g.set_ledbright);
     nvs_set_i32(h, "wifi", g.set_wifi);
     nvs_set_i32(h, "bt2", g.set_bt);
+    nvs_set_i32(h, "psave", g.power_save ? 1 : 0);
     nvs_set_i32(h, "rfant", g.set_rfant);
     nvs_set_i32(h, "sndvol", g.set_sound_vol);
     nvs_set_i32(h, "sndv2", g.set_sound_vol);
@@ -988,6 +1074,68 @@ void app_save_settings(void) {
     nvs_set_i32(h, "pb", g.perf_speed_b);
     nvs_commit(h);
     nvs_close(h);
+}
+
+/* ================= power save ================= */
+bool app_power_save_boot_pref(void) {
+    if (!ensure_nvs()) return false;
+    nvs_handle_t h;
+    int32_t v = 0;
+    bool on = false;
+    if (nvs_open("rb", NVS_READONLY, &h) == ESP_OK) {
+        if (nvs_get_i32(h, "psave", &v) == ESP_OK && v != 0) on = true;
+        nvs_close(h);
+    }
+    return on;
+}
+
+int app_effective_brightness(void) {
+    return g.power_save ? POWER_SAVE_BRIGHTNESS : g.set_brightness;
+}
+
+int app_effective_led_brightness(void) {
+    return g.power_save ? POWER_SAVE_LED_BRIGHTNESS : g.set_ledbright;
+}
+
+int app_ui_fps(void) {
+    return g.power_save ? POWER_SAVE_FPS : UI_FRAME_HZ;
+}
+
+void app_apply_lighting(void) {
+    lcd_set_brightness(app_effective_brightness());
+    ws2812_set_brightness(app_effective_led_brightness());
+}
+
+void app_set_power_save(bool on, bool persist) {
+    bool was = g.power_save;
+    g.power_save = on;
+    if (on) {
+        nav_set_active(false);
+        btmap_set_enabled(false);
+        netcfg_power_off();
+        ml307c_suspend();
+        g.fourg_testing = false;
+        if (g.fourg_test_state == 1) g.fourg_test_state = 3;
+    } else {
+        ml307c_start();
+        netcfg_power_on();
+        discovery_start();
+        btmap_set_enabled(g.set_bt != 0);
+    }
+    app_apply_lighting();
+    if (persist) app_save_settings();
+    char wst[48];
+    netcfg_status(wst, sizeof wst);
+    ESP_LOGI("power",
+             "save=%d (was %d) brightness=%d(saved %d,duty %u) led=%d(saved %d) fps=%d "
+             "wifi=%d('%s') bt=%d('%s') 4g=%s csq=%d",
+             g.power_save ? 1 : 0, was ? 1 : 0,
+             app_effective_brightness(), g.set_brightness,
+             (unsigned)lcd_brightness_duty(app_effective_brightness()),
+             app_effective_led_brightness(), g.set_ledbright,
+             app_ui_fps(), netcfg_running() ? 1 : 0, wst,
+             btmap_enabled() ? 1 : 0, btmap_state(),
+             ml307c_state_name(ml307c_state()), ml307c_csq());
 }
 
 /* ================= boot ================= */
@@ -1053,6 +1201,7 @@ void app_init(void) {
     g.set_ledbright = START_LED_BRIGHT;
     g.set_sound_vol = START_SOUND_VOL;
     g.set_bt = 1;
+    g.power_save = false;
     g.set_rfant = 0;   /* internal antenna by default (GPIO8 low) */
     g.set_snd_confirm = true; g.set_snd_calib = true; g.set_snd_fix = true;
     g.gps_rate_hz = 10;
@@ -1069,11 +1218,7 @@ void app_init(void) {
     g.ui_style = 0;
     g.set_lang = 1;
     /* load persisted settings */
-    esp_err_t nv = nvs_flash_init();
-    if (nv == ESP_ERR_NVS_NO_FREE_PAGES || nv == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        nvs_flash_erase();
-        nvs_flash_init();
-    }
+    ensure_nvs();
     settings_load();
     rf_switch_set(g.set_rfant ? 1 : 0);   /* apply persisted antenna choice */
     storage_layout_init();
@@ -1087,9 +1232,8 @@ void app_init(void) {
     theme_set(g.theme_light);
     i18n_set_lang(g.set_lang);
     gfx_set_font(g.ui_style);
-    lcd_set_brightness(g.set_brightness);
     ws2812_init();
-    ws2812_set_brightness(g.set_ledbright);
+    app_apply_lighting();
     buzzer_set_volume(g.set_sound_vol);
     mpu_init(&g.imu);
     g.imu_ok = mpu6050_init();

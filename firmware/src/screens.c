@@ -49,9 +49,8 @@
 #define UI_MX 10           /* page side margin */
 #define UI_GAP 8           /* gap between cards / rows */
 #define UI_TITLE_Y 6
-/* Right edge for top-row text: keep clear of the battery/WiFi pill that the
- * app draws at the top-right corner (it is wider with the enlarged font). */
-/* Right edge for top-row text: clear of the 4G pill + battery/WiFi pill. */
+/* Right edge for top-row text: clear of the top-right chrome
+ * (4G pill + WiFi logo + battery percentage pill). */
 #define TOP_R (app_top_chrome_left() - 5)
 /* Legacy 320x240 design coordinates -> current panel, for the info/debug
  * pages whose vertical rhythm is just a stack of rows. */
@@ -309,8 +308,12 @@ static int home_index_clamped(void) {
 static int home_cache_key(void) {
     int idx = g.homeIndex;
     if (idx < 0 || idx >= 4) idx = 0;
-    return (idx & 7) | ((g.ui_style & 1) << 3) |
-           ((g.theme_light & 1) << 4) | ((g.set_lang & 1) << 5);
+    uint32_t h = 2166136261u;
+    #define KH(v) do { h ^= (uint32_t)(v); h *= 16777619u; } while (0)
+    KH(idx); KH(g.ui_style); KH(g.theme_light); KH(g.set_lang);
+    KH(app_chrome_key());
+    #undef KH
+    return (int)h;
 }
 
 static void render_home_f1(void) {
@@ -886,7 +889,7 @@ static void render_nav(void) {
         gfx_line(cx + 9, cy + 9, cx, cy - 12, PAL.white);
     }
 
-    /* speed: bright green, top-right just below the battery/WiFi pill */
+    /* speed: bright green, top-right just below the status chrome */
     snprintf(b, sizeof b, "%d", (int)lroundf(gp->speed_kmh));
     int sw = gfx_text_w(b, 4);
     int sx = CW - 6 - sw;
@@ -1095,25 +1098,44 @@ static void render_track_edit(void) {
 }
 
 /* ================= SETTINGS ================= */
-#define SETTINGS_COUNT 20
+/* Keep every hard-coded Settings index in one enum. POWER SAVE is item 0;
+ * the legacy 20 items shifted down by one (BRIGHTNESS=1 .. 4G SPEED TEST=20). */
+enum {
+    SET_PS = 0, SET_BRIGHT, SET_LEDCOL, SET_LEDBR, SET_THEME, SET_WIFI, SET_BT,
+    SET_SOUND, SET_GPS, SET_LAUNCHG, SET_IMUDBG, SET_GPSDBG, SET_CHINAMAP,
+    SET_UISTYLE, SET_BTNDBG, SET_FLASH, SET_COVER, SET_MEDIACOL, SET_LANG,
+    SET_RFANT, SET_4GTEST, SETTINGS_COUNT
+};
 static const char *settings_key(int i) {
-    static const char *k[SETTINGS_COUNT] = {"BRIGHTNESS", "LED COLOR", "LED BRIGHT", "THEME", "WIFI SETUP", "BLUETOOTH", "SOUND", "GPS RATE", "LAUNCH G", "IMU DEBUG", "GPS DEBUG", "CHINA MAP", "UI STYLE", "BTN DEBUG", "FLASH MAP", "COVER TEST", "MEDIA COLOR", "LANGUAGE", "RF ANTENNA", "4G SPEED TEST"};
+    static const char *k[SETTINGS_COUNT] = {
+        "POWER SAVE", "BRIGHTNESS", "LED COLOR", "LED BRIGHT", "THEME",
+        "WIFI SETUP", "BLUETOOTH", "SOUND", "GPS RATE", "LAUNCH G",
+        "IMU DEBUG", "GPS DEBUG", "CHINA MAP", "UI STYLE", "BTN DEBUG",
+        "FLASH MAP", "COVER TEST", "MEDIA COLOR", "LANGUAGE", "RF ANTENNA",
+        "4G SPEED TEST"
+    };
     return k[i];
 }
 static void settings_val(int i, char *out) {
     switch (i) {
-    case 0: snprintf(out, 16, "%d%%", g.set_brightness); break;
-    case 1: strcpy(out, LED_COLOR_NAMES[g.set_ledcolor]); break;
-    case 2: snprintf(out, 16, "%d%%", g.set_ledbright); break;
-    case 3: strcpy(out, g.theme_light ? "LIGHT" : "DARK"); break;
-    case 5: strcpy(out, g.set_bt ? "ON" : "OFF"); break;
-    case 7: snprintf(out, 16, "%dHz", g.gps_rate_hz); break;
-    case 8: snprintf(out, 16, "0.%02dG", g.perf_trig_g100); break;
-    case 12: strcpy(out, g.ui_style ? "FORMULA 1" : "PIXEL"); break;
-    case 17: strcpy(out, g.set_lang ? "中文" : "ENGLISH"); break;
-    case 18: strcpy(out, g.set_rfant ? "EXT ANT" : "INT ANT"); break;
-    case 19:
-        if (g.fourg_testing || g.fourg_test_state == 1)
+    case SET_PS: strcpy(out, g.power_save ? "ON" : "OFF"); break;
+    case SET_BRIGHT: snprintf(out, 16, "%d%%", app_effective_brightness()); break;
+    case SET_LEDCOL: strcpy(out, LED_COLOR_NAMES[g.set_ledcolor]); break;
+    case SET_LEDBR: snprintf(out, 16, "%d%%", app_effective_led_brightness()); break;
+    case SET_THEME: strcpy(out, g.theme_light ? "LIGHT" : "DARK"); break;
+    case SET_WIFI: strcpy(out, g.power_save ? "OFF" : ">"); break;
+    case SET_BT:
+        if (g.power_save) strcpy(out, "OFF");
+        else strcpy(out, g.set_bt ? "ON" : "OFF");
+        break;
+    case SET_GPS: snprintf(out, 16, "%dHz", g.gps_rate_hz); break;
+    case SET_LAUNCHG: snprintf(out, 16, "0.%02dG", g.perf_trig_g100); break;
+    case SET_UISTYLE: strcpy(out, g.ui_style ? "FORMULA 1" : "PIXEL"); break;
+    case SET_LANG: strcpy(out, g.set_lang ? "中文" : "ENGLISH"); break;
+    case SET_RFANT: strcpy(out, g.set_rfant ? "EXT ANT" : "INT ANT"); break;
+    case SET_4GTEST:
+        if (g.power_save) strcpy(out, "OFF");
+        else if (g.fourg_testing || g.fourg_test_state == 1)
             strcpy(out, "TESTING...");
         else if (g.fourg_test_state == 2)
             snprintf(out, 16, "%d.%dKB/s", g.fourg_test_kbps10 / 10,
@@ -1123,7 +1145,6 @@ static void settings_val(int i, char *out) {
         else
             strcpy(out, ">");
         break;
-    case 13: strcpy(out, ">"); break;
     default: strcpy(out, ">"); break;
     }
 }
@@ -3804,7 +3825,10 @@ void screens_enter(scid_t id) {
     case SC_RACE_MENU: g.sel = 0; break;
     case SC_NAV_MENU: g.sel = 0; break;
     case SC_TRACK_EDIT: g.sel = 0; g.entered = false; break;
-    case SC_SETTINGS: g.sel = g.settings_sel; g.entered = true; g.set_edit = false; break;
+    case SC_SETTINGS:
+        if (g.settings_sel < 0 || g.settings_sel >= SETTINGS_COUNT) g.settings_sel = 0;
+        g.sel = g.settings_sel; g.entered = true; g.set_edit = false;
+        break;
     case SC_MODE_SELECT: g.sel = 0; break;
     case SC_PERF:
         g.entered = false; g.perf_state = 0; g.perf_time = 0; g.perf_trig_cnt = 0;
@@ -3831,7 +3855,7 @@ void screens_enter(scid_t id) {
     case SC_WIFI_SETUP:
         s_wifi_list_mode = false;
         s_wifi_scan_sel = 0;
-        netcfg_start_ap();
+        if (!g.power_save) netcfg_start_ap();
         break;
     case SC_REC_LAP_SELECT:
         g.rec_sel_cursor = 0;
@@ -4630,6 +4654,11 @@ void screens_handle(const event_t *ev) {
 
     case SC_WIFI_SETUP:
         if (ev->type != EV_PRESS) return;
+        if (g.power_save) {
+            if (ev->button == BTN_BACK) { s_wifi_list_mode = false; app_back(); }
+            else if (ev->button == BTN_PUSH) app_toast("POWER SAVE ON");
+            break;
+        }
         if (!s_wifi_list_mode) {
             if (ev->button == BTN_PUSH) {
                 app_toast("SCANNING...");
@@ -4847,19 +4876,21 @@ void screens_handle(const event_t *ev) {
                     if (ev->button == BTN_DOWN || ev->button == BTN_RIGHT) dir = 1;
                     else if (ev->button == BTN_UP || ev->button == BTN_LEFT) dir = -1;
                     if (dir) {
-                        int step = g.sel == 8 ? 5 : 10;
+                        int step = g.sel == SET_LAUNCHG ? 5 : 10;
                         int delta = dir * step;
-                        if (g.sel == 0) {
+                        if (g.sel == SET_BRIGHT) {
+                            if (g.power_save) { app_toast("POWER SAVE ON"); return; }
                             g.set_brightness += delta;
                             if (g.set_brightness < 10) g.set_brightness = 10;
                             if (g.set_brightness > 100) g.set_brightness = 100;
-                            lcd_set_brightness(g.set_brightness);
-                        } else if (g.sel == 2) {
+                            app_apply_lighting();
+                        } else if (g.sel == SET_LEDBR) {
+                            if (g.power_save) { app_toast("POWER SAVE ON"); return; }
                             g.set_ledbright += delta;
                             if (g.set_ledbright < 0) g.set_ledbright = 0;
                             if (g.set_ledbright > 100) g.set_ledbright = 100;
-                            ws2812_set_brightness(g.set_ledbright);
-                        } else if (g.sel == 8) {
+                            app_apply_lighting();
+                        } else if (g.sel == SET_LAUNCHG) {
                             g.perf_trig_g100 += delta;
                             if (g.perf_trig_g100 < 5) g.perf_trig_g100 = 5;
                             if (g.perf_trig_g100 > 50) g.perf_trig_g100 = 50;
@@ -4868,36 +4899,40 @@ void screens_handle(const event_t *ev) {
                     }
                     if (ev->button == BTN_PUSH) {
                         g.set_edit = false;
-                        lcd_set_brightness(g.set_brightness);
-                        ws2812_set_brightness(g.set_ledbright);
+                        app_apply_lighting();
                         app_save_settings();
                         app_toast("SETTING SAVED");
                         return;
                     }
                     if (ev->button == BTN_BACK) {
                         g.set_edit = false;
-                        if (g.sel == 0) { g.set_brightness = g.set_edit_old; lcd_set_brightness(g.set_brightness); }
-                        else if (g.sel == 2) { g.set_ledbright = g.set_edit_old; ws2812_set_brightness(g.set_ledbright); }
-                        else if (g.sel == 8) g.perf_trig_g100 = g.set_edit_old;
+                        if (g.sel == SET_BRIGHT) g.set_brightness = g.set_edit_old;
+                        else if (g.sel == SET_LEDBR) g.set_ledbright = g.set_edit_old;
+                        else if (g.sel == SET_LAUNCHG) g.perf_trig_g100 = g.set_edit_old;
+                        app_apply_lighting();
                         app_toast("EDIT CANCELLED");
                         return;
                     }
                 }
                 return;
             }
-            if (lr && (g.sel == 0 || g.sel == 2 || g.sel == 8)) {
-                int step = g.sel == 8 ? 5 : 10;
+            if (lr && (g.sel == SET_BRIGHT || g.sel == SET_LEDBR || g.sel == SET_LAUNCHG)) {
+                if (g.power_save && (g.sel == SET_BRIGHT || g.sel == SET_LEDBR)) {
+                    app_toast("POWER SAVE ON");
+                    return;
+                }
+                int step = g.sel == SET_LAUNCHG ? 5 : 10;
                 int delta = lr * step;
-                if (g.sel == 0) {
+                if (g.sel == SET_BRIGHT) {
                     g.set_brightness += delta;
                     if (g.set_brightness < 10) g.set_brightness = 10;
                     if (g.set_brightness > 100) g.set_brightness = 100;
-                    lcd_set_brightness(g.set_brightness);
-                } else if (g.sel == 2) {
+                    app_apply_lighting();
+                } else if (g.sel == SET_LEDBR) {
                     g.set_ledbright += delta;
                     if (g.set_ledbright < 0) g.set_ledbright = 0;
                     if (g.set_ledbright > 100) g.set_ledbright = 100;
-                    ws2812_set_brightness(g.set_ledbright);
+                    app_apply_lighting();
                 } else {
                     g.perf_trig_g100 += delta;
                     if (g.perf_trig_g100 < 5) g.perf_trig_g100 = 5;
@@ -4911,50 +4946,67 @@ void screens_handle(const event_t *ev) {
             if (ev->type != EV_PRESS) return;
             if (ev->button == BTN_PUSH) {
                 g.settings_sel = g.sel;
-                if (g.sel == 0 || g.sel == 2 || g.sel == 8) {
-                    g.set_edit = true;
-                    g.set_edit_old = g.sel == 0 ? g.set_brightness :
-                        (g.sel == 2 ? g.set_ledbright : g.perf_trig_g100);
-                    app_toast(g.sel == 0 ? "BRIGHTNESS - ROTATE ADJUST" :
-                              g.sel == 2 ? "LED BRIGHT - ROTATE ADJUST" : "LAUNCH G - ROTATE ADJUST");
+                if (g.sel == SET_PS) {
+                    app_set_power_save(!g.power_save, true);
+                    app_toast(g.power_save ? "POWER SAVE ON" : "POWER SAVE OFF");
                     return;
                 }
-                if (g.sel == 1) g.set_ledcolor = (g.set_ledcolor + 1) % 4;
-                else if (g.sel == 3) { g.theme_light = !g.theme_light; theme_set(g.theme_light); }
-                else if (g.sel == 4) app_go(SC_WIFI_SETUP, 1);
-                else if (g.sel == 5) { g.set_bt = !g.set_bt; btmap_set_enabled(g.set_bt != 0); }
-                else if (g.sel == 6) app_go(SC_SOUND, 1);
-                else if (g.sel == 7) {
+                if (g.sel == SET_BRIGHT || g.sel == SET_LEDBR || g.sel == SET_LAUNCHG) {
+                    if (g.power_save && (g.sel == SET_BRIGHT || g.sel == SET_LEDBR)) {
+                        app_toast("POWER SAVE ON");
+                        return;
+                    }
+                    g.set_edit = true;
+                    g.set_edit_old = g.sel == SET_BRIGHT ? g.set_brightness :
+                        (g.sel == SET_LEDBR ? g.set_ledbright : g.perf_trig_g100);
+                    app_toast(g.sel == SET_BRIGHT ? "BRIGHTNESS - ROTATE ADJUST" :
+                              g.sel == SET_LEDBR ? "LED BRIGHT - ROTATE ADJUST" : "LAUNCH G - ROTATE ADJUST");
+                    return;
+                }
+                if (g.sel == SET_LEDCOL) g.set_ledcolor = (g.set_ledcolor + 1) % 4;
+                else if (g.sel == SET_THEME) { g.theme_light = !g.theme_light; theme_set(g.theme_light); }
+                else if (g.sel == SET_WIFI) {
+                    if (g.power_save) app_toast("POWER SAVE ON");
+                    else app_go(SC_WIFI_SETUP, 1);
+                }
+                else if (g.sel == SET_BT) {
+                    if (g.power_save) app_toast("POWER SAVE ON");
+                    else { g.set_bt = !g.set_bt; btmap_set_enabled(g.set_bt != 0); }
+                }
+                else if (g.sel == SET_SOUND) app_go(SC_SOUND, 1);
+                else if (g.sel == SET_GPS) {
                     g.gps_rate_hz = g.gps_rate_hz == 1 ? 5 : g.gps_rate_hz == 5 ? 10 : g.gps_rate_hz == 10 ? 25 : 1;
                     app_toast(g.gps_rate_hz == 1 ? "GPS 1 HZ" : g.gps_rate_hz == 5 ? "GPS 5 HZ" :
                               g.gps_rate_hz == 10 ? "GPS 10 HZ" : "GPS 25 HZ");
                 }
-                else if (g.sel == 9) app_go(SC_IMU_DEBUG, 1);
-                else if (g.sel == 10) app_go(SC_GPS_DEBUG, 1);
-                else if (g.sel == 11) app_go(SC_LOCATION, 1);
-                else if (g.sel == 12) {
+                else if (g.sel == SET_IMUDBG) app_go(SC_IMU_DEBUG, 1);
+                else if (g.sel == SET_GPSDBG) app_go(SC_GPS_DEBUG, 1);
+                else if (g.sel == SET_CHINAMAP) app_go(SC_LOCATION, 1);
+                else if (g.sel == SET_UISTYLE) {
                     g.ui_style = g.ui_style ? 0 : 1;
                     theme_set_style(g.ui_style);
                     theme_set(g.theme_light);
                     gfx_set_font(g.ui_style);
                     app_toast(g.ui_style ? "FORMULA 1 UI" : "PIXEL UI");
                 }
-                else if (g.sel == 13) app_go(SC_BTN_DEBUG, 1);
-                else if (g.sel == 14) app_go(SC_FLASH, 1);
-                else if (g.sel == 15) { cover_test_capture(); app_go(SC_COVER_TEST, 1); }
-                else if (g.sel == 16) app_go(SC_COLOR_TUNE, 1);
-                else if (g.sel == 17) {
+                else if (g.sel == SET_BTNDBG) app_go(SC_BTN_DEBUG, 1);
+                else if (g.sel == SET_FLASH) app_go(SC_FLASH, 1);
+                else if (g.sel == SET_COVER) { cover_test_capture(); app_go(SC_COVER_TEST, 1); }
+                else if (g.sel == SET_MEDIACOL) app_go(SC_COLOR_TUNE, 1);
+                else if (g.sel == SET_LANG) {
                     g.set_lang = g.set_lang ? 0 : 1;
                     i18n_set_lang(g.set_lang);
                     app_toast(g.set_lang ? "中文界面" : "ENGLISH UI");
                 }
-                else if (g.sel == 18) {
+                else if (g.sel == SET_RFANT) {
                     g.set_rfant = !g.set_rfant;
                     rf_switch_set(g.set_rfant ? 1 : 0);
                     app_toast(g.set_rfant ? "EXT ANTENNA" : "INT ANTENNA");
                 }
-                else if (g.sel == 19) {
-                    if (g.fourg_testing || ml307c_speedtest_running()) {
+                else if (g.sel == SET_4GTEST) {
+                    if (g.power_save) {
+                        app_toast("POWER SAVE ON");
+                    } else if (g.fourg_testing || ml307c_speedtest_running()) {
                         app_toast("4G TESTING...");
                     } else if (!ml307c_online()) {
                         g.fourg_testing = false;
@@ -4972,7 +5024,10 @@ void screens_handle(const event_t *ev) {
                         app_toast("4G TEST BUSY");
                     }
                 }
-                if (g.sel <= 5 || g.sel == 7 || g.sel == 12 || g.sel == 17 || g.sel == 18) app_save_settings();
+                if (g.sel == SET_LEDCOL || g.sel == SET_THEME || g.sel == SET_BT ||
+                    g.sel == SET_GPS || g.sel == SET_UISTYLE || g.sel == SET_LANG ||
+                    g.sel == SET_RFANT)
+                    app_save_settings();
             } else if (ev->button == BTN_BACK) app_back();
         }
         break;

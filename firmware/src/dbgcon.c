@@ -44,6 +44,7 @@ typedef int dbgcon_unused_t;
 #include "nav.h"
 #include "rf_switch.h"
 #include "netcfg.h"
+#include "btmap.h"
 #include "driver/gpio.h"
 #include "speech_pcm.h"
 #include "freertos/FreeRTOS.h"
@@ -100,7 +101,8 @@ static void cmd_help(void) {
            "      gpsfake <lat> <lon> <kmh> [turn_deg_s] | gpsfake off\n"
            "      fix <0|1|2>\n"
            "      micstat | audio | audio idle [quiet|mid|fast] | micrec [sec] | micplay [gain] | micloop [sec] | micdump [off] [cnt]\n"
-           "      tone <hz> <ms> [vol] | vol [0..100]\n");
+           "      tone <hz> <ms> [vol] | vol [0..100]\n"
+           "      powersave [0|1] | wifi status | 4g status | sys | heapcheck\n");
 }
 
 static void cmd_row(void) {
@@ -684,10 +686,31 @@ static void cmd_wifi(void) {
 static void cb_dbg_confirm_yes(void) { app_toast("CONFIRM YES"); }
 static void cb_dbg_confirm_no(void) { app_toast("CONFIRM NO"); }
 
+static void print_power_status(void) {
+    char wst[64];
+    netcfg_status(wst, sizeof wst);
+    int eff_b = app_effective_brightness();
+    int eff_l = app_effective_led_brightness();
+    ml307c_status_t st4;
+    ml307c_get_status(&st4);
+    printf("POWER save=%d brightness=%d(saved=%d duty=%u/1023) led=%d(saved=%d) fps=%d\n",
+           g.power_save ? 1 : 0, eff_b, g.set_brightness,
+           (unsigned)lcd_brightness_duty(eff_b),
+           eff_l, g.set_ledbright, app_ui_fps());
+    printf("    wifi=%d(%s) st='%s' ap='%s' sta='%s' ip='%s'\n",
+           netcfg_running() ? 1 : 0, netcfg_connected() ? "connected" : "not-connected",
+           wst, netcfg_ap_ssid(), netcfg_sta_ssid(), netcfg_ip());
+    printf("    bt=%d(%s) 4g=%s online=%d csq=%d AT=%d 4g_uart=%d\n",
+           btmap_enabled() ? 1 : 0, btmap_state(),
+           ml307c_state_name(st4.state), st4.online ? 1 : 0,
+           st4.csq, st4.at_ok ? 1 : 0, ml307c_uart_ready() ? 1 : 0);
+}
+
 static void cmd_sys(void) {
     printf("SYS uptime=%.1fs reset_reason=%d screen=%d panel=%d overlay=%d sel=%d toast='%s'\n",
            (double)esp_timer_get_time() / 1e6, (int)esp_reset_reason(),
            (int)g.cur, g.row_panel, g.overlay_active, g.sel, g.toastMsg);
+    print_power_status();
     gps_state_t *gp = gps_get();
     printf("    gps fix=%d sats=%d hdop=%.1f speed=%.1f lat=%.6f lon=%.6f seq=%u\n",
            gp->fix_type, gp->sats_used, (double)gp->hdop, (double)gp->speed_kmh,
@@ -1462,10 +1485,13 @@ static void dispatch(char *cmd) {
             if (p < 0) p = 0;
             if (p > 100) p = 100;
             g.set_brightness = p;
-            lcd_set_brightness(p);
+            app_apply_lighting();
         }
-        printf("bl %d%% duty=%u/1023\n", g.set_brightness,
-               (unsigned)lcd_brightness_duty(g.set_brightness));
+        int eff = app_effective_brightness();
+        printf("bl %d%% duty=%u/1023", g.set_brightness,
+               (unsigned)lcd_brightness_duty(eff));
+        if (g.power_save && eff != g.set_brightness) printf(" (power-save %d%%)", eff);
+        printf("\n");
         return;
     }
 #if defined(LCD_PANEL_ST7796)
@@ -1605,6 +1631,19 @@ static void dispatch(char *cmd) {
         g.theme_light = (a && atoi(a)) ? 1 : 0;
         theme_set(g.theme_light);
         printf("theme %d\n", g.theme_light);
+        return;
+    }
+    if (!strcmp(cmd, "powersave")) {
+        char *a = strtok(NULL, " \t");
+        if (a) {
+            if (strcmp(a, "0") && strcmp(a, "1")) {
+                printf("usage: powersave [0|1]\n");
+                return;
+            }
+            app_set_power_save(a[0] == '1', true);
+        }
+        printf("powersave -> %d\n", g.power_save ? 1 : 0);
+        print_power_status();
         return;
     }
     if (!strcmp(cmd, "recdump")) {

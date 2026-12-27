@@ -5,6 +5,8 @@
 #include <stdbool.h>
 
 void netcfg_start_ap(void);      /* idempotent: start AP + web server */
+bool netcfg_power_off(void);     /* stop STA+AP+HTTP+scan, keep NVS creds */
+bool netcfg_power_on(void);      /* resume AP(+STA) after netcfg_power_off() */
 bool netcfg_has_creds(void);     /* saved home-WiFi credentials present */
 bool netcfg_running(void);
 bool netcfg_connected(void);

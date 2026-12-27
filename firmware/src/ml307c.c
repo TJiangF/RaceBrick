@@ -73,8 +73,13 @@ static TaskHandle_t s_task;
 static QueueHandle_t s_job_q;
 static SemaphoreHandle_t s_info_mtx;
 static SemaphoreHandle_t s_res_mtx;
+static SemaphoreHandle_t s_life_mtx;
 static volatile bool s_started;
 static volatile bool s_uart_ready;
+static volatile bool s_suspending;
+static volatile bool s_stop_req;
+static volatile bool s_task_exit;
+static bool s_task_psram;
 
 static volatile int s_state = ML307C_OFF;   /* ml307c_state_t */
 static volatile bool s_online;
@@ -181,10 +186,16 @@ static void at_flush_input(void) {
     if (s_uart_ready) uart_flush_input(UART_4G);
 }
 
-static void at_delay(int ms) { vTaskDelay(pdMS_TO_TICKS(ms)); }
+static void at_delay(int ms) {
+    while (ms > 0 && !s_stop_req) {
+        int chunk = ms > 20 ? 20 : ms;
+        vTaskDelay(pdMS_TO_TICKS(chunk));
+        ms -= chunk;
+    }
+}
 
 static int at_cmd_raw(const char *cmd, char *out, int outsz, int wait_ms) {
-    if (!s_uart_ready || !out || outsz <= 1) return 0;
+    if (!s_uart_ready || !out || outsz <= 1 || s_stop_req) return 0;
     out[0] = 0;
     if (cmd && *cmd) {
         uart_write_bytes(UART_4G, cmd, strlen(cmd));
@@ -192,7 +203,7 @@ static int at_cmd_raw(const char *cmd, char *out, int outsz, int wait_ms) {
     }
     int got = 0;
     int64_t t0 = now_us();
-    while (now_us() - t0 < (int64_t)wait_ms * 1000) {
+    while (!s_stop_req && now_us() - t0 < (int64_t)wait_ms * 1000) {
         if (got >= outsz - 1) break;
         int n = uart_read_bytes(UART_4G, (uint8_t *)(out + got),
                                 (size_t)(outsz - 1 - got), pdMS_TO_TICKS(50));
@@ -307,7 +318,7 @@ static bool set_baud(int baud) {
 static bool probe_baud(int baud) {
     if (!set_baud(baud)) return false;
     char buf[256];
-    for (int attempt = 0; attempt < 3; attempt++) {
+    for (int attempt = 0; attempt < 3 && !s_stop_req; attempt++) {
         int n = at_cmd("AT", buf, sizeof buf, 550);
         if (n > 0 && at_has_ok(buf)) return true;
         at_delay(60);
@@ -318,6 +329,7 @@ static bool probe_baud(int baud) {
 static bool probe_any_baud(int *found) {
     for (int round = 0; round < 2; round++) {
         for (int i = 0; i < PROBE_N; i++) {
+            if (s_stop_req) return false;
             if (probe_baud(PROBE_BAUDS[i])) {
                 *found = PROBE_BAUDS[i];
                 return true;
@@ -342,8 +354,12 @@ static int dtubio_recv_to(void *ctx, unsigned char *buf, size_t len, uint32_t ti
     (void)ctx;
     if (!s_uart_ready) return MBEDTLS_ERR_SSL_WANT_READ;
     if (timeout_ms == 0 || timeout_ms > 1000) timeout_ms = 1000;
-    int n = uart_read_bytes(UART_4G, buf, len, pdMS_TO_TICKS(timeout_ms));
-    if (n > 0) return n;
+    int64_t deadline = now_us() + (int64_t)timeout_ms * 1000;
+    while (!s_stop_req) {
+        int n = uart_read_bytes(UART_4G, buf, len, pdMS_TO_TICKS(50));
+        if (n > 0) return n;
+        if (now_us() >= deadline) break;
+    }
     return MBEDTLS_ERR_SSL_WANT_READ;
 }
 
@@ -386,6 +402,7 @@ static void tls_flush_twice(void) {
 
 static bool tls_ensure(int64_t deadline_us) {
     if (s_ssl_up) return true;
+    if (s_stop_req) return false;
     if (s_ssl_ready) tls_close();
     mbedtls_ssl_init(&s_ssl);
     mbedtls_ssl_config_init(&s_conf);
@@ -406,6 +423,7 @@ static bool tls_ensure(int64_t deadline_us) {
     int64_t t0 = now_us();
     ESP_LOGI(TAG, "TLS handshake start");
     for (;;) {
+        if (s_stop_req) { tls_close(); return false; }
         ret = mbedtls_ssl_handshake(&s_ssl);
         if (ret == 0) break;
         if (ret != MBEDTLS_ERR_SSL_WANT_READ && ret != MBEDTLS_ERR_SSL_WANT_WRITE) {
@@ -443,6 +461,7 @@ static int ssl_write_all(mbedtls_ssl_context *ssl, const unsigned char *p, int n
                          int64_t deadline_us) {
     int off = 0;
     while (off < n) {
+        if (s_stop_req) return -1;
         int r = mbedtls_ssl_write(ssl, p + off, (size_t)(n - off));
         if (r > 0) { off += r; continue; }
         if (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE) {
@@ -470,7 +489,7 @@ static int http_read_response(mbedtls_ssl_context *ssl,
     *body_total = 0;
 
     for (;;) {
-        if (now_us() >= deadline_us) return -1;
+        if (s_stop_req || now_us() >= deadline_us) return -1;
         int r = mbedtls_ssl_read(ssl, (unsigned char *)buf, sizeof buf);
         if (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE) continue;
         if (r <= 0) {
@@ -638,8 +657,10 @@ static bool poll_dtu_link(int *csq_out) {
  * -> optional 921600 -> AT+RESET (20 s wait) -> DTUSTATE/ISLINK until 1,1. */
 static bool connect_full(void) {
     char buf[384], sum[64];
+    if (s_stop_req) return false;
     set_state(ML307C_PROBING);
     at_delay(100);
+    if (s_stop_req) return false;
 
     int found = 0;
     if (!probe_any_baud(&found)) {
@@ -697,11 +718,12 @@ static bool connect_full(void) {
     if (pending_baud) set_baud(pending_baud);
     ESP_LOGI(TAG, "reset done, waiting 20s for module boot...");
     at_delay(20000);
+    if (s_stop_req) return false;
 
     /* Recover AT at the expected/new rate; fallback scans all bauds. */
     bool at_ok = false;
     int64_t t0 = now_us();
-    while (now_us() - t0 < 12000000) {
+    while (!s_stop_req && now_us() - t0 < 12000000) {
         n = at_cmd("AT", buf, sizeof buf, 700);
         if (n > 0 && at_has_ok(buf)) { at_ok = true; break; }
         at_delay(300);
@@ -714,7 +736,8 @@ static bool connect_full(void) {
             ESP_LOGW(TAG, "AT recovered after fallback scan @ %d", s_baud);
         }
     }
-    if (!at_ok) {
+    if (!at_ok || s_stop_req) {
+        if (s_stop_req) return false;
         set_state(ML307C_NO_MODULE);
         set_err("no AT after reset");
         ESP_LOGW(TAG, "no AT response after reset");
@@ -733,7 +756,7 @@ static bool connect_full(void) {
 
     bool linked = false;
     t0 = now_us();
-    while (now_us() - t0 < 30000000) {
+    while (!s_stop_req && now_us() - t0 < 30000000) {
         if (poll_dtu_link(&csq)) {
             linked = true;
             break;
@@ -745,7 +768,8 @@ static bool connect_full(void) {
         }
         at_delay(1000);
     }
-    if (!linked) {
+    if (!linked || s_stop_req) {
+        if (s_stop_req) return false;
         set_state(ML307C_OFFLINE);
         set_err("DTU not linked");
         ESP_LOGW(TAG, "DTU did not reach 1,1 (state=%s link=%s)", s_dtu, s_link);
@@ -764,6 +788,7 @@ static bool connect_full(void) {
  * then poll link without redoing APN/DTU configuration (already saved). */
 static bool reconnect_reset(void) {
     char buf[192];
+    if (s_stop_req) return false;
     set_state(ML307C_CONNECTING);
     at_flush_input();
     int n = at_cmd("AT+RESET", buf, sizeof buf, 1000);
@@ -789,14 +814,16 @@ static bool reconnect_reset(void) {
     }
     ESP_LOGI(TAG, "reset done, waiting 20s...");
     at_delay(20000);
+    if (s_stop_req) return false;
     bool at_ok = false;
     int64_t t0 = now_us();
-    while (now_us() - t0 < 10000000) {
+    while (!s_stop_req && now_us() - t0 < 10000000) {
         int m = at_cmd("AT", buf, sizeof buf, 700);
         if (m > 0 && at_has_ok(buf)) { at_ok = true; break; }
         at_delay(300);
     }
-    if (!at_ok) {
+    if (!at_ok || s_stop_req) {
+        if (s_stop_req) return false;
         int fb = 0;
         if (probe_any_baud(&fb)) { s_baud = fb; at_ok = true; }
     }
@@ -812,11 +839,12 @@ static bool reconnect_reset(void) {
     if (csq >= 0) s_csq = csq;
     bool linked = false;
     t0 = now_us();
-    while (now_us() - t0 < 30000000) {
+    while (!s_stop_req && now_us() - t0 < 30000000) {
         if (poll_dtu_link(&csq)) { linked = true; break; }
         at_delay(1000);
     }
-    if (!linked) {
+    if (!linked || s_stop_req) {
+        if (s_stop_req) return false;
         set_state(ML307C_OFFLINE);
         set_err("DTU not linked");
         return false;
@@ -1060,6 +1088,7 @@ static void ml307c_task(void *arg) {
     s_retry = 0;
     s_next_retry_us = 0;
     for (;;) {
+        if (s_stop_req) break;
         int64_t now = now_us();
 
         if (s_reconnect_req) {
@@ -1070,6 +1099,7 @@ static void ml307c_task(void *arg) {
             }
             tls_close();
             bool ok = reconnect_reset();
+            if (s_stop_req) break;
             if (!ok) {
                 s_retry++;
                 int shift = s_retry > 3 ? 3 : s_retry - 1;
@@ -1084,6 +1114,7 @@ static void ml307c_task(void *arg) {
             job_t *jp = NULL;
             if (xQueueReceive(s_job_q, &jp, 0) == pdTRUE && jp) {
                 process_job(jp);
+                if (s_stop_req) break;
                 continue;
             }
             if (s_speedtest_pending) {
@@ -1091,9 +1122,11 @@ static void ml307c_task(void *arg) {
                 s_speedtest_running = true;
                 res_update_running(true);
                 run_speedtest();
+                if (s_stop_req) break;
                 continue;
             }
             idle_net_poll();
+            if (s_stop_req) break;
             if (s_ssl_up && now - s_last_http_us > 45000000LL) {
                 ESP_LOGI(TAG, "TLS session idle; resetting DTU in background");
                 tls_close();
@@ -1135,6 +1168,7 @@ static void ml307c_task(void *arg) {
             if (now >= s_next_retry_us) {
                 s_retry++;
                 bool ok = connect_full();
+                if (s_stop_req) break;
                 if (!ok) {
                     int shift = s_retry > 3 ? 3 : s_retry - 1;
                     int64_t backoff = ((int64_t)10 << (shift < 0 ? 0 : shift)) * 1000000LL;
@@ -1152,21 +1186,82 @@ static void ml307c_task(void *arg) {
         s_next_retry_us = now;
         vTaskDelay(pdMS_TO_TICKS(50));
     }
+
+    /* ---- suspend cleanup: stop TLS/DTU, fail pending jobs, signal caller ---- */
+    tls_close();
+    if (s_speedtest_running || s_speedtest_pending) {
+        s_speedtest_pending = false;
+        finish_speedtest(false, "4G OFF", 0, 0, 0, 0, 0, 0, 0, 0);
+    }
+    s_speedtest_running = false;
+    if (s_uart_ready) {
+        /* Best-effort DTU shutdown so the module stops carrying the socket.
+         * Hardware EN is NC and BAT is wired directly, so this cannot remove
+         * the module's own idle/registration current. */
+        const char *off = "AT+DTUTASK=1,0,\"SOCK\"\r\n";
+        uart_flush_input(UART_4G);
+        uart_write_bytes(UART_4G, off, strlen(off));
+        vTaskDelay(pdMS_TO_TICKS(120));
+        uart_flush_input(UART_4G);
+    }
+    job_t *jp = NULL;
+    while (s_job_q && xQueueReceive(s_job_q, &jp, 0) == pdTRUE && jp) {
+        jp->cancel = true;
+        jp->result = -1;
+        jp->status = 0;
+        jp->total = 0;
+        __sync_synchronize();
+        jp->done = true;
+        __sync_synchronize();
+        if (jp->waiter) xTaskNotifyGive(jp->waiter);
+    }
+    s_online = false;
+    s_at_ok = false;
+    s_csq = -1;
+    s_reconnect_req = false;
+    s_state = ML307C_OFF;
+    set_info_str(s_dtu, sizeof s_dtu, "-");
+    set_info_str(s_link, sizeof s_link, "-");
+    set_info_str(s_ip, sizeof s_ip, "-");
+    set_err("");
+    ESP_LOGI(TAG, "worker stopped for power save");
+    s_task_exit = true;
+    __sync_synchronize();
+    vTaskSuspend(NULL);
+    vTaskDelete(NULL);
 }
 
 /* ---------------- public API ---------------- */
 
 void ml307c_start(void) {
     if (s_started) return;
-    s_started = true;
-    s_info_mtx = xSemaphoreCreateMutex();
-    s_res_mtx = xSemaphoreCreateMutex();
-    s_job_q = xQueueCreate(4, sizeof(job_t *));
-    if (!s_job_q || !s_info_mtx || !s_res_mtx) {
+    if (!s_info_mtx) s_info_mtx = xSemaphoreCreateMutex();
+    if (!s_res_mtx) s_res_mtx = xSemaphoreCreateMutex();
+    if (!s_job_q) s_job_q = xQueueCreate(4, sizeof(job_t *));
+    if (!s_life_mtx) s_life_mtx = xSemaphoreCreateMutex();
+    if (!s_job_q || !s_info_mtx || !s_res_mtx || !s_life_mtx) {
         ESP_LOGE(TAG, "sync alloc failed");
-        s_started = false;
         return;
     }
+    s_suspending = false;
+    s_stop_req = false;
+    s_task_exit = false;
+    s_task_psram = false;
+    s_reconnect_req = false;
+    s_speedtest_running = false;
+    s_speedtest_pending = false;
+    s_retry = 0;
+    s_next_retry_us = 0;
+    s_last_http_us = 0;
+    s_last_idle_poll_us = 0;
+    s_online = false;
+    s_at_ok = false;
+    s_csq = -1;
+    s_state = ML307C_OFF;
+    set_info_str(s_dtu, sizeof s_dtu, "-");
+    set_info_str(s_link, sizeof s_link, "-");
+    set_info_str(s_ip, sizeof s_ip, "-");
+    set_err("");
     if (!uart_setup_once()) {
         set_state(ML307C_NO_MODULE);
         set_err("uart init failed");
@@ -1176,7 +1271,9 @@ void ml307c_start(void) {
     BaseType_t ok = xTaskCreateWithCaps(ml307c_task, "ml307c", ML307_TASK_STACK,
                                         NULL, 3, &s_task,
                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (ok != pdPASS) {
+    if (ok == pdPASS) {
+        s_task_psram = true;
+    } else {
         ESP_LOGE(TAG, "worker create failed (PSRAM stack)");
         /* fall back to internal stack only if PSRAM stack is unavailable */
         ok = xTaskCreatePinnedToCore(ml307c_task, "ml307c", 12288, NULL, 3, &s_task, tskNO_AFFINITY);
@@ -1185,8 +1282,81 @@ void ml307c_start(void) {
             set_state(ML307C_NO_MODULE);
             set_err("task create failed");
             s_task = NULL;
+            s_task_psram = false;
+            return;
+        }
+        s_task_psram = false;
+    }
+    s_started = true;
+}
+
+bool ml307c_suspend(void) {
+    if (!s_started) {
+        s_online = false;
+        s_at_ok = false;
+        s_csq = -1;
+        s_state = ML307C_OFF;
+        return true;
+    }
+    if (s_life_mtx) xSemaphoreTake(s_life_mtx, portMAX_DELAY);
+    s_suspending = true;
+    s_stop_req = true;
+    s_speedtest_pending = false;
+    if (s_life_mtx) xSemaphoreGive(s_life_mtx);
+    if (s_task) xTaskNotifyGive(s_task);
+
+    int64_t deadline = now_us() + 3000000LL;
+    while (s_task && !s_task_exit && now_us() < deadline)
+        vTaskDelay(pdMS_TO_TICKS(5));
+    if (s_task && !s_task_exit) {
+        ESP_LOGW(TAG, "suspend timeout waiting for worker");
+        return false;
+    }
+    int64_t t1 = now_us() + 100000LL;
+    while (s_task && eTaskGetState(s_task) != eSuspended && now_us() < t1)
+        vTaskDelay(pdMS_TO_TICKS(1));
+    if (s_task) {
+        if (s_task_psram) vTaskDeleteWithCaps(s_task);
+        else vTaskDelete(s_task);
+        s_task = NULL;
+        s_task_psram = false;
+    }
+    if (s_job_q) {
+        job_t *jp = NULL;
+        while (xQueueReceive(s_job_q, &jp, 0) == pdTRUE && jp) {
+            jp->cancel = true;
+            jp->result = -1;
+            jp->status = 0;
+            jp->total = 0;
+            __sync_synchronize();
+            jp->done = true;
+            __sync_synchronize();
+            if (jp->waiter) xTaskNotifyGive(jp->waiter);
         }
     }
+    if (s_uart_ready || uart_is_driver_installed(UART_4G)) {
+        uart_driver_delete(UART_4G);
+    }
+    s_uart_ready = false;
+    if (s_life_mtx) xSemaphoreTake(s_life_mtx, portMAX_DELAY);
+    s_started = false;
+    s_suspending = false;
+    s_stop_req = false;
+    s_task_exit = false;
+    s_online = false;
+    s_at_ok = false;
+    s_csq = -1;
+    s_reconnect_req = false;
+    s_speedtest_running = false;
+    s_speedtest_pending = false;
+    s_state = ML307C_OFF;
+    if (s_life_mtx) xSemaphoreGive(s_life_mtx);
+    set_info_str(s_dtu, sizeof s_dtu, "-");
+    set_info_str(s_link, sizeof s_link, "-");
+    set_info_str(s_ip, sizeof s_ip, "-");
+    set_err("");
+    ESP_LOGI(TAG, "suspended: worker stopped, UART released (module EN=NC/BAT direct)");
+    return true;
 }
 
 ml307c_state_t ml307c_state(void) { return (ml307c_state_t)s_state; }
@@ -1239,7 +1409,12 @@ void ml307c_status_text(char *out, int cap) {
 }
 
 static int submit_job(job_t *job, int timeout_ms, int extra_wait_ms) {
-    if (!s_job_q || !job) return -1;
+    if (!job) return -1;
+    if (s_life_mtx) xSemaphoreTake(s_life_mtx, portMAX_DELAY);
+    if (!s_job_q || !s_started || s_suspending || s_stop_req) {
+        if (s_life_mtx) xSemaphoreGive(s_life_mtx);
+        return -1;
+    }
     job->cancel = false;
     job->done = false;
     job->result = -1;
@@ -1249,8 +1424,10 @@ static int submit_job(job_t *job, int timeout_ms, int extra_wait_ms) {
     ulTaskNotifyTake(pdTRUE, 0);
     __sync_synchronize();
     if (xQueueSend(s_job_q, &job, pdMS_TO_TICKS(1500)) != pdTRUE) {
+        if (s_life_mtx) xSemaphoreGive(s_life_mtx);
         return -1;
     }
+    if (s_life_mtx) xSemaphoreGive(s_life_mtx);
     int64_t deadline = now_us() + (int64_t)(timeout_ms + extra_wait_ms) * 1000;
     bool canceled = false;
     for (;;) {
@@ -1285,7 +1462,7 @@ int ml307c_http_request(const char *method, const char *path,
                         int *out_total, int timeout_ms) {
     if (status_code) *status_code = 0;
     if (out_total) *out_total = 0;
-    if (!s_online || !path) return -1;
+    if (!s_online || !s_started || s_suspending || !path) return -1;
     if (s_speedtest_running) return -1;   /* speedtest owns the TLS session */
     job_t job;
     memset(&job, 0, sizeof job);
@@ -1307,8 +1484,8 @@ int ml307c_http_request(const char *method, const char *path,
 }
 
 int ml307c_debug_at(const char *cmd, char *out, int cap, int timeout_ms) {
-    if (!s_uart_ready) {
-        if (out && cap > 0) snprintf(out, (size_t)cap, "UART not ready");
+    if (!s_uart_ready || !s_started || s_suspending) {
+        if (out && cap > 0) snprintf(out, (size_t)cap, "4G OFF");
         return -1;
     }
     if (!cmd || !*cmd) cmd = "AT";
@@ -1341,7 +1518,7 @@ int ml307c_debug_at(const char *cmd, char *out, int cap, int timeout_ms) {
 }
 
 bool ml307c_speedtest_start(void) {
-    if (!s_online) return false;
+    if (!s_online || !s_started || s_suspending) return false;
     if (s_speedtest_running || s_speedtest_pending) return false;
     s_speedtest_pending = true;
     s_speedtest_running = true;
@@ -1365,7 +1542,7 @@ bool ml307c_speedtest_get(ml307c_speedtest_t *out) {
 }
 
 void ml307c_request_reconnect(void) {
-    if (!s_started) return;
+    if (!s_started || s_suspending) return;
     s_reconnect_req = true;
     if (s_task) xTaskNotifyGive(s_task);
 }

@@ -53,6 +53,11 @@ static void discovery_task(void *arg) {
 }
 
 void discovery_start(void) {
-    if (xTaskCreate(discovery_task, "discover", 4096, NULL, 3, NULL) != pdPASS)
+    static bool s_started;
+    if (s_started) return;
+    if (xTaskCreate(discovery_task, "discover", 4096, NULL, 3, NULL) != pdPASS) {
         ESP_LOGE(TAG, "task create failed");
+        return;
+    }
+    s_started = true;
 }

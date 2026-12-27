@@ -72,7 +72,7 @@ typedef struct {
 typedef struct {
     /* ---- global ---- */
     int homeIndex;                /* 0 SPORTS, 1 NAVIGATION, 2 MEDIA, 3 SETTINGS */
-    /* Settings 4G speed test result (item 19) */
+    /* Settings 4G speed test result (item 20 after POWER SAVE shift) */
     bool fourg_testing;
     int fourg_test_state;         /* 0 none, 1 running, 2 ok, 3 fail */
     int fourg_test_kbps10;        /* KB/s * 10 */
@@ -115,6 +115,7 @@ typedef struct {
     /* ---- per-screen scratch ---- */
     int sel, cursor, entered;
     int set_brightness, set_ledcolor, set_ledbright; bool set_wifi, set_bt;
+    bool power_save;           /* Settings 0: radios off, 30% backlight, 10% LED, 10Hz */
     int set_rfant;             /* RF antenna: 0 = internal, 1 = external (NVS rfant) */
     bool set_edit; int set_edit_old;   /* Settings value editing (left/right) */
     int set_sound_vol; bool set_snd_confirm, set_snd_calib, set_snd_fix;
@@ -285,6 +286,13 @@ extern int app_perf_clear_ms, app_perf_screens_ms, app_perf_chrome_ms;
 extern volatile bool g_ui_freeze;   /* debug: stop rendering for a stable framebuffer dump */
 
 int app_top_chrome_left(void);  /* logical x where the 4G pill starts (top-right chrome) */
+uint32_t app_chrome_key(void);  /* status-area hash for static cache invalidation */
+bool app_power_save_boot_pref(void);  /* early NVS read before radios start */
+void app_set_power_save(bool on, bool persist);
+int  app_effective_brightness(void);
+int  app_effective_led_brightness(void);
+int  app_ui_fps(void);
+void app_apply_lighting(void);
 bool screens_sound_edit_active(void);
 void app_go(scid_t id, int dir);
 void app_sort_tracks(void);
