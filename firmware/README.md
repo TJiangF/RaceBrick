@@ -514,11 +514,12 @@ lat/lon ──geo_meters()──▶ 局部米制 (x=东, y=北)
   - HEADPHONE：保持原 **10-bit @ 78.125 kHz**（80 MHz/1024）；两级 RC ~7.2 kHz 对载波衰减约 41 dB，10-bit 量化约 60 dB；耳机链路经 150Ω 衰减，原调音用户已确认良好，不改 DSP/增益/音量曲线。
   - SPEAKER：默认 **9-bit @ 156.25 kHz**（80 MHz/512，`mid=256, range=248`）；相比 78.125 kHz 载波多约 +6 dB RC 衰减（降低 8Ω 喇叭上可闻的 PWM 载波纹波/嘶声），同时保留 9-bit（约 54 dB）量化信噪比；8-bit @ 312.5 kHz 虽有 +12 dB 载波衰减，但量化只有 8-bit（约 48 dB），在低阻喇叭上更易出现量化嘶声。9-bit/156.25k 是噪声与分辨率的折中，quiet idle 仍停车（`duty=0 sigout=0 gptimer=stop`）。
   - 可用 `dbgcon audio idle fast/mid/quiet` 做载波 A/B（`fast`=10-bit 78.125k、`mid`=8-bit 312.5k、`quiet`=按当前输出模式：耳机 10-bit/喇叭 9-bit）；`audio idle quiet` 回到无输出。`buzzer_set_idle_mode` 仍只在空闲时切换。
-- **SPEAKER 专用数字处理（耳机路径分支保持原值）**：
-  - 音量映射：`SOUND VOLUME=0` 保持静音；`1..100` 先映射为 `min(100, (vol*3+1)/2)`（30%→45%，50%→75%，100%→100%），再乘 1.30 数字驱动（PCM/语音/MIC/音乐路径）。即默认 30% 约比耳机模式高 **+5.8 dB** 数字增益，100% 时为 1.30× 预增益但受喇叭 limiter 限制；`tone/melody` 用同一映射但幅度 0.78 FS（耳机 0.85 FS）避免提示音过刺耳，MAX DUDUDU 仍保留 horn 谐波。
-  - PCM/语音/MIC（`render_pcm`）：HP **150 Hz**（减少 8Ω 小喇叭无效低音/振幅）、LP **6 kHz** 2 阶低通（压低 4–8 kHz 嘶声/刺耳）、peaking EQ `EQ_SPEECH` +2.0 dB@2300 Hz（耳机 +1.0）、`EQ_MIC` +3.0 dB@2300 Hz（耳机 +3.5，仍保留 -38 dBFS MIC 向下扩展噪声门）；压缩阈值 0.58 / 2.2:1 / ceiling 0.82 / release 80 ms（耳机 0.60 / 2.5:1 / 0.88 / 60 ms）；保持 4 ms 淡入淡出。
-  - 音乐流（`stream_dsp_t`）：HP **140 Hz**（耳机 100 Hz）、peak +1.5 dB@2300 Hz（耳机 +2.5 dB@2600 Hz）、LP **6 kHz**、压缩 0.60 / 2.0:1 / ceiling 0.82 / release 80 ms（耳机 0.70 / 1.8:1 / 0.88 / 100 ms）；播放中 `SOUND VOLUME` 实时作用；MIC 噪声门不套用到音乐。
-  - 音量/过载保护：输出最高被 ceiling（0.82 FS≈26.9k int16）限制，`clip=0`；`MIC TEST/micplay/micloop` 仍用 `min_vol=60`（喇叭映射为 90%×1.30，自动增益/门限仍生效）。
+- **SPEAKER 专用数字处理（耳机路径分支保持原值；2026-12-28 响度提升后数值）**：
+  - 常量（`buzzer.c` 顶部便于微调）：`SPK_PREGAIN=2.00f`（原 1.30，+3.7 dB）、`SPK_PCM_THR=0.50f`（原 0.58）、`SPK_PCM_RATIO=2.6f`（原 2.2）、`SPK_STREAM_THR=0.50f`（原 0.60）、`SPK_STREAM_RATIO=2.5f`（原 2.0）、`SPK_CEILING=0.92f`（原 0.82，≈30,146 int16，保留 8% 余量）、`SPK_TONE_FS=85`（原 78，0.85 FS，仍受 28000 上限保护）。
+  - 音量映射：`SOUND VOLUME=0` 保持静音；`1..100` 先映射为 `min(100, (vol*3+1)/2)`（30%→45%，50%→75%，100%→100%），再乘 `SPK_PREGAIN=2.00` 数字驱动（PCM/语音/MIC/音乐路径）。100% 时为 2.00× 预增益并受喇叭 limiter 限制；`tone/melody` 用同一映射但幅度 0.85 FS（与耳机相同，不再额外降低），MAX DUDUDU 仍保留 horn 谐波。
+  - PCM/语音/MIC（`render_pcm`）：HP **150 Hz**（减少 8Ω 小喇叭无效低音/振幅）、LP **6 kHz** 2 阶低通（压低 4–8 kHz 嘶声/刺耳）、peaking EQ `EQ_SPEECH` +2.0 dB@2300 Hz（耳机 +1.0）、`EQ_MIC` +3.0 dB@2300 Hz（耳机 +3.5，仍保留 -38 dBFS MIC 向下扩展噪声门）；压缩阈值 0.50 / 2.6:1 / ceiling 0.92 / release 80 ms（耳机保持 0.60 / 2.5:1 / 0.88 / 60 ms）；保持 4 ms 淡入淡出。
+  - 音乐流（`stream_dsp_t`）：HP **140 Hz**（耳机 100 Hz）、peak +1.5 dB@2300 Hz（耳机 +2.5 dB@2600 Hz）、LP **6 kHz**、压缩 0.50 / 2.5:1 / ceiling 0.92 / release 80 ms（耳机保持 0.70 / 1.8:1 / 0.88 / 100 ms）；播放中 `SOUND VOLUME` 实时作用；MIC 噪声门不套用到音乐。
+  - 音量/过载保护：输出最高被 ceiling（0.92 FS≈30,146 int16）限制，`clip=0`；`MIC TEST/micplay/micloop` 仍用 `min_vol=60`（喇叭映射为 90%×2.00，自动增益/门限仍生效）。
 - **dbgcon**：`outmode [headphone|speaker]`（无参数查询；带参数切换、调用 `buzzer_set_output_mode`、保存 NVS 并打印 `OUTMODE set=... ok=... saved=...` + `AUDIO idle ...`）；`audio`/`micstat` 的 `AUDIO idle` 行新增 `out=HEADPHONE|SPEAKER` 与当前 `carrier/res`；`sys` 新增 `out=... idle_mode=... carrier=...Hz res=...bit saved_outmode=...`。原有 `audio idle [quiet|mid|fast]` 可做载波 A/B。
 - **验证记录（`-st7796-dbg`，`/dev/cu.usbmodem1101`，psave=1/亮度 saved50/LED10/音量30/歌曲已存，烧录后等 IMU CALIB 完成）**：
   - 5 env 全部编译通过（`pio run`）；`-st7796-dbg` RAM 46.1% / Flash 71.7%（3,005,443 B）。烧录成功。
@@ -528,6 +529,30 @@ lat/lon ──geo_meters()──▶ 局部米制 (x=东, y=北)
   - 喇叭载波 A/B（`audio idle`）：`mid` → `carrier=312500Hz res=8bit duty=128 sigout=1 gptimer=stop`，`tone` `out=4800 peak=11501 late=0 clip=0`；`fast` → `carrier=78125Hz res=10bit duty=512 sigout=1`，`tone` `out=4800 peak=11501 late=0 clip=0`；`quiet` 回 `carrier=156250Hz res=9bit duty=0 sigout=0 gptimer=stop`；载波切换均无 underrun/late/clip，最终恢复 quiet。
   - 回归：`music verify ok=1 bytes=2112000 readback_crc=3ed7d72a`；`storinfo` `tracks 11/1008 (ext)`、`race count=16`、`logs=22`；`heapcheck ok=1 int_free=135419 psram_free=6241748`；无 WDT/panic/BLE malloc failed；最终 `POWER save=1 brightness=30(saved=50) led=10(saved=10)`、`vol=30`、`out=HEADPHONE`、screen=1 HOME、IMU CALIB auto 完成。
 - **已知限制/注意**：若喇叭实际接在 H_L/H_R 或单端对地，软件无法补偿 150Ω 串联/半幅输出，需先纠正到 VO1-VO2；8Ω 喇叭低音天生有限，喇叭模式特意低切 140–150 Hz；NS8002 功放增益/供电/喇叭效率决定绝对响度，数字预增益 +5.8 dB 与 limiter 在避免削顶的前提下提高响度；喇叭模式噪声/响度是否满意需用户耳听确认，可在 Settings 中切回 `HEADPHONE` 保持原耳机音质。
+
+### SPEAKER 响度提升（speaker-volume 任务，2026-12-28）
+
+- **目的**：用户反馈 SPEAKER 清晰但 100% 仍偏小；仅调 SPEAKER 专用数字路径（预增益 1.30→2.00、压缩阈值/比例、ceiling 0.82→0.92、tone/MAX DUDUDU 0.78→0.85 FS），HEADPHONE 分支数值/行为完全不变，未改硬件/引脚/EQ/MIC 门逻辑/Settings UI。
+- **实测对比（`-st7796-dbg`，稳定可复现脚本；所有项 `clip=0 late=0 underrun=0`，`max_update≤6us max_late≤195us`）**：
+
+| 项目（SPEAKER） | 旧基线 | 新值 | 变化 |
+|---|---|---|---|
+| `vol 30 voice 1.0` | peak 22239 / rms 4494.0 | peak 25538 / rms 6456.5 | +1.2 dB / +3.15 dB |
+| `vol 100 voice 0.5` | peak 23559 / rms 4967.6 | peak 27256 / rms 7008.5 | +1.26 dB / +2.99 dB |
+| `vol 100 voice 1.0` | — | peak 30146 (ceiling) / rms 10118.2 | 到达 0.92 ceiling，clip=0 |
+| `vol 30 PLAY SONG 20s` | peak 15118 / rms 2051.1 | peak 19134 / rms 3153.0 | +2.05 dB / +3.74 dB |
+| `vol 100 PLAY SONG 20s` | peak 26628 / rms 4548.2 | peak 30146 / rms 6695.7 | +1.08 dB / +3.36 dB |
+| `vol 30 tone 1000Hz 500ms` | peak 11501 | peak 12533 | +0.75 dB |
+| `vol 100 tone 1000Hz 500ms` | peak 25558 | peak 27851 | +0.74 dB |
+| `vol 30 MAX DUDUDU` | peak 9526 | peak 10381 | +0.75 dB |
+| `vol 100 MAX DUDUDU` | — | peak 23068 | clip=0 |
+| `vol 30 micloop 2` | peak 22356 / rms 2047.5 | peak 24094 / rms 2847.9 | MIC 电平随环境/AGC 变化，仅同场对比；clip=0 |
+| `vol 100 micloop 2` | — | peak 28559 / rms 3021.0 | clip=0，未触 ceiling |
+
+  说明：旧基线为本次改动前在同一设备/同一歌曲/同一环境实测（`voice 1.0 vol30`、`voice 0.5 vol100`、`tone vol100`、`MAX DUDUDU vol30` 与任务卡/上文旧记录一致；`PLAY SONG 20s` 旧记录为 20.2s peak 14600/rms 2050.6 与本次 20.0s 基线一致）。voice/music 平均响度约 +3.0～3.7 dB（预增益 +3.7 dB，压缩/ceiling 再提升峰值与限幅余量）；tone/MAX DUDUDU 约 +0.75 dB。`voice 1.0`/`PLAY SONG` 在 100% 时峰值恰好等于 `0.92*32767=30146`（≤~30,500 目标，clip=0）。
+- **HEADPHONE 回归（与改动前逐项对比）**：`vol 100 tone` peak=27851（一致）、`vol 100 voice 0.5` peak=20261 / rms=3956.6（一致）、`vol 30 voice 1.0` peak=12698 / rms=2374.2（一致）、`vol 30 PLAY SONG 20s` peak=8522 / rms=1134.9（与旧 20.2s 记录 7982/1127.5 的差异来自截取时长/停止点；耳机 DSP 分支未改）；耳机路径 `clip=0`。
+- **编译/设备回归**：5 env 全部 SUCCESS、无 warning：`esp32-s3-devkitm-1` RAM 42.5% / Flash 64.0% (2,685,811 B)、`-st7796` RAM 42.6% / Flash 64.0% (2,685,243 B)、`-st7796-selftest` RAM 4.8% / Flash 27.8% (1,165,687 B)、`-debug` RAM 46.2% / Flash 72.6% (3,044,511 B，debug log=3)、`-st7796-dbg` RAM 46.2% / Flash 72.6% (3,046,199 B，debug log=3)；烧录 `-st7796-dbg` 到 `/dev/cu.usbmodem1101`，等 `IMU CALIBRATED`。`music verify ok=1 bytes=2112000 readback_crc=3ed7d72a`；`storinfo` tracks 11/1008、race 16、logs 22；`heapcheck ok=1 int_free=15823 psram_free=5387544`；无 WDT/panic/BLE malloc failed；最终 HOME（screen=1）、`out=SPEAKER saved_outmode=1 carrier=156250Hz res=9bit`、`vol=100`、`POWER save=0 brightness=50(saved=50) led=20(saved=20)`、UISTYLE1/LANG0/theme1 与测试前实际 NVS 一致并已恢复（注：任务卡“最后已知 HEADPHONE/vol30/LED10”已过时，设备实际起始为 SPEAKER/vol100/LED20，按实际保留）。
+- **需用户耳听确认/限制**：数字路径已把 100% 下平均响度提升约 +3～4 dB、峰值提升至 ceiling 0.92（约 +1 dB 上限），并保持 4 ms 淡入淡出/压缩平滑，无削顶；若耳听仍嫌小或某类音乐/语音偏刺耳，可微调 `buzzer.c` 的 `SPK_PREGAIN`（建议 1.8–2.1）/`SPK_CEILING`（建议 ≤0.93）/`SPK_STREAM_THR`，但绝对响度仍受 NS8002 功放增益、8Ω 喇叭效率、供电与接线（必须跨接 VO1-VO2，不是 H_L/H_R 或对地）限制；硬件问题无法靠固件补偿。HEADPHONE 调音未变，若听感不满意请确认 Settings `AUDIO OUT` 为相应模式。
 
 ## 空闲静音与 MIC 回放降噪（audio-noise 任务）
 
