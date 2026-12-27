@@ -105,7 +105,7 @@ static void cmd_help(void) {
            "      micstat | audio | audio idle [quiet|mid|fast] | micrec [sec] | micplay [gain] | micloop [sec] | micdump [off] [cnt]\n"
            "      tone <hz> <ms> [vol] | vol [0..100]\n"
            "      music play|stop|status|verify | music upload <bytes> <crc32>\n"
-           "      powersave [0|1] | wifi status | 4g status | sys | heapcheck\n");
+           "      outmode [headphone|speaker] | powersave [0|1] | wifi status | 4g status | sys | heapcheck\n");
 }
 
 static void cmd_row(void) {
@@ -726,6 +726,13 @@ static void cmd_sys(void) {
            g.imu_phase, g.imu_stable, (double)g.imu_progress, (double)IMU_CALIB_MS,
            g.imu_ns);
     {
+        buzzer_idle_info_t ii;
+        buzzer_get_idle_info(&ii);
+        printf("    out=%s idle_mode=%d carrier=%dHz res=%dbit saved_outmode=%d\n",
+               g.audio_out ? "SPEAKER" : "HEADPHONE", ii.mode, ii.carrier_hz,
+               ii.res_bits, g.audio_out);
+    }
+    {
         char bc[640];
         app_boot_cal_report(bc, sizeof bc);
         printf("    %s\n", bc);
@@ -893,8 +900,9 @@ static void print_audio_idle(void) {
     buzzer_get_idle_info(&ii);
     const char *m = ii.mode == BUZZER_IDLE_QUIET ? "quiet" :
                     ii.mode == BUZZER_IDLE_MID ? "mid" : "fast";
-    printf("AUDIO idle mode=%s carrier=%dHz res=%dbit duty=%u(raw=%u) sigout=%d gptimer=%s stage=%d busy=%d gpio=%d task_prio=%d task_state=%d\n",
-           m, ii.carrier_hz, ii.res_bits, (unsigned)ii.duty, (unsigned)ii.duty_raw,
+    const char *om = buzzer_output_mode() == BUZZER_OUT_SPEAKER ? "SPEAKER" : "HEADPHONE";
+    printf("AUDIO idle mode=%s out=%s carrier=%dHz res=%dbit duty=%u(raw=%u) sigout=%d gptimer=%s stage=%d busy=%d gpio=%d task_prio=%d task_state=%d\n",
+           m, om, ii.carrier_hz, ii.res_bits, (unsigned)ii.duty, (unsigned)ii.duty_raw,
            ii.sig_out_en ? 1 : 0, ii.timer_running ? "run" : "stop", ii.stage,
            ii.busy ? 1 : 0, ii.gpio_level, ii.task_prio, ii.task_state);
 }
@@ -1867,6 +1875,28 @@ static void dispatch(char *cmd) {
         g.theme_light = (a && atoi(a)) ? 1 : 0;
         theme_set(g.theme_light);
         printf("theme %d\n", g.theme_light);
+        return;
+    }
+    if (!strcmp(cmd, "outmode")) {
+        char *a = strtok(NULL, " \t");
+        if (a) {
+            int m = -1;
+            if (!strcmp(a, "headphone") || !strcmp(a, "hp") || !strcmp(a, "0"))
+                m = BUZZER_OUT_HEADPHONE;
+            else if (!strcmp(a, "speaker") || !strcmp(a, "spk") || !strcmp(a, "1"))
+                m = BUZZER_OUT_SPEAKER;
+            if (m < 0) {
+                printf("usage: outmode [headphone|speaker]\n");
+                return;
+            }
+            g.audio_out = m ? 1 : 0;
+            bool ok = buzzer_set_output_mode(m);
+            app_save_settings();
+            printf("OUTMODE set=%s ok=%d saved=%d\n",
+                   g.audio_out ? "SPEAKER" : "HEADPHONE", ok ? 1 : 0, g.audio_out);
+        }
+        printf("OUTMODE %s\n", g.audio_out ? "SPEAKER" : "HEADPHONE");
+        print_audio_idle();
         return;
     }
     if (!strcmp(cmd, "powersave")) {

@@ -1099,17 +1099,18 @@ static void render_track_edit(void) {
 }
 
 /* ================= SETTINGS ================= */
-/* Keep every hard-coded Settings index in one enum. POWER SAVE is item 0;
- * the legacy 20 items shifted down by one (BRIGHTNESS=1 .. 4G SPEED TEST=20). */
+/* Keep every hard-coded Settings index in one enum. POWER SAVE is item 0,
+ * AUDIO OUT is item 1; legacy items shifted down by two:
+ * BRIGHTNESS=2 .. 4G SPEED TEST=21 (SETTINGS_COUNT=22). */
 enum {
-    SET_PS = 0, SET_BRIGHT, SET_LEDCOL, SET_LEDBR, SET_THEME, SET_WIFI, SET_BT,
+    SET_PS = 0, SET_AUDIOOUT, SET_BRIGHT, SET_LEDCOL, SET_LEDBR, SET_THEME, SET_WIFI, SET_BT,
     SET_SOUND, SET_GPS, SET_LAUNCHG, SET_IMUDBG, SET_GPSDBG, SET_CHINAMAP,
     SET_UISTYLE, SET_BTNDBG, SET_FLASH, SET_COVER, SET_MEDIACOL, SET_LANG,
     SET_RFANT, SET_4GTEST, SETTINGS_COUNT
 };
 static const char *settings_key(int i) {
     static const char *k[SETTINGS_COUNT] = {
-        "POWER SAVE", "BRIGHTNESS", "LED COLOR", "LED BRIGHT", "THEME",
+        "POWER SAVE", "AUDIO OUT", "BRIGHTNESS", "LED COLOR", "LED BRIGHT", "THEME",
         "WIFI SETUP", "BLUETOOTH", "SOUND", "GPS RATE", "LAUNCH G",
         "IMU DEBUG", "GPS DEBUG", "CHINA MAP", "UI STYLE", "BTN DEBUG",
         "FLASH MAP", "COVER TEST", "MEDIA COLOR", "LANGUAGE", "RF ANTENNA",
@@ -1120,6 +1121,7 @@ static const char *settings_key(int i) {
 static void settings_val(int i, char *out) {
     switch (i) {
     case SET_PS: strcpy(out, g.power_save ? "ON" : "OFF"); break;
+    case SET_AUDIOOUT: strcpy(out, g.audio_out ? "SPEAKER" : "HEADPHONE"); break;
     case SET_BRIGHT: snprintf(out, 16, "%d%%", app_effective_brightness()); break;
     case SET_LEDCOL: strcpy(out, LED_COLOR_NAMES[g.set_ledcolor]); break;
     case SET_LEDBR: snprintf(out, 16, "%d%%", app_effective_led_brightness()); break;
@@ -5001,7 +5003,12 @@ void screens_handle(const event_t *ev) {
                               g.sel == SET_LEDBR ? "LED BRIGHT - ROTATE ADJUST" : "LAUNCH G - ROTATE ADJUST");
                     return;
                 }
-                if (g.sel == SET_LEDCOL) g.set_ledcolor = (g.set_ledcolor + 1) % 4;
+                if (g.sel == SET_AUDIOOUT) {
+                    g.audio_out = g.audio_out ? 0 : 1;
+                    buzzer_set_output_mode(g.audio_out ? BUZZER_OUT_SPEAKER : BUZZER_OUT_HEADPHONE);
+                    app_toast(g.audio_out ? "SPEAKER" : "HEADPHONE");
+                }
+                else if (g.sel == SET_LEDCOL) g.set_ledcolor = (g.set_ledcolor + 1) % 4;
                 else if (g.sel == SET_THEME) { g.theme_light = !g.theme_light; theme_set(g.theme_light); }
                 else if (g.sel == SET_WIFI) {
                     if (g.power_save) app_toast("POWER SAVE ON");
@@ -5062,9 +5069,9 @@ void screens_handle(const event_t *ev) {
                         app_toast("4G TEST BUSY");
                     }
                 }
-                if (g.sel == SET_LEDCOL || g.sel == SET_THEME || g.sel == SET_BT ||
-                    g.sel == SET_GPS || g.sel == SET_UISTYLE || g.sel == SET_LANG ||
-                    g.sel == SET_RFANT)
+                if (g.sel == SET_AUDIOOUT || g.sel == SET_LEDCOL || g.sel == SET_THEME ||
+                    g.sel == SET_BT || g.sel == SET_GPS || g.sel == SET_UISTYLE ||
+                    g.sel == SET_LANG || g.sel == SET_RFANT)
                     app_save_settings();
             } else if (ev->button == BTN_BACK) app_back();
         }

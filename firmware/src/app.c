@@ -821,9 +821,9 @@ static void ledfx_update(void) {
     case SC_SETTINGS:
         if (g.set_edit) {
             float p = 0;
-            if (g.sel == 1) p = g.set_brightness / 100.0f;
-            else if (g.sel == 3) p = g.set_ledbright / 100.0f;
-            else if (g.sel == 9) p = (g.perf_trig_g100 - 5) / 45.0f;
+            if (g.sel == 2) p = g.set_brightness / 100.0f;       /* SET_BRIGHT */
+            else if (g.sel == 4) p = g.set_ledbright / 100.0f;   /* SET_LEDBR */
+            else if (g.sel == 10) p = (g.perf_trig_g100 - 5) / 45.0f; /* SET_LAUNCHG */
             ledfx_white_bar(p, true);
         } else {
             ledfx_rainbow(70.0f);
@@ -1062,6 +1062,7 @@ static uint32_t static_screen_key(scid_t id, bool *cacheable) {
         KH(app_chrome_key());
         KH(g.sel); KH(g.entered); KH(g.set_edit);
         KH(g.power_save);
+        KH(g.audio_out);
         KH(g.set_brightness); KH(g.set_ledcolor); KH(g.set_ledbright);
         KH(g.set_bt); KH(g.gps_rate_hz); KH(g.perf_trig_g100);
         KH(g.theme_light); KH(g.ui_style); KH(g.set_lang);
@@ -1231,6 +1232,7 @@ static void settings_load(void) {
     if (nvs_get_i32(h, "wifi", &v) == ESP_OK) g.set_wifi = v ? 1 : 0;
     if (nvs_get_i32(h, "bt2", &v) == ESP_OK) g.set_bt = v ? 1 : 0;
     if (nvs_get_i32(h, "psave", &v) == ESP_OK) g.power_save = v ? 1 : 0;
+    if (nvs_get_i32(h, "outmode", &v) == ESP_OK) g.audio_out = v ? 1 : 0;
     if (nvs_get_i32(h, "rfant", &v) == ESP_OK) g.set_rfant = v ? 1 : 0;
     if (g.set_rfant < 0 || g.set_rfant > 1) g.set_rfant = 0;
     /* Rev.C: default buzzer OFF; old sndvol is migrated only after the user
@@ -1274,6 +1276,7 @@ void app_save_settings(void) {
     nvs_set_i32(h, "wifi", g.set_wifi);
     nvs_set_i32(h, "bt2", g.set_bt);
     nvs_set_i32(h, "psave", g.power_save ? 1 : 0);
+    nvs_set_i32(h, "outmode", g.audio_out ? 1 : 0);
     nvs_set_i32(h, "rfant", g.set_rfant);
     nvs_set_i32(h, "sndvol", g.set_sound_vol);
     nvs_set_i32(h, "sndv2", g.set_sound_vol);
@@ -1420,6 +1423,7 @@ void app_init(void) {
     g.set_ledcolor = 0;
     g.set_ledbright = START_LED_BRIGHT;
     g.set_sound_vol = START_SOUND_VOL;
+    g.audio_out = 0;   /* default HEADPHONE (preserves previous tuned output) */
     g.set_bt = 1;
     g.power_save = false;
     g.set_rfant = 0;   /* internal antenna by default (GPIO8 low) */
@@ -1456,6 +1460,7 @@ void app_init(void) {
     ws2812_init();
     app_apply_lighting();
     buzzer_set_volume(g.set_sound_vol);
+    buzzer_set_output_mode(g.audio_out ? BUZZER_OUT_SPEAKER : BUZZER_OUT_HEADPHONE);
     mpu_init(&g.imu);
     g.imu_ok = mpu6050_init();
     if (g.imu_ok) {

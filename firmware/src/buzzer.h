@@ -14,6 +14,9 @@
 typedef struct { uint16_t freq; uint16_t ms; } note_t;   /* freq 0 = rest */
 
 enum { BUZZER_EQ_SPEECH = 0, BUZZER_EQ_MIC = 1, BUZZER_EQ_MUSIC = 2 };
+/* Output transducer compensation: HEADPHONE keeps the original 10-bit PWM /
+ * flat path; SPEAKER uses a 9-bit 156.25 kHz carrier + speaker-tuned DSP. */
+enum { BUZZER_OUT_HEADPHONE = 0, BUZZER_OUT_SPEAKER = 1 };
 enum { BUZZER_IDLE_QUIET = 0, BUZZER_IDLE_MID = 1, BUZZER_IDLE_FAST = 2 };
 
 typedef struct {
@@ -77,6 +80,8 @@ void buzzer_get_stats(buzzer_stats_t *out);
  * 312.5 kHz 50% carrier, fast = 10-bit 78.125 kHz 50% carrier (old A/B). */
 bool buzzer_set_idle_mode(int mode);
 int  buzzer_idle_mode(void);
+bool buzzer_set_output_mode(int mode);   /* HEADPHONE/SPEAKER, safe fade if playing */
+int  buzzer_output_mode(void);
 void buzzer_get_idle_info(buzzer_idle_info_t *out);
 
 enum { SND_CONFIRM, SND_CALIB, SND_FIX, SND_MAX_DUDUDU, SND_LAP };

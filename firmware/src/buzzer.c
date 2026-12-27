@@ -30,6 +30,7 @@ static const char *TAG = "buzzer";
 #define BEE_CHAN        LEDC_CHANNEL_1
 #define BEE_CARRIER_HZ  78125
 #define BEE_CARRIER_FAST_HZ 312500          /* 8-bit 80 MHz/256, extra ~24 dB RC */
+#define BEE_CARRIER_SPK_HZ  156250          /* 9-bit 80 MHz/512, speaker default */
 #define BEE_DUTY_MID    512
 #define BEE_DUTY_RANGE  500       /* full-scale sample -> +-500 (12..1012) */
 
@@ -105,6 +106,7 @@ static bool s_pending_valid;
 static uint32_t s_control_seq;
 static volatile bool s_busy;
 static volatile int s_vol = 60;
+static volatile int s_out_mode = BUZZER_OUT_HEADPHONE;
 static volatile bool s_stop_req;
 
 static buzzer_stats_t s_stats;
@@ -112,6 +114,24 @@ static uint32_t s_done_count;
 static volatile bool s_music_active;
 static volatile uint32_t s_music_pos;
 static volatile bool s_cb_music;
+
+/* Output-transducer helpers (headphone path returns the exact legacy values). */
+static inline bool out_is_speaker(void) {
+    return s_out_mode == BUZZER_OUT_SPEAKER;
+}
+/* Speaker volume mapping: 0 stays mute; mid volumes get ~1.5x (max 100),
+ * then 1.30x digital drive into the speaker limiter. */
+static int speaker_vol_pct(int v) {
+    if (v <= 0) return 0;
+    int x = (v * 3 + 1) / 2;
+    if (x > 100) x = 100;
+    return x;
+}
+static float out_vol_gain(int v) {
+    if (v <= 0) return 0.0f;
+    if (out_is_speaker()) return ((float)speaker_vol_pct(v) / 100.0f) * 1.30f;
+    return (float)v / 100.0f;
+}
 
 /* ---------------- biquads ---------------- */
 typedef struct { float b0, b1, b2, a1, a2, x1, x2, y1, y2; } bq_t;
@@ -261,22 +281,45 @@ static uint32_t IRAM_ATTR ramp_value(uint32_t idx, bool down) {
     return down ? (mid - d) : d;
 }
 
+static int carrier_freq_for(int bits) {
+    if (bits == 8) return BEE_CARRIER_FAST_HZ;
+    if (bits == 9) return BEE_CARRIER_SPK_HZ;
+    return BEE_CARRIER_HZ;
+}
+
+static uint32_t carrier_mid_for(int bits) {
+    if (bits == 8) return 128u;
+    if (bits == 9) return 256u;
+    return 512u;
+}
+
 static void carrier_set_vars(int bits) {
-    bool fast = (bits == 8);
+    if (bits == 8) { s_duty_mid = 128u; s_duty_range = 125u; s_duty_max = 255u; }
+    else if (bits == 9) { s_duty_mid = 256u; s_duty_range = 248u; s_duty_max = 511u; }
+    else { s_duty_mid = 512u; s_duty_range = 500u; s_duty_max = 1023u; }
     s_res_bits = bits;
-    s_duty_mid = fast ? 128u : 512u;
-    s_duty_range = fast ? 125u : 500u;
-    s_duty_max = fast ? 255u : 1023u;
+}
+
+/* Normal quiet-mode playback carrier: headphone=10-bit/78.125k (legacy),
+ * speaker=9-bit/156.25k (more RC carrier rejection, still 54 dB SNR). */
+static int output_carrier_bits(void) {
+    return out_is_speaker() ? 9 : 10;
+}
+/* Debug idle A/B keeps mid=8-bit/312.5k and fast=10-bit/78.125k. */
+static int idle_carrier_bits(int mode) {
+    if (mode == BUZZER_IDLE_MID) return 8;
+    if (mode == BUZZER_IDLE_FAST) return 10;
+    return output_carrier_bits();
 }
 
 /* Reconfigure LEDC timer1 only while channel output is disabled (quiet idle). */
 static bool carrier_configure(int bits) {
-    bool fast = (bits == 8);
     ledc_timer_config_t t = {
         .speed_mode = BEE_MODE,
-        .duty_resolution = fast ? LEDC_TIMER_8_BIT : LEDC_TIMER_10_BIT,
+        .duty_resolution = bits == 8 ? LEDC_TIMER_8_BIT :
+                           bits == 9 ? LEDC_TIMER_9_BIT : LEDC_TIMER_10_BIT,
         .timer_num = BEE_TIMER,
-        .freq_hz = fast ? BEE_CARRIER_FAST_HZ : BEE_CARRIER_HZ,
+        .freq_hz = carrier_freq_for(bits),
         .clk_cfg = LEDC_AUTO_CLK,
     };
     esp_err_t err = ledc_timer_config(&t);
@@ -559,7 +602,8 @@ static int render_pcm(const playjob_t *job, int eff_vol) {
     if (out_n < 1) return 0;
     if (out_n > PB_CAP) out_n = PB_CAP;
 
-    float total_gain = gain * ((float)eff_vol / 100.0f);
+    bool speaker = out_is_speaker();
+    float total_gain = gain * out_vol_gain(eff_vol);
     if (total_gain <= 0.0001f) return 0;
 
     const int8_t *src8 = (job->type == JOB_PCM8) ? (const int8_t *)job->src : NULL;
@@ -596,18 +640,20 @@ static int render_pcm(const playjob_t *job, int eff_vol) {
         }
     }
 
-    bq_t hp, pk;
-    bq_hp(&hp, (float)OUT_RATE, 120.0f, 0.7071f);
-    float eq_db = (job->eq == EQ_MIC) ? 3.5f
-                : (job->eq == EQ_SPEECH) ? 1.0f
+    bq_t hp, pk, lp;
+    bq_hp(&hp, (float)OUT_RATE, speaker ? 150.0f : 120.0f, 0.7071f);
+    float eq_db = (job->eq == EQ_MIC) ? (speaker ? 3.0f : 3.5f)
+                : (job->eq == EQ_SPEECH) ? (speaker ? 2.0f : 1.0f)
                 : (job->eq == EQ_MUSIC) ? 2.0f : 0.0f;
     if (eq_db > 0.0f) bq_peak(&pk, (float)OUT_RATE, 2300.0f, 0.9f, eq_db);
     else memset(&pk, 0, sizeof pk);
+    if (speaker) bq_lp(&lp, (float)OUT_RATE, 6000.0f, 0.7071f);
+    else memset(&lp, 0, sizeof lp);
 
-    const float comp_thr = 0.60f;
-    const float comp_ratio = 2.5f;
-    const float ceiling = 0.88f;
-    const float rel = expf(-1.0f / (float)(OUT_RATE * 0.06f));
+    const float comp_thr = speaker ? 0.58f : 0.60f;
+    const float comp_ratio = speaker ? 2.2f : 2.5f;
+    const float ceiling = speaker ? 0.82f : 0.88f;
+    const float rel = expf(-1.0f / (float)(OUT_RATE * (speaker ? 0.08f : 0.06f)));
     float env = 0.0f;
     double sumsq = 0.0;
     int peak = 0, clips = 0;
@@ -650,6 +696,7 @@ static int render_pcm(const playjob_t *job, int eff_vol) {
         }
         float y = bq_run(&hp, x);
         if (eq_db > 0.0f) y = bq_run(&pk, y);
+        if (speaker) y = bq_run(&lp, y);
         if (mic_gate) {
             y *= gate_gain;
             if (gate_gain < gate_min) gate_min = gate_gain;
@@ -840,7 +887,8 @@ static void refill_pcm_ring(void) {
 /* Streaming music DSP (EQ_MUSIC): gentle low cut + presence lift, mild
  * compression, ceiling limiter and 4 ms start/end fades. No noise gate. */
 typedef struct {
-    bq_t hp, pk;
+    bq_t hp, pk, lp;
+    bool speaker;
     float env, comp_thr, comp_ratio, ceiling, rel, gain;
     int total, pos, peak, clips;
     double sumsq;
@@ -848,13 +896,24 @@ typedef struct {
 
 static void stream_dsp_init(stream_dsp_t *d, int vol, int total) {
     memset(d, 0, sizeof *d);
-    bq_hp(&d->hp, (float)OUT_RATE, 100.0f, 0.7071f);
-    bq_peak(&d->pk, (float)OUT_RATE, 2600.0f, 0.8f, 2.5f);
-    d->comp_thr = 0.70f;
-    d->comp_ratio = 1.8f;
-    d->ceiling = 0.88f;
-    d->rel = expf(-1.0f / (float)(OUT_RATE * 0.10f));
-    d->gain = (float)vol / 100.0f;
+    d->speaker = out_is_speaker();
+    if (d->speaker) {
+        bq_hp(&d->hp, (float)OUT_RATE, 140.0f, 0.7071f);
+        bq_peak(&d->pk, (float)OUT_RATE, 2300.0f, 0.8f, 1.5f);
+        bq_lp(&d->lp, (float)OUT_RATE, 6000.0f, 0.7071f);
+        d->comp_thr = 0.60f;
+        d->comp_ratio = 2.0f;
+        d->ceiling = 0.82f;
+        d->rel = expf(-1.0f / (float)(OUT_RATE * 0.08f));
+    } else {
+        bq_hp(&d->hp, (float)OUT_RATE, 100.0f, 0.7071f);
+        bq_peak(&d->pk, (float)OUT_RATE, 2600.0f, 0.8f, 2.5f);
+        d->comp_thr = 0.70f;
+        d->comp_ratio = 1.8f;
+        d->ceiling = 0.88f;
+        d->rel = expf(-1.0f / (float)(OUT_RATE * 0.10f));
+    }
+    d->gain = out_vol_gain(vol);
     d->total = total;
 }
 
@@ -863,6 +922,7 @@ static int stream_dsp_process(stream_dsp_t *d, const int16_t *in, int n, int16_t
         float x = (float)in[i] / 32768.0f;
         float y = bq_run(&d->hp, x);
         y = bq_run(&d->pk, y);
+        if (d->speaker) y = bq_run(&d->lp, y);
         y *= d->gain;
         float ay = fabsf(y);
         if (ay > d->comp_thr) {
@@ -915,7 +975,7 @@ static int stream_fill_ring(music_stream_t *st, stream_dsp_t *d, bool *eof) {
         int lv = (int)s_vol;
         if (lv < 0) lv = 0;
         if (lv > 100) lv = 100;
-        d->gain = (float)lv / 100.0f;   /* SOUND VOLUME applies live while playing */
+        d->gain = out_vol_gain(lv);     /* SOUND VOLUME applies live while playing */
         stream_dsp_process(d, pin, got, pout);
         for (int i = 0; i < got; i++) {
             s_pcm_ring[wr & PCM_RING_MASK] = pout[i];
@@ -1026,7 +1086,12 @@ static void run_job(const playjob_t *job, uint32_t token) {
         s_osc_i = 0;
         s_osc_freq = job->freq;
         s_osc_timbre = job->timbre;
-        s_osc_amp = (int)(((int64_t)vol * 32767 * 85 / 100) / 100); /* 0.85 FS */
+        if (out_is_speaker()) {
+            int sv = speaker_vol_pct(vol);
+            s_osc_amp = (int)(((int64_t)sv * 32767 * 78 / 100) / 100); /* 0.78 FS */
+        } else {
+            s_osc_amp = (int)(((int64_t)vol * 32767 * 85 / 100) / 100); /* 0.85 FS */
+        }
         if (s_osc_amp > 28000) s_osc_amp = 28000;
         s_osc_valid = false;
         s_osc_total = (s_osc_kind == OSC_TONE_FIXED) ? (int32_t)job->ms * OUT_RATE / 1000 : 0;
@@ -1063,9 +1128,9 @@ static void run_job(const playjob_t *job, uint32_t token) {
         s_stage = STAGE_ACTIVE;
         __sync_synchronize();
     } else {
-        bool want8 = (s_idle_mode == BUZZER_IDLE_MID);
-        if (((s_res_bits == 8) != want8)) {
-            if (!carrier_configure(want8 ? 8 : 10)) {
+        int want_bits = idle_carrier_bits(s_idle_mode);
+        if (s_res_bits != want_bits) {
+            if (!carrier_configure(want_bits)) {
                 log_done(job->type, 0, job->n, vol, gain, 0, 0, 0, 1, 0, 0, 0);
                 return;
             }
@@ -1327,6 +1392,39 @@ void buzzer_set_volume(int volume_percent) {
     if (s_vol == 0) buzzer_off();
 }
 
+bool buzzer_set_output_mode(int mode) {
+    if (mode < BUZZER_OUT_HEADPHONE || mode > BUZZER_OUT_SPEAKER) return false;
+    if (!s_mtx || !s_task || !s_gptimer) return false;
+    bool busy;
+    int old;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    old = s_out_mode;
+    busy = s_busy || s_pending_valid || s_timer_running || s_cb_active || s_idle_change;
+    if (old == mode) {
+        xSemaphoreGive(s_mtx);
+        return true;
+    }
+    if (busy) {
+        xSemaphoreGive(s_mtx);
+        /* Fade out the current job with the old settings; the next job and
+         * the quiet carrier configuration use the new mode. */
+        buzzer_off();
+        s_out_mode = mode;
+        return true;
+    }
+    s_out_mode = mode;
+    xSemaphoreGive(s_mtx);
+    if (s_idle_mode == BUZZER_IDLE_QUIET) {
+        int bits = output_carrier_bits();
+        if (s_res_bits != bits) carrier_configure(bits);
+        output_off();
+        s_stage = STAGE_IDLE;
+    }
+    return true;
+}
+
+int buzzer_output_mode(void) { return s_out_mode; }
+
 void buzzer_tone(int freq_hz, int volume_percent) {
     if (volume_percent <= 0) { buzzer_off(); return; }
     playjob_t j;
@@ -1553,7 +1651,7 @@ bool buzzer_set_idle_mode(int mode) {
         ok = idle_ramp_start(false);
     }
     if (ok) {
-        ok = carrier_configure(mode == BUZZER_IDLE_MID ? 8 : 10);
+        ok = carrier_configure(idle_carrier_bits(mode));
     }
     if (ok) {
         s_idle_mode = mode;
@@ -1561,15 +1659,15 @@ bool buzzer_set_idle_mode(int mode) {
             ok = idle_ramp_start(true);
             if (!ok) {
                 s_idle_mode = BUZZER_IDLE_QUIET;
-                carrier_configure(10);
+                carrier_configure(output_carrier_bits());
                 output_off();
             }
         }
     }
     if (!ok) {
-        /* Output is already off/low; restore default quiet 10-bit config. */
+        /* Output is already off/low; restore quiet config for current output mode. */
         s_idle_mode = BUZZER_IDLE_QUIET;
-        carrier_configure(10);
+        carrier_configure(output_carrier_bits());
         output_off();
         s_stage = STAGE_IDLE;
     }
