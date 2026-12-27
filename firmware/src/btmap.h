@@ -32,6 +32,9 @@ int btmap_media_lyric_offset(void);
 void btmap_set_media_lyric_offset(int ms);
 const uint16_t *btmap_album_art(int *w, int *h);
 uint32_t btmap_album_art_seq(void);
+#ifdef ROW_DEBUG
+bool btmap_dbg_album_rx_test(char *out, int cap);
+#endif
 uint16_t btmap_album_accent565(void);
 void btmap_set_color_tuning(int near_black, int black_pct);
 bool btmap_album_black_dominant(void);

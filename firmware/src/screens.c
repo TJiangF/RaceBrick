@@ -4823,8 +4823,10 @@ void screens_handle(const event_t *ev) {
             int hit = -1;
             const char *cmd = NULL, *msg = NULL;
             if (ev->button == BTN_UP || ev->button == BTN_DOWN) {
-                cmd = ev->button == BTN_UP ? "VOLUP" : "VOLDOWN";
-                msg = ev->button == BTN_UP ? "VOL +" : "VOL -";
+                /* Encoder down/clockwise (BTN_DOWN) = volume up, matching the
+                 * menu down direction; up/counter-clockwise = volume down. */
+                cmd = ev->button == BTN_DOWN ? "VOLUP" : "VOLDOWN";
+                msg = ev->button == BTN_DOWN ? "VOL +" : "VOL -";
             } else if (ev->button == BTN_LEFT) { hit = 0; cmd = "PREV"; msg = "PREV"; }
             else if (ev->button == BTN_RIGHT) { hit = 2; cmd = "NEXT"; msg = "NEXT"; }
             else if (ev->button == BTN_PUSH || ev->button == BTN_OK) {

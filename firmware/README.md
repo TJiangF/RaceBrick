@@ -57,7 +57,7 @@ pio device monitor -p /dev/cu.usbmodem* -b 115200         # USB 控制台日志�
 - **开机 APSTA 自动连接**：NVS 有保存的 STA 凭据时，开机会同时启动 SoftAP 与 STA（APSTA）并后台自动连接（有限退避 1/2/4/8/16/30 s，不阻塞主循环；STA 失败不影响 SoftAP/UI/BLE）；无凭据时保持 AP-only。可在 `-st7796-dbg` / `-debug` 的 USB 命令台用 `wifi status`、`wifi [set] <ssid> <pass>`、`wifi off`、`wifi forget <ssid>` 配置/查询（支持引号含空格；日志只打印 SSID/密码长度，不打印明文密码）。
 
 - **PHONE MAP**：BLE 接收 NavBridge 发来的 320×240 整帧并按物理屏幕全屏最近邻缩放显示；设备名 `RaceBrick`，服务 `6e400001...`，协议与 App 见仓库根 README。
-- **MEDIA**：三个圆形按钮（上一首 / 播放暂停 / 下一首），通过 BLE 的 `M,PREV` / `M,TOGGLE` / `M,NEXT` 控制手机当前媒体会话；`M,STATE,0/1` 回传播放状态。6.0 交互：旋转=音量、PUSH=播放/暂停、**2x PUSH=NEXT 下一首、3x PUSH=PREV 上一首**、长按 PUSH 打开媒体菜单（歌词源 / 歌词偏移编辑 / 上一首 / 下一首）、BACK 退出；HOME+旋转 仍是上一首/下一首快捷。MEDIA 顶部提示更新为 `PUSH PLAY 2x NEXT 3x PREV`（中文 `按下播放 2x下一首 3x上一首`），避让右上状态区（见 `input.c` 多击判定）。
+- **MEDIA**：三个圆形按钮（上一首 / 播放暂停 / 下一首），通过 BLE 的 `M,PREV` / `M,TOGGLE` / `M,NEXT` 控制手机当前媒体会话；`M,STATE,0/1` 回传播放状态。6.0 交互：旋转=音量（顺时针/下移 BTN_DOWN=VOLUP，逆时针/上移 BTN_UP=VOLDOWN）、PUSH=播放/暂停、**2x PUSH=NEXT 下一首、3x PUSH=PREV 上一首**、长按 PUSH 打开媒体菜单（歌词源 / 歌词偏移编辑 / 上一首 / 下一首）、BACK 退出；HOME+旋转 仍是上一首/下一首快捷。MEDIA 顶部提示更新为 `PUSH PLAY 2x NEXT 3x PREV`（中文 `按下播放 2x下一首 3x上一首`），避让右上状态区（见 `input.c` 多击判定）。
 - **导航 LED 进度**：Phone/Location 导航页收到手机的 `#P,remain,total` 后，WS2812 以循环彩虹呼吸显示进度；越接近目的地亮起的 LED 越多，到达时全部点亮。
 - **LOCATION 实时地图页**（6.0 主页 NAV 项进入；**PUSH 进入**）：从 RaceBrick_Sat2Pixel 拉取当前位置的像素风路网图（`pal16`），heading-up 显示，自车箭头；速度右上角亮绿显示，GPS/地图状态右下角，WiFi 状态在电池胶囊内。
 
@@ -399,6 +399,22 @@ lat/lon ──geo_meters()──▶ 局部米制 (x=东, y=北)
   - MEDIA 提示截图：`media_en_light_f1`、`media_en_dark_f1`、`media_zh_light_f1`、`media_320_en_light_f1`（320×240）：`PUSH PLAY 2x NEXT 3x PREV` / `按下播放 2x下一首 3x上一首` 均完整不遮挡状态区。
   - Settings 回归（21 项）：DISPLAY THEME 深/浅、UI STYLE 像素/F1、MEDIA COLOR 进入/返回、LED BRIGHT +10 CANCEL 恢复 10%、LANGUAGE 英/中；AUDIO OUT 喇叭/耳机恢复 HEADPHONE（`saved_outmode=0`）、SOUND 进入/返回；DRIVE GPS RATE 四循环恢复 10Hz、LAUNCH G +5 CANCEL 恢复 0.20G；DEBUG IMU DEBUG 等进入返回；CONNECTIVITY WIFI SETUP 进入返回；root 7 项/分类返回保持选中正常。最终 `POWER save=0 brightness=50(saved=50) led=10(saved=10)`、`out=HEADPHONE`、`vol=30`、主题浅色/英文/F1、HOME（screen=1，IMU 已校准）。
   - 回归：`music verify ok=1 bytes=2112000 readback_crc=3ed7d72a`；`storinfo` `tracks 11/1008 (ext)`、`race count=16`、`logs=22`；`heapcheck ok=1 int_free=16819 psram_free=5721212`；无 WDT/panic/BLE malloc failed；已清理 sdkconfig 副本（含空格旧副本）与 `__pycache__`，`git diff --check` 通过。
+
+### MEDIA 音量方向修正与封面分包防护（media-volume-artfix-fw 任务，2026-12-27）
+
+- **MEDIA 旋钮音量方向**：仅改 `SC_MEDIA` 已进入页的音量映射：`BTN_DOWN`（顺时针/下移，与菜单下移一致）→ `media_exec("VOLUP","VOL +",-1)`；`BTN_UP`（逆时针/上移）→ `VOLDOWN`；LEFT/RIGHT 仍为 PREV/NEXT，PUSH/2x/3x、长按菜单、其他页面编码器方向不变。台架日志（无 BT 连接时仍先打印 exec）验证：`key up` → `media: exec VOLDOWN`，`key down` → `VOLUP`，`key left/right` → `PREV/NEXT`。手机端需装配套 Android APK 后验证实际手机音量增减方向。
+- **BLE 专辑封面分包防护（`btmap.c`）**：
+  - 专辑封面（type 6）从原共享 rx/s_wire/s_seen 状态拆出独立 **`s_album_wire`（PSRAM 18 KiB）+ `s_alb_*` 串行状态**，不再与 320×240 type5 导航帧互相 reset；type5 帧保留原 reassembly 路径但使用独立 `reset_frame_rx()`；连接/断开/初始化 `reset_rx()` 同时清两者。
+  - **严格顺序校验**：仅在 seq=0/off=0 启动；seq 必须连续 0,1,2..；首包定义 chunk cap（MTU payload 长度），每包必须满足 `off == seq*cap` 且 `plen` 等于 `cap`（最后一包为 `total-off`）；缺包（seq>expected）或重复/乱序（seq<expected）直接忽略且**不写入 buffer**，绝不在不完整时 swap/显示半成品。
+  - **同 id 新封面/重发**：若已有未完成传输但收到 seq=0 的同 id/同长度/同 parts 包，视为新传输/重试，清空旧串行状态后从 0 重新接收（修复旧 Android 固定 id=1 时旧+新分包混成“下方旧图”）；id/type/total/parts 改变时仅接受 seq=0 新开，否则 reset 丢弃。
+  - **`M,ART,0` 清图**：调用 `reset_album_rx()` 丢弃未完成旧封面接收状态（不影响正在接收的 type5 帧），保留 `s_cover_refresh_pending`/refresh token 逻辑；`s_album_ready=false` + seq++。
+  - **原子显示**：只有完整收齐且通过全部校验后才 `finalize_album()`；hash 相同（重复封面）只记录/恢复 ready，不重写显示缓冲；hash 不同则拷入 spare 后三缓冲指针原子切换，渲染端不会看到半写图像；完整后发送 `#R,ART,OK`/`#R,COVER` 逻辑保持。
+  - 配套 Android 任务（递增 album bulk id + 发送前清旧 album 队列）同步进行；固件侧另加仅 `ROW_DEBUG` 的 `dbgcon arttest` 合成测试。
+- **验证记录（`-st7796-dbg` 烧录到 `/dev/cu.usbmodem1101`，烧录后等 IMU CALIB 完成）**：
+  - 5 env `pio run` 全部 SUCCESS；`-st7796-dbg` RAM 46.1% / Flash 71.8% / 3,011,511 B；最终烧录 `-st7796-dbg`。
+  - `arttest` 合成测试：`ARTTEST album_rx_test ok=1 - A=a1f342c5 B=386fe5c5 C=d00c73c5`；覆盖（1）旧封面半包 → `M,ART,0` → 同 id=1 新封面完整显示 B（无混合）、（2）同 id 新封面从 seq0 重启覆盖旧半包 → C 完整、（3）缺 seq1/乱序/重复 seq0 不显示不混合、重发完整后 A 正确、（4）中途插入 type5 帧半包不打断专辑封面 B、（5）完整后迟到重复 chunk 不改已显示 B。日志可见 `album rx start`、`album rx gap ... ignored`、`album art updated (... bytes) hash=... seq=...`、`album art cleared by phone ... rx_reset=1`。
+  - `arttest` 结束后自动 `M,ART,0` + `reset_rx()` 清掉合成封面并清空接收状态。
+  - 回归：`sys` `POWER save=0 brightness=50(saved=50) led=10(saved=10)`、`out=HEADPHONE saved_outmode=0`、`vol=30`、`bt=ADVERTISING`、HOME/IMU 已校准；`music verify ok=1 bytes=2112000 readback_crc=3ed7d72a`；`storinfo` `tracks 11/1008 (ext)`、`race count=16`、`logs=22`；`heapcheck ok=1`（含新增 album_wire PSRAM，内部 RAM 不增）；无 WDT/panic/BLE malloc failed；未切 Mac WiFi、未插拔屏幕；已清理 sdkconfig 副本与 `__pycache__`。
 
 ## SOUND / MAX DUDUDU / MIC TEST（耳麦录音回放）
 

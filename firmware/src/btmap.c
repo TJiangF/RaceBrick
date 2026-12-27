@@ -59,7 +59,8 @@ static uint16_t s_tx_handle;
 static uint8_t s_own_addr_type;
 
 static uint16_t *s_front, *s_back;
-static uint8_t *s_wire;
+static uint8_t *s_wire;          /* type-5 phone frame reassembly (PSRAM) */
+static uint8_t *s_album_wire;    /* type-6 album cover reassembly (PSRAM, independent) */
 static uint16_t *volatile s_album_px;
 static uint16_t *s_album_spare;
 static uint16_t *s_album_third;
@@ -112,6 +113,11 @@ static int64_t s_last_wifi_status_us;
 static uint8_t s_write_buf[512];
 static uint8_t s_seen[(BT_MAX_PARTS + 7) / 8];
 static int s_rx_id = -1, s_rx_type = -1, s_rx_total, s_rx_parts, s_rx_got;
+/* Album bulk has its own strict sequential state; sharing it with phone
+ * frames (or reusing seen bits for a new cover with the same id) mixed old
+ * and new chunks into a half-updated cover. */
+static bool s_alb_active;
+static int s_alb_id = -1, s_alb_total, s_alb_parts, s_alb_expected, s_alb_chunk, s_alb_got;
 
 static int gap_event(struct ble_gap_event *event, void *arg);
 
@@ -227,10 +233,156 @@ static uint32_t art_hash(const uint8_t *p, size_t n) {
     return h;
 }
 
-static void reset_rx(void) {
+static void reset_frame_rx(void) {
     s_rx_id = -1;
     s_rx_type = -1;
     s_rx_total = s_rx_parts = s_rx_got = 0;
+}
+
+static void reset_album_rx(void) {
+    s_alb_active = false;
+    s_alb_id = -1;
+    s_alb_total = s_alb_parts = s_alb_expected = s_alb_chunk = s_alb_got = 0;
+}
+
+static void reset_rx(void) {
+    reset_frame_rx();
+    reset_album_rx();
+}
+
+/* Atomically publish a fully reassembled album wire image into the spare/third
+ * buffer ring; the renderer only ever sees a complete previous/current image. */
+static void finalize_album(const uint8_t *wire, uint32_t total) {
+    if (!(s_album_px && s_album_spare && s_album_third)) return;
+    /* The phone can resend the same cover; ignore duplicates. For a new cover,
+     * copy into the spare buffer and swap pointers so the renderer never sees
+     * a half-written image. */
+    uint32_t h = art_hash(wire, (size_t)total);
+    bool was_ready = s_album_ready;
+    if (h != s_album_hash) {
+        memcpy(s_album_spare, wire, (size_t)total);
+        uint16_t *old = s_album_px;
+        s_album_px = s_album_spare;
+        s_album_spare = s_album_third;
+        s_album_third = old;
+        s_album_hash = h;
+        s_album_seq++;
+        s_album_accent_valid = false;
+        ESP_LOGI(TAG, "album art updated (%u bytes) hash=%08lx seq=%lu",
+                 (unsigned)total, (unsigned long)h, (unsigned long)s_album_seq);
+    } else {
+        if (!was_ready) {
+            s_album_seq++;
+            s_album_accent_valid = false;
+            ESP_LOGI(TAG, "album art restored duplicate hash=%08lx seq=%lu",
+                     (unsigned long)h, (unsigned long)s_album_seq);
+        } else {
+            ESP_LOGI(TAG, "album art duplicate hash=%08lx", (unsigned long)h);
+        }
+    }
+    s_album_w = BT_ALBUM_W;
+    s_album_h = BT_ALBUM_H;
+    s_album_ready = true;
+    if (s_cover_refresh_pending) {
+        char ack[32];
+        snprintf(ack, sizeof ack, "#R,COVER,%d,1", s_cover_refresh_token);
+        send_line(ack);
+        s_cover_refresh_pending = false;
+        ESP_LOGI(TAG, "cover refresh ack token=%d", s_cover_refresh_token);
+    }
+    send_line("#R,ART,OK");
+}
+
+/* Album bulk (type 6):
+ *  - dedicated buffer/state, so phone map frames (type 5) never reset it;
+ *  - starts only at seq=0/off=0;
+ *  - seq must advance strictly 0,1,2..; gaps/duplicates/out-of-order are
+ *    ignored without copying into the buffer;
+ *  - the first chunk defines the payload cap and every chunk must have
+ *    off == seq*cap and the expected plen (cap for all but the last);
+ *  - a seq=0 packet while a partial transfer is active restarts cleanly
+ *    (new cover with same id or full retry), clearing old chunks;
+ *  - only a complete validated image is atomically swapped into display. */
+static void handle_album_bulk(const uint8_t *b, int id, int parts, int seq,
+                              uint32_t total, uint32_t off, int plen) {
+    if (!s_album_wire) return;
+    if (total != (uint32_t)(BT_ALBUM_W * BT_ALBUM_H * 2)) {
+        reset_album_rx();
+        return;
+    }
+    bool start = false;
+    if (!s_alb_active) {
+        if (seq != 0 || off != 0) {
+            ESP_LOGW(TAG, "album rx stray chunk seq=%d off=%lu (not active)",
+                     seq, (unsigned long)off);
+            return;
+        }
+        start = true;
+    } else if (id != s_alb_id || (int)total != s_alb_total || parts != s_alb_parts) {
+        if (seq != 0 || off != 0) {
+            ESP_LOGW(TAG, "album rx reset for new transfer id=%d seq=%d", id, seq);
+            reset_album_rx();
+            return;
+        }
+        start = true;
+    } else if (seq == 0) {
+        /* Same id/header but restarting from chunk 0: either a clean retry or
+         * a new cover (legacy fixed id). Drop the old partial state. */
+        start = true;
+    }
+    if (start) {
+        reset_album_rx();
+        s_alb_active = true;
+        s_alb_id = id;
+        s_alb_total = (int)total;
+        s_alb_parts = parts;
+        s_alb_chunk = plen;
+        s_alb_expected = 0;
+        s_alb_got = 0;
+        ESP_LOGI(TAG, "album rx start id=%d parts=%d total=%u chunk=%d",
+                 id, parts, (unsigned)total, plen);
+    }
+    uint32_t cap = (uint32_t)s_alb_chunk;
+    if (cap == 0 || s_alb_expected >= s_alb_parts) {
+        reset_album_rx();
+        return;
+    }
+    if (off != (uint32_t)seq * cap) {
+        ESP_LOGW(TAG, "album rx bad offset seq=%d off=%lu exp=%lu",
+                 seq, (unsigned long)off, (unsigned long)((uint32_t)seq * cap));
+        reset_album_rx();
+        return;
+    }
+    uint32_t expect_plen = (seq == s_alb_parts - 1) ? (total - off) : cap;
+    if ((uint32_t)plen != expect_plen || off + (uint32_t)plen > total) {
+        ESP_LOGW(TAG, "album rx bad plen seq=%d plen=%d exp=%lu",
+                 seq, plen, (unsigned long)expect_plen);
+        reset_album_rx();
+        return;
+    }
+    if (seq != s_alb_expected) {
+        if (seq < s_alb_expected) {
+            ESP_LOGI(TAG, "album rx duplicate seq=%d (expect %d) ignored",
+                     seq, s_alb_expected);
+        } else {
+            ESP_LOGW(TAG, "album rx gap seq=%d (expect %d) ignored",
+                     seq, s_alb_expected);
+        }
+        return;   /* never copy out-of-order/duplicate chunks */
+    }
+    memcpy(s_album_wire + off, b + 15, (size_t)plen);
+    s_alb_got++;
+    s_alb_expected++;
+    if (s_alb_expected == s_alb_parts) {
+        if (s_alb_got == s_alb_parts && off + (uint32_t)plen == total) {
+            finalize_album(s_album_wire, total);
+        } else {
+            ESP_LOGW(TAG, "album rx incomplete got=%d/%d end=%lu/%lu",
+                     s_alb_got, s_alb_parts, (unsigned long)(off + (uint32_t)plen),
+                     (unsigned long)total);
+        }
+        reset_album_rx();
+    }
 }
 
 static void handle_bulk(const uint8_t *b, int len) {
@@ -247,15 +399,16 @@ static void handle_bulk(const uint8_t *b, int len) {
     if (parts <= 0 || parts > BT_MAX_PARTS || seq >= parts || plen <= 0 ||
         total == 0 || total > BT_FRAME_MAX || off > total ||
         (uint32_t)plen > total - off) {
-        reset_rx();
+        if (type == BT_TYPE_ALBUM) reset_album_rx();
+        else reset_frame_rx();
         return;
     }
-    if (type == BT_TYPE_ALBUM && total != (uint32_t)(BT_ALBUM_W * BT_ALBUM_H * 2)) {
-        reset_rx();
+    if (type == BT_TYPE_ALBUM) {
+        handle_album_bulk(b, id, parts, seq, total, off, plen);
         return;
     }
     if (id != s_rx_id || type != s_rx_type || total != s_rx_total || parts != s_rx_parts) {
-        reset_rx();
+        reset_frame_rx();
         s_rx_id = id;
         s_rx_type = type;
         s_rx_total = (int)total;
@@ -268,50 +421,8 @@ static void handle_bulk(const uint8_t *b, int len) {
     }
     memcpy(s_wire + off, b + 15, plen);
     if (s_rx_got == s_rx_parts) {
-        if (type == BT_TYPE_FRAME) {
-            decode_frame(s_wire, (int)total);
-        } else if (s_album_px && s_album_spare && s_album_third) {
-            /* The phone can resend the same cover; ignore duplicates. For a
-             * new cover, decode into the spare buffer and swap pointers so the
-             * renderer never sees a half-written image (visible flicker). */
-            uint32_t h = art_hash(s_wire, (size_t)total);
-            bool was_ready = s_album_ready;
-            if (h != s_album_hash) {
-                memcpy(s_album_spare, s_wire, (size_t)total);
-                uint16_t *old = s_album_px;
-                s_album_px = s_album_spare;
-                s_album_spare = s_album_third;
-                s_album_third = old;
-                s_album_hash = h;
-                s_album_seq++;
-                s_album_accent_valid = false;
-                ESP_LOGI(TAG, "album art updated (%u bytes) hash=%08lx seq=%lu",
-                         (unsigned)total, (unsigned long)h, (unsigned long)s_album_seq);
-            } else {
-                if (!was_ready) {
-                    s_album_seq++;
-                    s_album_accent_valid = false;
-                    ESP_LOGI(TAG, "album art restored duplicate hash=%08lx seq=%lu",
-                             (unsigned long)h, (unsigned long)s_album_seq);
-                } else {
-                    ESP_LOGI(TAG, "album art duplicate hash=%08lx", (unsigned long)h);
-                }
-            }
-            s_album_w = BT_ALBUM_W;
-            s_album_h = BT_ALBUM_H;
-            s_album_ready = true;
-            if (s_cover_refresh_pending) {
-                char ack[32];
-                snprintf(ack, sizeof ack, "#R,COVER,%d,1", s_cover_refresh_token);
-                send_line(ack);
-                s_cover_refresh_pending = false;
-                ESP_LOGI(TAG, "cover refresh ack token=%d", s_cover_refresh_token);
-            }
-            /* Unsolicited display-side acknowledgement lets the phone run a
-             * 5-second watchdog and resend a cover that was lost in transit. */
-            send_line("#R,ART,OK");
-        }
-        reset_rx();
+        decode_frame(s_wire, (int)total);
+        reset_frame_rx();
     }
 }
 
@@ -551,10 +662,15 @@ static void handle_write(const uint8_t *b, int len) {
         snprintf(s_media_lyric_src, sizeof s_media_lyric_src, "%s", tmp + 11);
     }
     else if (len >= 7 && memcmp(b, "M,ART,", 6) == 0 && b[6] == '0') {
+        bool had_rx = s_alb_active;
+        reset_album_rx();   /* discard unfinished old cover, keep frame RX intact */
         if (s_album_ready) {
             s_album_ready = false;
             s_album_seq++;
-            ESP_LOGI(TAG, "album art cleared by phone seq=%lu", (unsigned long)s_album_seq);
+            ESP_LOGI(TAG, "album art cleared by phone seq=%lu rx_reset=%d",
+                     (unsigned long)s_album_seq, had_rx ? 1 : 0);
+        } else if (had_rx) {
+            ESP_LOGI(TAG, "album rx cleared by phone (not ready)");
         }
     }
     else if (len >= 11 && memcmp(b, "M,LYRIC,CLR", 11) == 0) {
@@ -803,6 +919,8 @@ void btmap_start(void) {
     s_front = heap_caps_malloc((size_t)BT_W * BT_H * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     s_back = heap_caps_malloc((size_t)BT_W * BT_H * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     s_wire = heap_caps_malloc(BT_FRAME_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_album_wire = heap_caps_malloc((size_t)BT_ALBUM_W * BT_ALBUM_H * 2,
+                                    MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     s_album_px = heap_caps_malloc((size_t)BT_ALBUM_W * BT_ALBUM_H * 2,
                                   MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     s_album_spare = heap_caps_malloc((size_t)BT_ALBUM_W * BT_ALBUM_H * 2,
@@ -810,8 +928,8 @@ void btmap_start(void) {
     s_album_third = heap_caps_malloc((size_t)BT_ALBUM_W * BT_ALBUM_H * 2,
                                      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     s_lock = xSemaphoreCreateMutex();
-    if (!s_front || !s_back || !s_wire || !s_album_px || !s_album_spare ||
-        !s_album_third || !s_lock) {
+    if (!s_front || !s_back || !s_wire || !s_album_wire || !s_album_px ||
+        !s_album_spare || !s_album_third || !s_lock) {
         ESP_LOGE(TAG, "alloc failed");
         return;
     }
@@ -1048,3 +1166,154 @@ void btmap_poll(void) {
         send_gps();
     }
 }
+
+#ifdef ROW_DEBUG
+/* Bench-only synthetic album transfer test (dbgcon `arttest`): exercises
+ * partial+ART0, same-id restart, gaps/duplicates, frame interleave and stale
+ * duplicate chunks without needing a phone connection. */
+static void dbg_album_img(uint8_t *img, uint32_t total, uint8_t seed) {
+    for (uint32_t i = 0; i < total; i++)
+        img[i] = (uint8_t)(seed + i * 17u + (i >> 7) * 5u);
+}
+static int dbg_album_chunk(const uint8_t *img, uint32_t total, int id, int capb,
+                           int seq, int parts, uint8_t *pkt) {
+    uint32_t off = (uint32_t)seq * (uint32_t)capb;
+    int plen = (int)((total - off) < (uint32_t)capb ? (total - off) : (uint32_t)capb);
+    pkt[0] = 'M';
+    pkt[1] = BT_TYPE_ALBUM;
+    pkt[2] = (uint8_t)id;
+    pkt[3] = (uint8_t)(parts & 0xFF);
+    pkt[4] = (uint8_t)((parts >> 8) & 0xFF);
+    pkt[5] = (uint8_t)(seq & 0xFF);
+    pkt[6] = (uint8_t)((seq >> 8) & 0xFF);
+    pkt[7] = (uint8_t)(total & 0xFF);
+    pkt[8] = (uint8_t)((total >> 8) & 0xFF);
+    pkt[9] = (uint8_t)((total >> 16) & 0xFF);
+    pkt[10] = (uint8_t)((total >> 24) & 0xFF);
+    pkt[11] = (uint8_t)(off & 0xFF);
+    pkt[12] = (uint8_t)((off >> 8) & 0xFF);
+    pkt[13] = (uint8_t)((off >> 16) & 0xFF);
+    pkt[14] = (uint8_t)((off >> 24) & 0xFF);
+    memcpy(pkt + 15, img + off, (size_t)plen);
+    return plen;
+}
+bool btmap_dbg_album_rx_test(char *out, int cap) {
+    if (!s_album_wire || !s_album_px || !s_album_spare || !s_album_third) {
+        if (out && cap > 0) snprintf(out, (size_t)cap, "no buffers");
+        return false;
+    }
+    const uint32_t total = (uint32_t)(BT_ALBUM_W * BT_ALBUM_H * 2);
+    const int capb = 200;
+    const int parts = (int)((total + capb - 1) / capb);
+    uint8_t *A = heap_caps_malloc(total, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    uint8_t *B = heap_caps_malloc(total, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    uint8_t *C = heap_caps_malloc(total, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    uint8_t *pkt = heap_caps_malloc(15 + capb, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!A || !B || !C || !pkt) {
+        if (A) free(A); if (B) free(B); if (C) free(C); if (pkt) free(pkt);
+        if (out && cap > 0) snprintf(out, (size_t)cap, "oom");
+        return false;
+    }
+    dbg_album_img(A, total, 0x11);
+    dbg_album_img(B, total, 0x53);
+    dbg_album_img(C, total, 0xA6);
+    uint32_t hA = art_hash(A, total), hB = art_hash(B, total), hC = art_hash(C, total);
+    bool ok = true;
+    char fail[64] = "";
+    const uint8_t clr[7] = {'M', ',', 'A', 'R', 'T', ',', '0'};
+
+    /* 1) old partial id=1 -> M,ART,0 -> new full cover B same id. */
+    handle_write(clr, 7);
+    for (int sq = 0; sq < parts / 2; sq++) {
+        int cn = dbg_album_chunk(A, total, 1, capb, sq, parts, pkt);
+        handle_bulk(pkt, 15 + cn);
+    }
+    if (s_album_ready) { ok = false; snprintf(fail, sizeof fail, "partial displayed"); }
+    handle_write(clr, 7);
+    for (int sq = 0; ok && sq < parts; sq++) {
+        int cn = dbg_album_chunk(B, total, 1, capb, sq, parts, pkt);
+        handle_bulk(pkt, 15 + cn);
+    }
+    if (ok && (!s_album_ready || art_hash((const uint8_t *)s_album_px, total) != hB)) {
+        ok = false; snprintf(fail, sizeof fail, "ART0 same-id mixed");
+    }
+
+    /* 2) same id partial old A then restart C from seq0 (no ART0). */
+    if (ok) {
+        for (int sq = 0; sq < parts / 2; sq++) {
+            int cn = dbg_album_chunk(A, total, 1, capb, sq, parts, pkt);
+            handle_bulk(pkt, 15 + cn);
+        }
+        for (int sq = 0; sq < parts; sq++) {
+            int cn = dbg_album_chunk(C, total, 1, capb, sq, parts, pkt);
+            handle_bulk(pkt, 15 + cn);
+        }
+        if (!s_album_ready || art_hash((const uint8_t *)s_album_px, total) != hC) {
+            ok = false; snprintf(fail, sizeof fail, "same-id restart mixed");
+        }
+    }
+
+    /* 3) gap/out-of-order/duplicate must never swap or mix; retry full works. */
+    if (ok) {
+        handle_write(clr, 7);
+        int cn = dbg_album_chunk(A, total, 2, capb, 0, parts, pkt);
+        handle_bulk(pkt, 15 + cn);
+        for (int sq = 2; sq < parts; sq++) {
+            int cn = dbg_album_chunk(A, total, 2, capb, sq, parts, pkt);
+            handle_bulk(pkt, 15 + cn);
+        }
+        cn = dbg_album_chunk(A, total, 2, capb, 0, parts, pkt);
+        handle_bulk(pkt, 15 + cn);   /* duplicate seq0: restart, still incomplete */
+        if (s_album_ready) { ok = false; snprintf(fail, sizeof fail, "gap displayed"); }
+    }
+    if (ok) {
+        for (int sq = 0; sq < parts; sq++) {
+            int cn = dbg_album_chunk(A, total, 2, capb, sq, parts, pkt);
+            handle_bulk(pkt, 15 + cn);
+        }
+        if (!s_album_ready || art_hash((const uint8_t *)s_album_px, total) != hA) {
+            ok = false; snprintf(fail, sizeof fail, "gap retry mixed");
+        }
+    }
+
+    /* 4) interleaved phone frame partial must not reset album. */
+    if (ok) {
+        uint8_t fpkt[15 + 16];
+        memset(fpkt, 0, sizeof fpkt);
+        fpkt[0] = 'M'; fpkt[1] = BT_TYPE_FRAME; fpkt[2] = 7;
+        fpkt[3] = 2; fpkt[4] = 0; fpkt[5] = 0; fpkt[6] = 0;
+        fpkt[7] = 64; /* total */
+        fpkt[11] = 0;
+        int cn = dbg_album_chunk(B, total, 3, capb, 0, parts, pkt);
+        handle_bulk(pkt, 15 + cn);
+        handle_bulk(fpkt, 15 + 16);   /* frame partial seq0 of 2 */
+        for (int sq = 1; sq < parts; sq++) {
+            int cn = dbg_album_chunk(B, total, 3, capb, sq, parts, pkt);
+            handle_bulk(pkt, 15 + cn);
+        }
+        if (!s_album_ready || art_hash((const uint8_t *)s_album_px, total) != hB) {
+            ok = false; snprintf(fail, sizeof fail, "frame interleave broke album");
+        }
+    }
+
+    /* 5) stale duplicate chunk after completed cover must not alter display. */
+    if (ok) {
+        int cn = dbg_album_chunk(A, total, 3, capb, 0, parts, pkt);
+        handle_bulk(pkt, 15 + cn);
+        if (!s_album_ready || art_hash((const uint8_t *)s_album_px, total) != hB) {
+            ok = false; snprintf(fail, sizeof fail, "duplicate polluted");
+        }
+    }
+
+    handle_write(clr, 7);
+    reset_rx();
+    free(A); free(B); free(C); free(pkt);
+    if (out && cap > 0) {
+        snprintf(out, (size_t)cap,
+                 "album_rx_test ok=%d %s A=%08lx B=%08lx C=%08lx",
+                 ok ? 1 : 0, ok ? "-" : fail,
+                 (unsigned long)hA, (unsigned long)hB, (unsigned long)hC);
+    }
+    return ok;
+}
+#endif

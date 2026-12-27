@@ -105,7 +105,7 @@ static void cmd_help(void) {
            "      micstat | audio | audio idle [quiet|mid|fast] | micrec [sec] | micplay [gain] | micloop [sec] | micdump [off] [cnt]\n"
            "      tone <hz> <ms> [vol] | vol [0..100]\n"
            "      music play|stop|status|verify | music upload <bytes> <crc32>\n"
-           "      outmode [headphone|speaker] | powersave [0|1] | wifi status | 4g status | sys | heapcheck\n");
+           "      outmode [headphone|speaker] | arttest | powersave [0|1] | wifi status | 4g status | sys | heapcheck\n");
 }
 
 static void cmd_row(void) {
@@ -1875,6 +1875,13 @@ static void dispatch(char *cmd) {
         g.theme_light = (a && atoi(a)) ? 1 : 0;
         theme_set(g.theme_light);
         printf("theme %d\n", g.theme_light);
+        return;
+    }
+    if (!strcmp(cmd, "arttest")) {
+        char out[160];
+        bool ok = btmap_dbg_album_rx_test(out, sizeof out);
+        printf("ARTTEST %s\n", out);
+        (void)ok;
         return;
     }
     if (!strcmp(cmd, "outmode")) {
