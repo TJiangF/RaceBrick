@@ -179,6 +179,17 @@ class CloudApi {
         )
     }
 
+    /** Bind a RaceBrick device UID to the currently logged-in account. */
+    fun bind(uid: String, token: String): JSONObject {
+        val body = JSONObject().put("device_uid", uid.trim())
+        return request(
+            "POST",
+            "/api/platform/bind",
+            token,
+            body.toString().toByteArray(StandardCharsets.UTF_8),
+        )
+    }
+
     fun state(uid: String, token: String): CloudDeviceState {
         val o = request("GET", "/api/phone/v1/devices/${path(uid)}/state", token, null)
         return CloudDeviceState(
@@ -199,10 +210,6 @@ class CloudApi {
 
     fun changes(uid: String, since: Int, token: String): JSONObject =
         request("GET", "/api/phone/v1/devices/${path(uid)}/changes?since=$since", token, null)
-
-    fun sync(uid: String, body: JSONObject, token: String): JSONObject =
-        request("POST", "/api/phone/v1/devices/${path(uid)}/sync", token,
-            body.toString().toByteArray(StandardCharsets.UTF_8), 180_000)
 
     fun history(uid: String, token: String): JSONArray =
         request("GET", "/api/phone/v1/devices/${path(uid)}/history", token, null)

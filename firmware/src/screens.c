@@ -33,6 +33,7 @@
 #include "perf_store.h"
 #include "vehicle_logos.h"
 #include "btmap.h"
+#include "cloud_sync.h"
 #include "china_map.h"
 #include "race_store.h"
 #include "esp_timer.h"
@@ -2582,6 +2583,41 @@ static void vehicle_badge(int x, int y, int w, int h, int stored, bool show_dir)
     }
 }
 
+static void draw_cloud_badge(int x, int y, int st) {
+    const int s = 10;
+    if (st == CLOUD_ST_UPLOADED) {
+        gfx_fill(x, y, s, s, PAL.green);
+        gfx_line(x + 2, y + 5, x + 4, y + 8, PAL.white);
+        gfx_line(x + 4, y + 8, x + 8, y + 2, PAL.white);
+    } else if (st == CLOUD_ST_PENDING) {
+        gfx_fill(x, y, s, s, PAL.yellow);
+        gfx_vline(x + 5, y + 3, 5, PAL.white);
+        gfx_line(x + 2, y + 5, x + 5, y + 2, PAL.white);
+        gfx_line(x + 5, y + 2, x + 8, y + 5, PAL.white);
+    } else if (st == CLOUD_ST_FAILED) {
+        gfx_fill(x, y, s, s, PAL.red);
+        gfx_vline(x + 5, y + 2, 4, PAL.white);
+        gfx_fill(x + 4, y + 7, 2, 2, PAL.white);
+    } else {
+        gfx_rect(x, y, s, s, PAL.dim);
+        gfx_hline(x + 3, y + 5, 4, PAL.dim);
+    }
+}
+
+static const char *history_cloud_label(const rb_uuid_t *sid, uint16_t *color) {
+    int st = sid ? cloud_sync_session_state(sid) : CLOUD_ST_UNSYNCED;
+    if (st == CLOUD_ST_UPLOADED) { if (color) *color = PAL.green; return "CLOUD: UPLOADED"; }
+    if (cloud_sync_bound_known() && !cloud_sync_bound()) {
+        if (color) *color = PAL.orange;
+        return "CLOUD: UNBOUND";
+    }
+    if (st == CLOUD_ST_PENDING) { if (color) *color = PAL.yellow; return "CLOUD: PENDING"; }
+    if (!cloud_sync_network_available()) { if (color) *color = PAL.orange; return "NO NETWORK"; }
+    if (st == CLOUD_ST_FAILED) { if (color) *color = PAL.red; return "CLOUD: FAILED"; }
+    if (color) *color = PAL.text;
+    return "CLOUD: NOT UPLOADED";
+}
+
 static void render_history(void) {
     char b[48];
     gfx_fill(0, 0, CW, CH, PAL.stage);
@@ -2616,7 +2652,7 @@ static void render_history(void) {
     }
     map_begin(&s_map);
     if (rec && sel_nt > 0) hist_draw96(&s_map, s_hist_sel_trace, sel_nt, PAL.purple);
-    gfx_text(lx, 2, "RACE LOG", PAL.cyan, 1);
+    gfx_text(6, 2, "RACE LOG", PAL.cyan, 1);
     snprintf(b, sizeof b, "%d/%d", g.nlog, log_store_capacity());
     gfx_text_right(TOP_R, 2, b, PAL.dim, 0);
     if (!g.nlog) hint_c("(NO RECORDS)", 80);
@@ -2633,10 +2669,15 @@ static void render_history(void) {
         vehicle_badge(lx + 4, y + (ph - 38) / 2, 34, 38, r->vehicle, true);
         char laps[12];
         snprintf(laps, sizeof laps, "%dL", r->lapCount);
+        int laps_w = gfx_text_w(laps, 1);
+        int badge_x = CW - 8 - laps_w - 6 - 10;
+        if (badge_x < lx + 4) badge_x = lx + 4;
         int tx = lx + 44;
-        int name_w = CW - 8 - gfx_text_w(laps, 1) - 6 - tx;
+        int name_w = badge_x - 4 - tx;
+        if (name_w < 20) name_w = 20;
         fit_text_width(b, sizeof b, r->trackName, name_w, 1);
         gfx_text(tx, y + (ph - 11) / 2, b, PAL.white, 1);
+        draw_cloud_badge(badge_x, y + (ph - 10) / 2, cloud_sync_session_state(&r->session_id));
         gfx_text_right(CW - 8, y + (ph - 11) / 2, laps, PAL.cyan, 1);
     }
     hint_c("ROTATE SELECT - PUSH OPEN - BACK", HINT_Y);
@@ -2863,6 +2904,19 @@ static void render_history_detail(void) {
             gfx_text_right(CW - 12, y, b, PAL.gold, 1);
         } else {
             gfx_text(rx + 26, y, "--", PAL.dim, 1);
+        }
+    }
+    {
+        uint16_t cc = PAL.dim;
+        const char *lab = history_cloud_label(&r->session_id, &cc);
+        gfx_text(6, CH - 44, lab, cc, 0);
+        if (r->raw_slot >= 0 && !rb_uuid_is_zero(&r->session_id)) {
+            if (cloud_sync_session_state(&r->session_id) == CLOUD_ST_UPLOADED)
+                gfx_text(6, CH - 32, "HOLD PUSH: REFRESH", PAL.dim, 0);
+            else
+                gfx_text(6, CH - 32, "HOLD PUSH: UPLOAD", PAL.dim, 0);
+        } else {
+            gfx_text(6, CH - 32, "NO RAW SESSION", PAL.dim, 0);
         }
     }
 }
@@ -4387,20 +4441,69 @@ static void cb_confirm_fused_track(void) {
     open_vehicle_select(VEH_AFTER_NAMING);
 }
 
-static void cb_keep_log_yes(void) {
-    rec_make_log();
-    app_go_home_to(0);
-}
-
-static void cb_keep_log_no(void) {
-    app_go_home_to(0);
-}
-
 static void cb_race_saved_menu(void) {
     app_go(SC_RACE_MENU, 1);
 }
 
 static void cb_race_saved_home(void) {
+    app_go_home_to(0);
+}
+
+static rb_uuid_t s_upload_prompt_id;
+static rb_uuid_t s_hist_upload_id;
+static bool s_saved_prompt_nav_confirm;
+
+static void saved_prompt_finish(bool queued) {
+    if (queued) {
+        if (cloud_sync_bound_known() && !cloud_sync_bound())
+            app_toast("NOT BOUND - BIND IN APP");
+        else
+            app_toast("UPLOAD QUEUED");
+    }
+    if (s_saved_prompt_nav_confirm) {
+        app_push_confirm("RACE LOG SAVED", "RACE", "HOME",
+                         cb_race_saved_menu, cb_race_saved_home);
+    } else {
+        app_go_home_to(0);
+    }
+}
+
+static void cb_saved_upload_yes(void) {
+    bool queued = cloud_sync_enqueue(&s_upload_prompt_id, true);
+    if (!queued) app_toast("UPLOAD FAILED");
+    saved_prompt_finish(queued);
+}
+
+static void cb_saved_upload_no(void) {
+    saved_prompt_finish(false);
+}
+
+static void start_upload_prompt_after_save(bool nav_confirm) {
+    s_saved_prompt_nav_confirm = nav_confirm;
+    if (cloud_sync_latest_session(&s_upload_prompt_id)) {
+        char prompt[192];
+        cloud_sync_prompt_text(&s_upload_prompt_id, prompt, sizeof prompt);
+        app_push_confirm(prompt, "YES", "NO", cb_saved_upload_yes, cb_saved_upload_no);
+    } else {
+        saved_prompt_finish(false);
+    }
+}
+
+static void cb_history_upload_yes(void) {
+    bool queued = cloud_sync_enqueue(&s_hist_upload_id, true);
+    if (!queued) { app_toast("UPLOAD FAILED"); return; }
+    if (cloud_sync_bound_known() && !cloud_sync_bound())
+        app_toast("NOT BOUND - BIND IN APP");
+    else
+        app_toast("UPLOAD QUEUED");
+}
+
+static void cb_keep_log_yes(void) {
+    rec_make_log();
+    start_upload_prompt_after_save(false);
+}
+
+static void cb_keep_log_no(void) {
     app_go_home_to(0);
 }
 
@@ -5297,10 +5400,9 @@ void screens_handle(const event_t *ev) {
             else if (s_vehicle_after == VEH_AFTER_RACE) app_go(g.raceTarget, 1);
             else if (s_vehicle_after == VEH_AFTER_SAVE_LOG) {
                 app_record_race(s_save_race_mode);
-                app_push_confirm("RACE LOG SAVED", "RACE", "HOME",
-                                 cb_race_saved_menu, cb_race_saved_home);
+                start_upload_prompt_after_save(true);
             }
-            else { rec_make_log(); app_go_home_to(0); }
+            else { rec_make_log(); start_upload_prompt_after_save(false); }
         } else if (ev->button == BTN_BACK) app_back();
         break;
 
@@ -5529,6 +5631,24 @@ void screens_handle(const event_t *ev) {
 
     case SC_HISTORY_DETAIL:
         if (ev->type == EV_PRESS && ev->button == BTN_BACK) { app_back(); return; }
+        if (ev->type == EV_LONG && (ev->button == BTN_PUSH || ev->button == BTN_OK)) {
+            if (g.hist_rec < 0 || g.hist_rec >= g.nlog) return;
+            histrec_t *hr = &g.log[g.hist_rec];
+            if (hr->raw_slot < 0 || rb_uuid_is_zero(&hr->session_id)) {
+                app_toast("NO RAW SESSION");
+                return;
+            }
+            if (cloud_sync_session_state(&hr->session_id) == CLOUD_ST_UPLOADED) {
+                cloud_sync_request_state();
+                app_toast("CLOUD: UPLOADED");
+                return;
+            }
+            s_hist_upload_id = hr->session_id;
+            char prompt[192];
+            cloud_sync_prompt_text(&hr->session_id, prompt, sizeof prompt);
+            app_push_confirm(prompt, "YES", "NO", cb_history_upload_yes, NULL);
+            return;
+        }
         if (d && g.hist_rec >= 0 && g.hist_rec < g.nlog) {
             int n = g.log[g.hist_rec].lapCount;
             if (n) g.sel = (g.sel + d + n) % n;
@@ -5764,6 +5884,12 @@ void screens_handle_racing_common(const event_t *ev) {
 }
 
 /* ================= chrome ================= */
+#ifdef ROW_DEBUG
+void screens_dbg_upload_prompt(void) {
+    start_upload_prompt_after_save(true);
+}
+#endif
+
 void screens_dbg_ui(char *out, int cap) {
     if (!out || cap <= 0) return;
     snprintf(out, cap,

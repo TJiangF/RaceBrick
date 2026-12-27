@@ -202,6 +202,7 @@ void app_main(void) {
         gps_poll();
         netcfg_poll();
         btmap_poll();
+        cloud_sync_poll();
         battery_update();
         buzzer_update();
         if (now - last_gps_log >= 1000000) { last_gps_log = now; gps_dump(); }

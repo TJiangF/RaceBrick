@@ -104,57 +104,10 @@
             <TextView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="设备地址"
+                android:text="云端数据（只读）"
                 android:textColor="#F0F6F4"
                 android:textSize="14sp"
                 android:textStyle="bold" />
-
-            <EditText
-                android:id="@+id/etRaceUrl"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
-                android:background="@drawable/bg_input"
-                android:hint="http://192.168.4.1"
-                android:inputType="textUri"
-                android:padding="12dp"
-                android:textColor="#F0F6F4"
-                android:textColorHint="#6D817D"
-                android:textSize="13sp" />
-
-            <TextView
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="6dp"
-                android:text="ESP 与手机在同一 WiFi 时填 ESP 的局域网 IP；AP 模式默认 192.168.4.1。"
-                android:textColor="#6D817D"
-                android:textSize="11sp" />
-
-            <TextView
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="6dp"
-                android:text="手机热点模式：在 NAV 页 WiFi 设置中让设备连接手机热点；设备连上后本页会自动发现并询问是否同步云端。"
-                android:textColor="#6D817D"
-                android:textSize="11sp" />
-
-            <Button
-                android:id="@+id/btnRaceDirect"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
-                android:background="@drawable/btn_primary"
-                android:backgroundTint="@null"
-                android:text="直连 ESP WiFi"
-                android:textColor="#F2FFFB" />
-
-            <TextView
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="4dp"
-                android:text="点按后系统会连接 RaceBrick-XXXX（密码 racebrick）；直连期间手机可能没有互联网，离开 RACE 会自动断开。手机热点模式不需要点这里。"
-                android:textColor="#6D817D"
-                android:textSize="11sp" />
 
             <Button
                 android:id="@+id/btnRaceLoad"
@@ -163,7 +116,7 @@
                 android:layout_marginTop="8dp"
                 android:background="@drawable/btn_primary"
                 android:backgroundTint="@null"
-                android:text="同步 RaceBrick 设备数据"
+                android:text="刷新云端数据"
                 android:textColor="#F2FFFB" />
 
             <LinearLayout
@@ -205,15 +158,6 @@
                     android:textColor="#F2B95C" />
             </LinearLayout>
 
-            <Button
-                android:id="@+id/btnRaceSat"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
-                android:background="@drawable/btn_secondary"
-                android:backgroundTint="@null"
-                android:text="强制全量推送卫星图"
-                android:textColor="#66E0D2" />
         </LinearLayout>
 
         <LinearLayout

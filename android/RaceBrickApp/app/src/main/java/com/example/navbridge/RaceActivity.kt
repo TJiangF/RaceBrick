@@ -59,7 +59,6 @@ class RaceActivity : LocalizedActivity() {
     }
 
     private lateinit var tvStatus: TextView
-    private lateinit var etUrl: EditText
     private lateinit var llList: LinearLayout
     private lateinit var pbLoad: ProgressBar
     private var busyDialog: AlertDialog? = null
@@ -69,14 +68,12 @@ class RaceActivity : LocalizedActivity() {
     private val main = Handler(Looper.getMainLooper())
     private val localDb by lazy { SyncLocalDb(this) }
     private var localMode = false
+    private var offlineMode = false
     private var localUpdatedAt = 0L
     private val worker = Executors.newSingleThreadExecutor()
     private val satelliteWorker = Executors.newSingleThreadExecutor()
-    private val satelliteUploadWorker = Executors.newSingleThreadExecutor()
     private val cloudWorker = Executors.newSingleThreadExecutor()
-    private val fontWorker = Executors.newSingleThreadExecutor()
     private val cloudApi = CloudApi()
-    private lateinit var direct: WifiDirectConnector
     private var generation = 0
 
     private var tracks: List<RaceTrack> = emptyList()
@@ -88,64 +85,20 @@ class RaceActivity : LocalizedActivity() {
     private val logTraceCache = HashMap<Int, List<android.graphics.PointF>>()
     private val trackDetailCache = HashMap<Int, TrackDetail>()
     private val satelliteCache = HashMap<Int, TrackSatellite>()
+    private val sessionCsvCache = HashMap<Int, String>()
     private var filterTrack: Int? = null
     private var logFilterName: String? = null
     private var showingSessions = false
     private var showingLogs = false
     private var showingPerfRecords = false
-    private var directPending = false
-    private var awaitingWriteSettings = false
-    private var offlineMode = false
-    private var discoveredDevice: DiscoveredDevice? = null
-    private var hotspotWatching = false
-    private var hotspotChecking = false
-    private var hotspotMisses = 0
-    private var lastPromptedUid: String? = null
-    private var lastPromptedIp: String? = null
     private var cloudSyncRunning = false
-    private var satelliteUploadRunning = false
-    private val satelliteUploadQueue = java.util.ArrayDeque<SatelliteJob>()
-    private var autoSyncUid: String? = null
-    private var forceLocalSync = false
+    private var autoCloudChecked = false
     private var detailsLogsFetchAttempted = false
     private val analysisPalette = intArrayOf(
         0xFFFF3B30.toInt(), 0xFF2979FF.toInt(), 0xFFFFD60A.toInt(),
         0xFF34C759.toInt(), 0xFFFF2D95.toInt(), 0xFF32D4FF.toInt(),
         0xFFFF9F0A.toInt(), 0xFFAF52DE.toInt(),
     )
-    private val hotspotHandler = Handler(Looper.getMainLooper())
-    private val fontSyncHandler = Handler(Looper.getMainLooper())
-    private var fontSyncRunning = false
-    private val fontSyncTick = object : Runnable {
-        override fun run() {
-            if (!fontSyncRunning && !offlineMode && !localMode) {
-                val b = discoveredDevice?.baseUrl ?: base()
-                if (b.contains("192.168.4.")) {
-                    fontSyncRunning = true
-                    fontWorker.execute {
-                        runCatching { FontGlyphSync.sync(b, 32) }
-                        main.post { fontSyncRunning = false }
-                    }
-                }
-            }
-            fontSyncHandler.postDelayed(this, 5000)
-        }
-    }
-    private val hotspotTick = object : Runnable {
-        override fun run() {
-            if (!hotspotWatching) return
-            checkHotspot()
-            hotspotHandler.postDelayed(this, 10_000)
-        }
-    }
-
-    private data class SatelliteJob(
-        val track: RaceTrack,
-        val satellite: TrackSatellite,
-        val base: String,
-        val manual: Boolean,
-    )
-
     private data class LoadedData(
         val tracks: List<RaceTrack>,
         val sessions: List<RaceSession>,
@@ -162,35 +115,26 @@ class RaceActivity : LocalizedActivity() {
         setContentView(R.layout.activity_race)
 
         tvStatus = findViewById(R.id.tvRaceStatus)
-        etUrl = findViewById(R.id.etRaceUrl)
         llList = findViewById(R.id.llRaceList)
         pbLoad = findViewById(R.id.pbRaceLoad)
-        direct = WifiDirectConnector(this)
-        autoSyncUid = intent.getStringExtra(EXTRA_AUTO_SYNC_UID)
-        forceLocalSync = intent.getBooleanExtra(EXTRA_FORCE_LOCAL, false)
         offlineMode = intent.getBooleanExtra(EXTRA_OFFLINE, false)
-        etUrl.setText(RaceApi.baseUrl(this))
 
         findViewById<Button>(R.id.btnRaceNav).setOnClickListener { finish() }
-        findViewById<Button>(R.id.btnRaceDirect).setOnClickListener { directWithPermission() }
         findViewById<Button>(R.id.btnRaceCloud).setOnClickListener {
             startActivity(Intent(this, SyncActivity::class.java)
-                .putExtra(SyncActivity.EXTRA_BASE, discoveredDevice?.baseUrl ?: RaceApi.baseUrl(this))
-                .putExtra(SyncActivity.EXTRA_UID, discoveredDevice?.uid ?: LocalCache.uid(this)))
+                .putExtra(SyncActivity.EXTRA_UID, shareUid()))
         }
         findViewById<Button>(R.id.btnRacePublic).setOnClickListener {
             startActivityForResult(
                 Intent(this, PublicTracksActivity::class.java)
-                    .putExtra(PublicTracksActivity.EXTRA_BASE, discoveredDevice?.baseUrl ?: RaceApi.baseUrl(this))
-                    .putExtra(PublicTracksActivity.EXTRA_UID, discoveredDevice?.uid ?: LocalCache.uid(this).orEmpty()),
+                    .putExtra(PublicTracksActivity.EXTRA_UID, shareUid()),
                 REQUEST_PUBLIC_TRACKS,
             )
         }
         findViewById<Button>(R.id.btnRaceAccount).setOnClickListener {
             startActivityForResult(Intent(this, CloudLoginActivity::class.java), REQUEST_CLOUD_LOGIN)
         }
-        findViewById<Button>(R.id.btnRaceSat).setOnClickListener { forcePushAllSatellites() }
-        findViewById<Button>(R.id.btnRaceLoad).setOnClickListener { loadAll() }
+        findViewById<Button>(R.id.btnRaceLoad).setOnClickListener { refreshCloud() }
         findViewById<Button>(R.id.btnRaceTracks).setOnClickListener {
             showingSessions = false
             showingLogs = false
@@ -215,124 +159,62 @@ class RaceActivity : LocalizedActivity() {
         if (offlineMode) {
             offlineModeUi()
             loadCachedSnapshot()
+        } else if (LocalCache.hasCache(this)) {
+            loadCachedSnapshot()
+            maybeAutoRefreshCloud()
         } else if (localDb.summary().let { it.tracks > 0 || it.sessions > 0 }) {
             loadLocalData()
+            maybeAutoRefreshCloud()
         } else {
-            status("点击“同步 RaceBrick 设备数据”读取设备")
+            status("请登录云端并绑定设备 UID 后刷新云端数据")
+            maybeAutoRefreshCloud()
         }
     }
 
-    private fun directWithPermission() {
-        if (!Settings.System.canWrite(this)) {
-            awaitingWriteSettings = true
-            status("直连需要“修改系统设置”权限，请在系统页允许后返回")
-            val intent = Intent(
-                Settings.ACTION_MANAGE_WRITE_SETTINGS,
-                Uri.parse("package:$packageName"),
-            )
-            try {
-                startActivity(intent)
-            } catch (_: Exception) {
-                startActivity(Intent(Settings.ACTION_SETTINGS))
-            }
-            return
-        }
-        val needed = ArrayList<String>()
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION)
-            != PackageManager.PERMISSION_GRANTED
-        ) needed += Manifest.permission.ACCESS_FINE_LOCATION
-        if (android.os.Build.VERSION.SDK_INT >= 33 &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.NEARBY_WIFI_DEVICES)
-            != PackageManager.PERMISSION_GRANTED
-        ) needed += Manifest.permission.NEARBY_WIFI_DEVICES
-        if (needed.isEmpty()) {
-            toggleDirect()
-            return
-        }
-        directPending = true
-        status("直连需要定位/附近 WiFi 权限")
-        ActivityCompat.requestPermissions(this, needed.toTypedArray(), 101)
+    private fun maybeAutoRefreshCloud() {
+        if (autoCloudChecked || offlineMode) return
+        val token = CloudStore.token(this) ?: return
+        if (shareUid().isBlank()) return
+        autoCloudChecked = true
+        refreshCloud(showUi = false)
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (resultCode != RESULT_OK) return
         when (requestCode) {
-            REQUEST_SESSION_ANALYSIS -> if (localMode || offlineMode) loadLocalData() else loadAll()
+            REQUEST_SESSION_ANALYSIS -> if (localMode) loadLocalData() else loadCachedSnapshot()
             REQUEST_PUBLIC_TRACKS -> loadLocalData()
             REQUEST_CLOUD_LOGIN -> {
-                status("已登录 RaceBrick Cloud：${CloudStore.username(this)}")
-                toast("公开圈速将使用账户名：${CloudStore.username(this)}")
+                autoCloudChecked = false
+                val token = CloudStore.token(this)
+                val u = shareUid()
+                if (token != null && u.isNotBlank()) {
+                    status("已登录 RaceBrick Cloud：${CloudStore.username(this)}，正在刷新云端…")
+                    refreshCloud()
+                } else {
+                    status("已登录 ${CloudStore.username(this)}；请在 账户 / 同步 页绑定设备 UID")
+                    loadCachedSnapshot()
+                }
             }
         }
     }
 
     override fun onResume() {
         super.onResume()
-        if (awaitingWriteSettings && Settings.System.canWrite(this)) {
-            awaitingWriteSettings = false
-            directWithPermission()
-        }
         if (offlineMode) return
         if (localMode) {
             val updated = localDb.summary().updatedAt
             if (updated > localUpdatedAt) loadLocalData()
         }
-        hotspotWatching = true
-        hotspotHandler.removeCallbacks(hotspotTick)
-        hotspotHandler.postDelayed(hotspotTick, 1200)
-        fontSyncHandler.removeCallbacks(fontSyncTick)
-        fontSyncHandler.postDelayed(fontSyncTick, 2500)
+        if (!autoCloudChecked && CloudStore.token(this) != null && shareUid().isNotBlank()) {
+            maybeAutoRefreshCloud()
+        }
     }
 
     override fun onPause() {
-        hotspotWatching = false
-        hotspotHandler.removeCallbacks(hotspotTick)
-        fontSyncHandler.removeCallbacks(fontSyncTick)
         super.onPause()
     }
-
-    override fun onRequestPermissionsResult(
-        requestCode: Int,
-        permissions: Array<out String>,
-        grantResults: IntArray,
-    ) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode != 101) return
-        val granted = grantResults.isNotEmpty() &&
-            grantResults.all { it == PackageManager.PERMISSION_GRANTED }
-        if (granted && directPending) {
-            directPending = false
-            directWithPermission()
-        } else {
-            directPending = false
-            fail("缺少定位/附近 WiFi 权限，无法直连")
-        }
-    }
-
-    private fun toggleDirect() {
-        val btn = findViewById<Button>(R.id.btnRaceDirect)
-        if (direct.isConnected) {
-            direct.disconnect()
-            btn.text = "直连 ESP WiFi"
-            status("已断开 ESP 直连")
-            return
-        }
-        status("正在请求直连 RaceBrick-XXXX…")
-        direct.connect { ok, message ->
-            status(message)
-            if (ok) {
-                etUrl.setText(WifiDirectConnector.AP_URL)
-                RaceApi.saveBaseUrl(this, WifiDirectConnector.AP_URL)
-                btn.text = "断开 ESP 直连"
-                loadAll()
-            } else {
-                btn.text = "直连 ESP WiFi"
-            }
-        }
-    }
-
-    private fun base(): String = RaceApi.saveBaseUrl(this, etUrl.text.toString())
 
     private fun satelliteForSession(s: RaceSession): TrackSatellite? {
         satelliteCache[s.trackSlot]?.let { return it }
@@ -425,14 +307,6 @@ class RaceActivity : LocalizedActivity() {
                             out
                         },
                     )
-                }
-                if (!offlineMode) {
-                    deviceLogs = runCatching {
-                        RaceApi.logs(RaceApi.baseUrl(this))
-                    }.getOrElse { emptyList() }
-                    devicePerf = runCatching {
-                        RaceApi.perfRecords(RaceApi.baseUrl(this))
-                    }.getOrElse { emptyList() }
                 }
                 Triple(trackList, details, sessionList to traces)
             }.onSuccess { (t, d, s) ->
@@ -684,90 +558,69 @@ class RaceActivity : LocalizedActivity() {
         return android.graphics.PointF(x.toFloat(), y.toFloat())
     }
 
-    private fun loadAll() {
-        localMode = false
-        direct.bindCurrentEsp()
-        val gen = ++generation
-        val b = base()
-        val directBound = direct.isConnected
-        val internetNetwork = direct.internetNetwork
-        runCatching { RaceApi.transferBusy(b, true) }
-        showBusy("正在同步设备数据", "正在读取赛道、Race Log 和原始场次，请稍候…", progress = true)
-        pbLoad.visibility = View.VISIBLE
-        pbLoad.progress = 0
-        status("正在读取赛道和场次…")
-        worker.execute {
+    private fun refreshCloud(showUi: Boolean = true) {
+        if (cloudSyncRunning) return
+        val token = CloudStore.token(this)
+        if (token.isNullOrBlank()) {
+            status("请先登录 RaceBrick Cloud 并绑定设备 UID")
+            if (showUi) {
+                toast("请先登录云端账号")
+                startActivityForResult(Intent(this, CloudLoginActivity::class.java), REQUEST_CLOUD_LOGIN)
+            }
+            return
+        }
+        val uid = shareUid()
+        if (uid.isBlank()) {
+            status("请先绑定设备 UID（账户 / 同步页）")
+            if (showUi) {
+                toast("请先绑定设备 UID")
+                startActivityForResult(Intent(this, CloudLoginActivity::class.java), REQUEST_CLOUD_LOGIN)
+            }
+            return
+        }
+        cloudSyncRunning = true
+        if (showUi) {
+            showBusy("刷新云端数据", "正在拉取云端快照（只读）…", progress = true)
+            pbLoad.visibility = View.VISIBLE
+            pbLoad.progress = 0
+        }
+        status("正在刷新云端数据 $uid…")
+        cloudWorker.execute {
             runCatching {
-                val t = RaceApi.tracks(b)
-                publishLoad(gen, 8, "已读取 ${t.size} 条赛道")
-                val s = RaceApi.sessions(b)
-                val l = runCatching { RaceApi.logs(b) }.getOrElse { emptyList() }
-                val perf = runCatching { RaceApi.perfRecords(b) }.getOrElse { emptyList() }
-                publishLoad(gen, 15, "已读取 ${s.size} 条原始场次 / ${l.size} 条圈速记录")
-                val tc = HashMap<Int, Map<Int, TraceData>>()
-                for ((i, session) in s.withIndex()) {
-                    runCatching { RaceApi.sessionTraces(b, session.slot) }
-                        .onSuccess { if (it.isNotEmpty()) tc[session.slot] = it }
-                    publishLoad(gen, 15 + 30 * (i + 1) / s.size.coerceAtLeast(1),
-                        "正在读取圈轨迹 ${i + 1}/${s.size}")
-                }
-                val details = HashMap<Int, TrackDetail>()
-                for ((i, track) in t.withIndex()) {
-                    val detail = runCatching { RaceApi.track(b, track.id) }.getOrNull() ?: continue
-                    details[track.id] = detail
-                    publishLoad(gen, 45 + 20 * (i + 1) / t.size.coerceAtLeast(1),
-                        "正在读取赛道几何 ${i + 1}/${t.size}")
-                }
-                LoadedData(t, s, l, tc, details, emptyMap(), perf, null)
-            }.onSuccess { loaded ->
-                main.post {
-                    if (gen != generation) return@post
-                    detailsLogsFetchAttempted = false
-                    tracks = loaded.tracks
-                    sessions = loaded.sessions
-                    logs = loaded.logs
-                    perfRecords = loaded.perf
-                    traceCache.clear()
-                    traceCache.putAll(loaded.traces)
-                    trackDetailCache.clear()
-                    trackDetailCache.putAll(loaded.details)
-                    satelliteCache.clear()
-                    pbLoad.progress = 65
-                    updateBusy(65, "正在加载卫星图…")
-                    val geoTracks = loaded.details.values.count { it.geoRef != null }
-                    status(
-                        "赛道 ${loaded.tracks.size} 条，原始场次 ${loaded.sessions.size} 条，" +
-                            "圈速记录 ${loaded.logs.size} 条，正在加载卫星图 0/$geoTracks"
-                    )
-                    when {
-                        showingLogs -> renderLogs()
-                        showingSessions -> renderSessions()
-                        showingPerfRecords -> renderPerfRecords()
-                        else -> renderTracks()
+                CloudSyncManager.pull(this, uid, token) { msg, pct ->
+                    main.post {
+                        if (!isFinishing && showUi) {
+                            updateBusy(pct, msg)
+                            pbLoad.progress = pct
+                            status(msg)
+                        }
                     }
-                    loadSatellites(gen, loaded.tracks, loaded.details, directBound, internetNetwork)
+                }
+            }.onSuccess { r ->
+                main.post {
+                    cloudSyncRunning = false
+                    autoCloudChecked = true
+                    if (isFinishing) return@post
+                    hideBusy()
+                    pbLoad.visibility = View.GONE
+                    status("云端已刷新：${r.tracks} 赛道 / ${r.sessions} Race Log / ${r.logs} 圈速 · 版本 ${r.dataVersion}")
+                    toast("云端数据已刷新（只读缓存）")
+                    loadCachedSnapshot()
                 }
             }.onFailure { e ->
                 main.post {
-                    if (gen != generation) return@post
-                    runCatching { RaceApi.transferBusy(b, false) }
+                    cloudSyncRunning = false
+                    if (isFinishing) return@post
                     hideBusy()
                     pbLoad.visibility = View.GONE
-                    fail("连接失败：${e.message}")
-                    renderTracks()
+                    if (LocalCache.hasCache(this)) {
+                        loadCachedSnapshot()
+                        fail("离线缓存（云端刷新失败：${e.message}）")
+                    } else {
+                        fail("云端刷新失败：${e.message}")
+                    }
                 }
             }
-        }
-    }
-
-    private fun publishLoad(gen: Int, progress: Int, text: String) {
-        main.post {
-            if (gen != generation) return@post
-            val p = progress.coerceIn(0, 100)
-            pbLoad.visibility = View.VISIBLE
-            pbLoad.progress = p
-            updateBusy(p, text)
-            status(text)
         }
     }
 
@@ -831,9 +684,7 @@ class RaceActivity : LocalizedActivity() {
 
     private fun finishSatelliteLoad(gen: Int, loaded: Int, total: Int, error: String?) {
         if (gen != generation) return
-        runCatching { RaceApi.transferBusy(base(), false) }
         hideBusy()
-        if (!offlineMode && discoveredDevice != null) autoUploadSatellites()
         pbLoad.progress = 100
         val suffix = when {
             error != null -> "（$error）"
@@ -842,7 +693,7 @@ class RaceActivity : LocalizedActivity() {
         }
         status(
             "赛道 ${tracks.size} 条，原始场次 ${sessions.size} 条，圈速记录 ${logs.size} 条，卫星图 $loaded/$total 张$suffix" +
-                if (localMode) " · Local App" else " · 设备视图（未写入 Local）"
+                if (localMode) " · Local App 缓存" else if (offlineMode) " · 离线缓存（只读）" else " · 云端只读"
         )
         main.postDelayed({ if (gen == generation) pbLoad.visibility = View.GONE }, 1200)
     }
@@ -850,7 +701,7 @@ class RaceActivity : LocalizedActivity() {
     private fun renderTracks() {
         llList.removeAllViews()
         if (tracks.isEmpty()) {
-            empty("没有赛道。设备首次启动会写入一条模拟赛道；也可以先在设备端保存赛道。")
+            empty("没有赛道。登录并绑定设备 UID 后刷新云端数据，或等待设备直传赛道。")
             return
         }
         for (t in tracks) {
@@ -873,41 +724,28 @@ class RaceActivity : LocalizedActivity() {
                     setLayers(detail.points)
                     styleStartLine(this, t, detail)
                     satelliteCache[t.id]?.let { setSatellite(TrackMapView.Satellite(it.bitmap, it.bounds)) }
-                    setOnClickListener { editTrack(t) }
+                    setOnClickListener { showTrackPreview(t, detail) }
                 }
                 card.addView(preview)
             }
-            if (!offlineMode && t.geo && satelliteCache[t.id] == null) {
+            if (t.geo && satelliteCache[t.id] == null) {
                 val detail = trackDetailCache[t.id]
                 card.addView(meta(
                     when {
-                        detail == null -> "赛道详情读取失败，点“编辑”重试"
+                        detail == null -> "赛道详情读取失败"
                         detail.geoRef == null -> "该赛道缺少 GPS 基准，无法生成卫星图"
-                        else -> "卫星图未加载，点地图或编辑重试"
+                        else -> "卫星图未加载，可点地图查看或稍后刷新"
                     },
                     warning = true,
                 ))
             }
-            if (t.id < 0) {
-                card.addView(row(button("查看地图") { showTrackPreview(t, trackDetailCache[t.id]) }))
-            } else if (offlineMode) {
-                card.addView(row(
-                    button("查看地图") { showTrackPreview(t, trackDetailCache[t.id]) },
-                    button("详情") { showTrackDetails(t) },
-                ))
-                card.addView(row(
-                    button("Race Log") { openTrackLogs(t) },
-                ))
-            } else {
-                card.addView(row(
-                    button("编辑") { editTrack(t) },
-                    button("详情") { showTrackDetails(t) },
-                ))
-                card.addView(row(
-                    button("Race Log") { openTrackLogs(t) },
-                    button("删除", danger = true) { confirmDeleteTrack(t) },
-                ))
-            }
+            card.addView(row(
+                button("查看地图") { showTrackPreview(t, trackDetailCache[t.id]) },
+                button("详情") { showTrackDetails(t) },
+            ))
+            card.addView(row(
+                button("Race Log") { openTrackLogs(t) },
+            ))
             llList.addView(card)
         }
     }
@@ -978,25 +816,6 @@ class RaceActivity : LocalizedActivity() {
     }
 
     private fun showTrackDetails(t: RaceTrack) {
-        val existing = logs.filter { sameTrackName(it.trackName, t.name) }
-        if (!offlineMode && existing.isEmpty() && !detailsLogsFetchAttempted) {
-            detailsLogsFetchAttempted = true
-            showBusy("正在加载圈速记录", "正在读取设备 Race Log，请稍候…")
-            worker.execute {
-                runCatching { RaceApi.logs(base()) }
-                    .onSuccess { fetched -> main.post {
-                        hideBusy()
-                        logs = fetched
-                        showTrackDetails(t)
-                    } }
-                    .onFailure { e -> main.post {
-                        hideBusy()
-                        status("圈速记录读取失败：${e.message}")
-                        showTrackDetails(t)
-                    } }
-            }
-            return
-        }
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(8), dp(20), 0)
@@ -1006,7 +825,7 @@ class RaceActivity : LocalizedActivity() {
             "${formatLength(t.lengthM)}  ·  起始线 ${String.format(Locale.US, "%.1f", t.startWidthM)}m" +
                 "  ·  " + if (t.reverse) "CCW" else "CW"
         ))
-        if (!offlineMode) {
+        if (CloudStore.token(this) != null) {
             content.addView(row(button("公开 / 共享 Race Log") { beginTrackShare(t) }))
         }
 
@@ -1101,16 +920,11 @@ class RaceActivity : LocalizedActivity() {
     }
 
     private fun shareUid(): String =
-        discoveredDevice?.uid
-            ?: LocalCache.uid(this)
-            ?: localDb.summary().uid
+        LocalCache.uid(this)
+            ?: runCatching { localDb.summary().uid }.getOrNull()
             ?: ""
 
     private fun beginTrackShare(t: RaceTrack) {
-        if (offlineMode) {
-            toast("离线模式不能共享赛道")
-            return
-        }
         val token = CloudStore.token(this)
         if (token.isNullOrBlank()) {
             toast("请先登录云端")
@@ -1119,30 +933,22 @@ class RaceActivity : LocalizedActivity() {
         }
         val uid = shareUid()
         if (uid.isBlank()) {
-            toast("没有设备 UID，请先连接或绑定设备")
+            toast("没有设备 UID，请先绑定设备 UID")
             return
         }
         if (t.uuid.isBlank()) {
-            toast("该赛道缺少 UUID，请先同步设备数据")
+            toast("该赛道缺少 UUID，无法共享")
             return
         }
-        val local = localDb.tracks().firstOrNull { it.uuid == t.uuid }
-        showBusy("准备共享", "正在同步设备 Session 与圈速…", progress = true)
+        showBusy("准备共享", "正在读取云端分享状态…", progress = true)
         cloudWorker.execute {
-            runCatching {
-                if (discoveredDevice != null) {
-                    CloudSyncManager.sync(this, base(), uid, token, pullCloud = false)
-                } else if (local != null) {
-                    LocalCloudBackup.backup(localDb, uid, token)
-                }
-                cloudApi.deviceSharing(uid, token)
-            }.onSuccess { sharing ->
+            runCatching { cloudApi.deviceSharing(uid, token) }.onSuccess { sharing ->
                 main.post {
                     hideBusy()
                     if (isFinishing) return@post
                     val state = sharing.tracks.firstOrNull { it.trackUuid == t.uuid }
                     if (state == null) {
-                        fail("云端没有找到该赛道；请先完成设备同步或导入 Local")
+                        fail("云端没有找到该赛道；请先在设备端上传并刷新云端数据")
                         return@post
                     }
                     val related = relatedSessions(t, sharing)
@@ -1364,11 +1170,6 @@ class RaceActivity : LocalizedActivity() {
                     renderSessions()
                 }
             )
-            if (!offlineMode) header.addView(
-                button("清空 Log", danger = true) {
-                    deleteTrackLogs(filter, visible)
-                }
-            )
             llList.addView(header)
         }
         if (visible.isEmpty()) {
@@ -1412,14 +1213,11 @@ class RaceActivity : LocalizedActivity() {
             card.addView(
                 row(button("分析") { showSessionAnalysis(s) })
             )
-            if (!offlineMode) {
-                card.addView(
-                    row(
-                        button("导出 RaceChrono") { exportSession(s) },
-                        button("删除", danger = true) { confirmDeleteSession(s) },
-                    )
+            card.addView(
+                row(
+                    button("导出 RaceChrono") { exportSession(s) },
                 )
-            }
+            )
             llList.addView(card)
         }
     }
@@ -1456,14 +1254,11 @@ class RaceActivity : LocalizedActivity() {
             card.addView(meta("已删除圈：${deletedLaps(s)}", warning = true))
         }
         card.addView(row(button("分析") { showSessionAnalysis(s) }))
-        if (!offlineMode) {
-            card.addView(
-                row(
-                    button("导出 RaceChrono") { exportSession(s) },
-                    button("删除", danger = true) { confirmDeleteSession(s) },
-                )
+        card.addView(
+            row(
+                button("导出 RaceChrono") { exportSession(s) },
             )
-        }
+        )
         return card
     }
 
@@ -1475,23 +1270,7 @@ class RaceActivity : LocalizedActivity() {
 
     private fun renderPerfRecords() {
         llList.removeAllViews()
-        if (perfRecords.isEmpty()) {
-            empty("没有 Performance Records。设备端完成一次 0-100 / 100-0 / 自定义加减速后会出现在这里。")
-            return
-        }
-        for (r in perfRecords) {
-            val card = card()
-            card.addView(title(r.car.ifBlank { "unknown" }))
-            card.addView(meta(
-                "${perfModeLabel(r)} km/h  ·  ${formatLap(r.seconds)}  ·  " +
-                    String.format(Locale.US, "%.0f m", r.distanceM)
-            ))
-            card.addView(row(
-                button("曲线") { showPerfRecord(r) },
-                button("修改车型") { renamePerfRecord(r) },
-            ))
-            llList.addView(card)
-        }
+        empty("Performance 数据仅在设备端保存，服务器暂不提供；云端只读模式暂不支持查看或修改。")
     }
 
     private fun showPerfRecord(r: PerfRecord) {
@@ -1510,7 +1289,6 @@ class RaceActivity : LocalizedActivity() {
             ).apply { topMargin = dp(10) }
             setData(r.samples)
         })
-        content.addView(row(button("修改车型") { renamePerfRecord(r) }))
         val dialog = AlertDialog.Builder(this)
             .setTitle("Performance Record")
             .setView(ScrollView(this).apply { addView(content) })
@@ -1521,42 +1299,7 @@ class RaceActivity : LocalizedActivity() {
     }
 
     private fun renamePerfRecord(r: PerfRecord) {
-        val et = EditText(this).apply {
-            setText(r.car.ifBlank { "unknown" })
-            filters = arrayOf(InputFilter.LengthFilter(15))
-        }
-        val dialog = AlertDialog.Builder(this)
-            .setTitle("修改车型名称")
-            .setView(et)
-            .setNegativeButton("取消", null)
-            .setPositiveButton("保存", null)
-            .create()
-        dialog.setOnShowListener {
-            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                val name = et.text.toString().trim().ifBlank { "unknown" }
-                dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = false
-                status("正在同步车型名称…")
-                worker.execute {
-                    runCatching { RaceApi.renamePerfRecord(base(), r.index, name) }
-                        .onSuccess {
-                            main.post {
-                                perfRecords = perfRecords.map {
-                                    if (it.index == r.index) it.copy(car = name) else it
-                                }
-                                status("车型名称已同步：$name")
-                                toast("已同步到设备")
-                                if (showingPerfRecords) renderPerfRecords()
-                                dialog.dismiss()
-                            }
-                        }
-                        .onFailure { e -> main.post {
-                            dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = true
-                            fail("车型名称同步失败：${e.message}")
-                        } }
-                }
-            }
-        }
-        dialog.show()
+        toast("修改车型已停用，请在设备端操作")
     }
 
     private fun renderLogs() {
@@ -1613,60 +1356,13 @@ class RaceActivity : LocalizedActivity() {
     }
 
     private fun associateLog(l: RaceLogEntry) {
-        if (tracks.isEmpty()) {
-            toast("没有可关联的赛道")
-            return
-        }
-        val names = tracks.map { it.name }.toTypedArray()
-        val d = AlertDialog.Builder(this)
-            .setTitle(Lang.tr("把 Race Log 关联到赛道"))
-            .setItems(names) { _, which ->
-                val target = tracks[which].name
-                if (target == l.trackName) return@setItems
-                val b = base()
-                worker.execute {
-                    runCatching { RaceApi.renameLogs(b, l.trackName, target) }
-                        .onSuccess {
-                            main.post {
-                                markCacheDirty()
-                                toast("Race Log 已关联到 $target")
-                                loadAll()
-                            }
-                        }
-                        .onFailure { e -> main.post { fail("关联失败：${e.message}") } }
-                }
-            }
-            .setNegativeButton(Lang.tr("取消"), null)
-            .create()
-        d.show()
-        Lang.localizeDialog(d)
+        toast("Race Log 关联已停用，请在设备端操作")
     }
 
     private fun showLogDetail(l: RaceLogEntry) {
-        if (offlineMode) {
-            val dialog = buildLogDetailDialog(RaceLogDetail(l, logTraceCache[l.index].orEmpty()))
-            dialog.show()
-            Lang.localizeDialog(dialog)
-            return
-        }
-        val b = base()
-        status("正在读取 Race Log 轨迹…")
-        showBusy("正在加载 Race Log", "正在读取最佳圈轨迹…")
-        worker.execute {
-            runCatching { RaceApi.logDetail(b, l.index) }
-                .onSuccess { d -> main.post {
-                    hideBusy()
-                    if (!isFinishing) {
-                        val dialog = buildLogDetailDialog(d)
-                        dialog.show()
-                        Lang.localizeDialog(dialog)
-                    }
-                } }
-                .onFailure { e -> main.post {
-                    hideBusy()
-                    fail("读取 Race Log 失败：${e.message}")
-                } }
-        }
+        val dialog = buildLogDetailDialog(RaceLogDetail(l, logTraceCache[l.index].orEmpty()))
+        dialog.show()
+        Lang.localizeDialog(dialog)
     }
 
     private fun buildLogDetailDialog(d: RaceLogDetail): AlertDialog {
@@ -1853,23 +1549,17 @@ class RaceActivity : LocalizedActivity() {
         showBusy("正在加载分析", "正在读取圈速和轨迹，请稍候…")
         val cachedLaps = sessionLapCache[s.slot].orEmpty()
         val cachedTraces = traceCache[s.slot].orEmpty()
-        val isLocal = localMode || offlineMode
         worker.execute {
             runCatching {
-                val laps = when {
-                    cachedLaps.isNotEmpty() -> cachedLaps
-                    isLocal -> s.lapTimes.mapIndexed { i, t ->
+                val laps = cachedLaps.ifEmpty {
+                    s.lapTimes.mapIndexed { i, t ->
                         LapDetail(i + 1, t, 0, 0.0, 0.0, 0.0, false)
                     }
-                    else -> RaceApi.sessionLaps(base(), s.slot)
                 }
-                val traces = when {
-                    localMode -> localAnalysisTraces(s).ifEmpty { cachedTraces }
-                    offlineMode -> cachedTraces
-                    else -> {
-                        val csv = runCatching { RaceApi.sessionCsv(base(), s.slot) }.getOrNull()
-                        if (csv != null) parseCsvTraces(String(csv, Charsets.UTF_8)) else cachedTraces
-                    }
+                val traces = if (localMode) {
+                    localAnalysisTraces(s).ifEmpty { cachedTraces }
+                } else {
+                    cachedTraces
                 }
                 val effectiveLaps = laps.ifEmpty { localLapDetails(s, traces) }
                 Triple(effectiveLaps, traces, s)
@@ -1886,7 +1576,7 @@ class RaceActivity : LocalizedActivity() {
                             traces = correctTraceSpeeds(traces, laps),
                             track = trackForSession(session),
                             satellite = satelliteForSession(session),
-                            base = base(),
+                            base = "",
                             localMode = localMode,
                             offlineMode = offlineMode,
                             initialLap = initialLap,
@@ -2110,7 +1800,7 @@ class RaceActivity : LocalizedActivity() {
         val detail = trackDetailCache[t.id] ?: return
         satelliteWorker.execute {
             val sat = runCatching {
-                TrackSatelliteApi.load(detail, direct.internetNetwork, SatelliteSource.current(this))
+                TrackSatelliteApi.load(detail, null, SatelliteSource.current(this))
             }.getOrNull() ?: return@execute
             val aligned = applySavedAlignment(t, detail, sat)
             main.post {
@@ -2121,42 +1811,13 @@ class RaceActivity : LocalizedActivity() {
     }
 
     private fun showSessionDetail(summary: RaceSession) {
-        if (offlineMode || localMode) {
-            val cachedLaps = sessionLapCache[summary.slot].orEmpty()
-            val rawTraces = traceCache[summary.slot].orEmpty()
-            val laps = cachedLaps.ifEmpty { localLapDetails(summary, rawTraces) }
-            val traces = correctTraceSpeeds(rawTraces, laps)
-            val dialog = buildDetailDialog(summary, laps, traces)
-            dialog.show()
-            Lang.localizeDialog(dialog)
-            return
-        }
-        status("正在读取 Race Log 详情…")
-        showBusy("正在加载 Race Log", "正在读取圈速和轨迹…")
-        val b = base()
-        worker.execute {
-            runCatching {
-                val s = RaceApi.session(b, summary.slot)
-                val laps = runCatching { RaceApi.sessionLaps(b, summary.slot) }.getOrElse { emptyList() }
-                val traces = traceCache[summary.slot]
-                    ?: runCatching { RaceApi.sessionTraces(b, summary.slot) }.getOrElse { emptyMap() }
-                Triple(s, laps, traces)
-            }.onSuccess { (s, laps, traces) ->
-                main.post {
-                    hideBusy()
-                    if (!isFinishing) {
-                        val fixedTraces = correctTraceSpeeds(traces, laps)
-                        val fixedLaps = laps.ifEmpty { localLapDetails(s, fixedTraces) }
-                        val dialog = buildDetailDialog(s, fixedLaps, fixedTraces)
-                        dialog.show()
-                        Lang.localizeDialog(dialog)
-                    }
-                }
-            }.onFailure { e -> main.post {
-                hideBusy()
-                fail("读取详情失败：${e.message}")
-            } }
-        }
+        val cachedLaps = sessionLapCache[summary.slot].orEmpty()
+        val rawTraces = traceCache[summary.slot].orEmpty()
+        val laps = cachedLaps.ifEmpty { localLapDetails(summary, rawTraces) }
+        val traces = correctTraceSpeeds(rawTraces, laps)
+        val dialog = buildDetailDialog(summary, laps, traces)
+        dialog.show()
+        Lang.localizeDialog(dialog)
     }
 
     private fun parseSessionTraces(data: ByteArray): Map<Int, List<android.graphics.PointF>> {
@@ -2417,317 +2078,7 @@ class RaceActivity : LocalizedActivity() {
     }
 
     private fun editTrack(t: RaceTrack) {
-        val b = base()
-        status("正在读取赛道轨迹…")
-        worker.execute {
-            runCatching { RaceApi.track(b, t.id) }
-                .onSuccess { d -> main.post { if (!isFinishing) showTrackEditor(t, d) } }
-                .onFailure { e -> main.post { fail("读取轨迹失败：${e.message}") } }
-        }
-    }
-
-    private fun showTrackEditor(t: RaceTrack, detail: TrackDetail) {
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(8), dp(20), 0)
-        }
-        fun addLabel(text: String) {
-            box.addView(TextView(this).apply {
-                this.text = text
-                setTextColor(0xFFA9C4BE.toInt())
-                textSize = 12f
-                setPadding(0, dp(8), 0, dp(2))
-            })
-        }
-        addLabel("赛道名称（最多 15 个字符）")
-        val etName = EditText(this).apply {
-            setText(t.name)
-            filters = arrayOf(InputFilter.LengthFilter(15))
-            setSelection(text.length)
-        }
-        box.addView(etName)
-        addLabel("赛道轨迹 / 起始线预览")
-        val baseSat = satelliteCache[t.id]
-        var satDx = baseSat?.alignDxM ?: 0f
-        var satDy = baseSat?.alignDyM ?: 0f
-        var satZoom = baseSat?.alignZoom?.coerceIn(0.25f, 4f) ?: 1f
-        var currentSat = baseSat?.let { satelliteWithOffset(t, detail, it, satDx, satDy, satZoom) }
-        val map = TrackMapView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(210),
-            ).apply { topMargin = dp(6) }
-            setLayers(detail.points)
-            startF = t.startF.toFloat()
-            widthM = detail.startWidthM.toFloat()
-            trackLengthM = detail.lengthM.toFloat()
-            startOffsetM = detail.startOffsetM.toFloat()
-            reverse = t.reverse
-            currentSat?.let {
-                setSatellite(TrackMapView.Satellite(it.bitmap, it.bounds))
-            }
-        }
-        box.addView(map)
-        addLabel("起始线设置")
-        addLabel("起始线位置")
-        val tvStart = TextView(this).apply {
-            text = String.format(Locale.US, "%.1f%%", t.startF * 100.0)
-            setTextColor(0xFF66E0D2.toInt())
-            textSize = 18f
-            setTypeface(typeface, Typeface.BOLD)
-        }
-        box.addView(tvStart)
-        val sbStart = SeekBar(this).apply {
-            max = 1000
-            progress = (t.startF * 1000.0).toInt().coerceIn(0, 1000)
-        }
-        sbStart.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                tvStart.text = String.format(Locale.US, "%.1f%%", progress / 10.0)
-                map.startF = progress / 1000f
-            }
-            override fun onStartTrackingTouch(seekBar: SeekBar?) {}
-            override fun onStopTrackingTouch(seekBar: SeekBar?) {}
-        })
-        box.addView(sbStart)
-
-        addLabel("起始线宽度")
-        val tvWidth = TextView(this).apply {
-            text = String.format(Locale.US, "%.1f m", detail.startWidthM)
-            setTextColor(0xFF66E0D2.toInt())
-            textSize = 18f
-            setTypeface(typeface, Typeface.BOLD)
-        }
-        box.addView(tvWidth)
-        val sbWidth = SeekBar(this).apply {
-            max = 490
-            progress = ((detail.startWidthM - 1.0) * 10.0).toInt().coerceIn(0, 490)
-        }
-        sbWidth.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                val w = 1.0 + progress / 10.0
-                tvWidth.text = String.format(Locale.US, "%.1f m", w)
-                map.widthM = w.toFloat()
-            }
-            override fun onStartTrackingTouch(seekBar: SeekBar?) {}
-            override fun onStopTrackingTouch(seekBar: SeekBar?) {}
-        })
-        box.addView(sbWidth)
-
-        addLabel("起点左右偏移（负=左，正=右）")
-        val tvOffset = TextView(this).apply {
-            text = String.format(Locale.US, "%+.1f m", detail.startOffsetM)
-            setTextColor(0xFF66E0D2.toInt())
-            textSize = 18f
-            setTypeface(typeface, Typeface.BOLD)
-        }
-        box.addView(tvOffset)
-        val sbOffset = SeekBar(this).apply {
-            max = 400
-            progress = ((detail.startOffsetM + 20.0) * 10.0).toInt().coerceIn(0, 400)
-        }
-        sbOffset.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                val v = progress / 10.0 - 20.0
-                tvOffset.text = String.format(Locale.US, "%+.1f m", v)
-                map.startOffsetM = v.toFloat()
-            }
-            override fun onStartTrackingTouch(seekBar: SeekBar?) {}
-            override fun onStopTrackingTouch(seekBar: SeekBar?) {}
-        })
-        box.addView(sbOffset)
-
-        val swReverse = Switch(this).apply {
-            text = "反向起点方向（CCW）"
-            isChecked = t.reverse
-            setOnCheckedChangeListener { _, checked -> map.reverse = checked }
-        }
-        box.addView(swReverse)
-        box.addView(TextView(this).apply {
-            text = "点击保存只写入并确认这一条赛道，不重新拉取全部数据。"
-            setTextColor(0xFF6D817D.toInt())
-            textSize = 11f
-            setPadding(0, dp(8), 0, 0)
-        })
-        if (baseSat != null) {
-            val satText = TextView(this).apply {
-                setTextColor(0xFFA9C4BE.toInt())
-                textSize = 12f
-                setPadding(0, dp(6), 0, 0)
-            }
-            fun refreshSatellite() {
-                currentSat = satelliteWithOffset(t, detail, baseSat, satDx, satDy, satZoom)
-                currentSat?.let {
-                    map.setSatellite(TrackMapView.Satellite(it.bitmap, it.bounds))
-                }
-                satText.text = String.format(
-                    Locale.US,
-                    "卫星偏移：左右 %+.1f m · 上下 %+.1f m · 缩放 %.0f%%",
-                    satDx, satDy, satZoom * 100f,
-                )
-            }
-            refreshSatellite()
-            box.addView(satText)
-            box.addView(row(
-                button("↑") { satDy += 1f; refreshSatellite() },
-                button("↓") { satDy -= 1f; refreshSatellite() },
-                button("←") { satDx -= 1f; refreshSatellite() },
-                button("→") { satDx += 1f; refreshSatellite() },
-            ))
-            box.addView(row(
-                button("上移 0.5m") { satDy += 0.5f; refreshSatellite() },
-                button("下移 0.5m") { satDy -= 0.5f; refreshSatellite() },
-                button("左移 0.5m") { satDx -= 0.5f; refreshSatellite() },
-                button("右移 0.5m") { satDx += 0.5f; refreshSatellite() },
-            ))
-            val tvZoom = TextView(this).apply {
-                setTextColor(0xFF66E0D2.toInt())
-                textSize = 14f
-            }
-            box.addView(tvZoom)
-            val sbZoom = SeekBar(this).apply {
-                max = 375
-                progress = ((satZoom - 0.25f) * 100f).toInt().coerceIn(0, 375)
-            }
-            sbZoom.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                    satZoom = 0.25f + progress / 100f
-                    tvZoom.text = String.format(Locale.US, "卫星缩放 %.0f%%", satZoom * 100f)
-                    refreshSatellite()
-                }
-                override fun onStartTrackingTouch(seekBar: SeekBar?) {}
-                override fun onStopTrackingTouch(seekBar: SeekBar?) {}
-            })
-            box.addView(sbZoom)
-            tvZoom.text = String.format(Locale.US, "卫星缩放 %.0f%%", satZoom * 100f)
-            box.addView(meta("卫星图上下左右和缩放会随赛道一起保存；保存后自动同步设备。"))
-        } else {
-            box.addView(meta("该赛道暂无卫星图；可先关闭编辑，在赛道卡片点击地图加载。", warning = true))
-        }
-        val satButton = button("同步卫星图到设备") {
-            syncTrackSatellite(t, currentSat)
-        }
-        satButton.layoutParams = LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-        ).apply { topMargin = dp(6) }
-        box.addView(satButton)
-        val scroll = ScrollView(this).apply { addView(box) }
-        val dialog = AlertDialog.Builder(this)
-            .setTitle("编辑赛道")
-            .setView(scroll)
-            .setNegativeButton("取消", null)
-            .setPositiveButton("保存", null)
-            .create()
-        dialog.setOnShowListener {
-            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                val name = etName.text.toString().trim()
-                val startPct = sbStart.progress / 10.0
-                val startWidthM = 1.0 + sbWidth.progress / 10.0
-                val offsetM = sbOffset.progress / 10.0 - 20.0
-                if (name.isEmpty()) {
-                    toast("请填写名称")
-                    return@setOnClickListener
-                }
-                val b = base()
-                status("正在保存赛道设置…")
-                worker.execute {
-                    runCatching {
-                        val result = RaceApi.updateTrack(
-                            b, t.id, name, startPct / 100.0,
-                            swReverse.isChecked, startWidthM, offsetM,
-                            baseRevisionId = t.revisionId,
-                        )
-                        if (t.uuid.isNotBlank() && result.uuid.isNotBlank() &&
-                            result.uuid != t.uuid) {
-                            throw IllegalStateException("设备返回了不同的 Track UUID")
-                        }
-                        val newId = if (result.id >= 0) result.id else {
-                            RaceApi.tracks(b).firstOrNull {
-                                (t.uuid.isNotBlank() && it.uuid == t.uuid) ||
-                                    (t.uuid.isBlank() && it.name == name)
-                            }?.id ?: throw IllegalStateException("设备未确认保存结果")
-                        }
-                        val localUuid = t.uuid.ifBlank {
-                            tracks.firstOrNull { it.id == t.id }?.uuid.orEmpty()
-                        }
-                        if (localUuid.isNotBlank()) {
-                            val newVersion = if (result.revision > 0) result.revision else t.revision
-                            runCatching {
-                                localDb.applyTrackCommit(
-                                    localUuid, newId, name, startPct / 100.0,
-                                    startWidthM, offsetM, swReverse.isChecked,
-                                    newVersion, result.revisionId,
-                                )
-                            }
-                        }
-                        result
-                    }.onSuccess { result ->
-                        main.post {
-                            dialog.dismiss()
-                            markCacheDirty()
-                            val newId = if (result.id >= 0) result.id else t.id
-                            val updated = t.copy(
-                                id = newId,
-                                name = name,
-                                startF = startPct / 100.0,
-                                startWidthM = startWidthM,
-                                startOffsetM = offsetM,
-                                reverse = swReverse.isChecked,
-                                uuid = result.uuid.ifBlank { t.uuid },
-                                revision = if (result.revision > 0) result.revision else t.revision,
-                                revisionId = result.revisionId.ifBlank { t.revisionId },
-                            )
-                            val idx = tracks.indexOfFirst { it.uuid == t.uuid }
-                            tracks = if (idx >= 0) {
-                                tracks.toMutableList().also { it[idx] = updated }
-                            } else {
-                                tracks.map { if (it.id == t.id) updated else it }
-                            }
-                            trackDetailCache.remove(t.id)
-                            val newDetail = detail.copy(
-                                name = name,
-                                startF = startPct / 100.0,
-                                startWidthM = startWidthM,
-                                startOffsetM = offsetM,
-                                reverse = swReverse.isChecked,
-                            )
-                            trackDetailCache[newId] = newDetail
-                            val oldSat = satelliteCache.remove(t.id)
-                            if (oldSat != null) {
-                                val aligned = satelliteWithOffset(
-                                    updated, newDetail, oldSat, satDx, satDy, satZoom,
-                                )
-                                satelliteCache[newId] = aligned
-                                SatelliteAlignStore.set(
-                                    this, updated.uuid, newId, currentDeviceUid(),
-                                    SatelliteAlign(satDx, satDy, satZoom),
-                                )
-                                if (!offlineMode && newId >= 0) {
-                                    syncTrackSatellite(updated, aligned)
-                                }
-                            }
-                            if (filterTrack == t.id) filterTrack = newId
-                            status("赛道已同步：${name} · 版本 ${updated.revision}（只确认这一条）")
-                            toast("单条赛道已保存，无需全量刷新")
-                            when {
-                                showingLogs -> renderLogs()
-                                showingSessions -> renderSessions()
-                                else -> renderTracks()
-                            }
-                        }
-                    }.onFailure { e ->
-                        main.post {
-                            if (e is TrackConflictException) {
-                                fail("设备 Track 已更新为 v${e.currentVersion}，请重新打开编辑")
-                                toast("设备已被其他操作更新，本次修改未提交")
-                            } else {
-                                fail("保存失败：${e.message}")
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        dialog.show()
+        toast("编辑赛道已停用，请在设备端操作")
     }
 
     private fun satelliteWithOffset(
@@ -2762,13 +2113,12 @@ class RaceActivity : LocalizedActivity() {
         detail: TrackDetail,
         source: TrackSatellite,
     ): TrackSatellite {
-        val uid = discoveredDevice?.uid ?: LocalCache.uid(this) ?: "local"
+        val uid = shareUid().ifBlank { "local" }
         val align = SatelliteAlignStore.get(this, t.uuid, t.id, uid)
         return satelliteWithOffset(t, detail, source, align.dxM, align.dyM, align.zoom)
     }
 
-    private fun currentDeviceUid(): String =
-        discoveredDevice?.uid ?: LocalCache.uid(this) ?: "local"
+    private fun currentDeviceUid(): String = shareUid().ifBlank { "local" }
 
     private fun showTrackPreview(t: RaceTrack, detail: TrackDetail?) {
         if (detail == null) {
@@ -2781,7 +2131,7 @@ class RaceActivity : LocalizedActivity() {
             setPadding(dp(16), dp(8), dp(16), 0)
         }
         box.addView(meta(
-            "卫星图叠加在轨迹上。用方向键微调卫星图，使道路/场地贴合轨迹；保存后会自动同步设备。"
+            "卫星图叠加在轨迹上。用方向键微调本机显示；写入设备已停用，请在设备端调整。"
         ))
         val mapView = TrackMapView(this).apply {
             layoutParams = LinearLayout.LayoutParams(
@@ -2840,13 +2190,13 @@ class RaceActivity : LocalizedActivity() {
             button("放大") { zoom = (zoom + 0.1f).coerceAtMost(4f); refreshOffset() },
             button("重置") { dxM = 0f; dyM = 0f; zoom = 1f; refreshOffset() },
         ))
-        box.addView(meta(String.format(Locale.US, "卫星图覆盖 %.0f m；偏移/缩放会保存并用于设备端。", base.spanM)))
+        box.addView(meta(String.format(Locale.US, "卫星图覆盖 %.0f m；偏移/缩放仅保存用于本机显示。", base.spanM)))
 
         val dialog = AlertDialog.Builder(this)
             .setTitle("赛道卫星预览 / 手动对位")
             .setView(ScrollView(this).apply { addView(box) })
             .setNegativeButton("关闭", null)
-            .setPositiveButton("保存并同步", null)
+            .setPositiveButton("保存本机显示", null)
             .create()
         dialog.setOnShowListener {
             val save = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
@@ -2855,143 +2205,42 @@ class RaceActivity : LocalizedActivity() {
                 SatelliteAlignStore.set(this, t.uuid, t.id, uid, SatelliteAlign(dxM, dyM, zoom))
                 satelliteCache[t.id] = current
                 dialog.dismiss()
-                val connected = !offlineMode && t.id >= 0 &&
-                    (discoveredDevice != null || direct.isConnected)
-                if (connected) {
-                    syncTrackSatellite(t, current)
-                } else {
-                    toast("卫星图偏移已保存，连接设备后会自动同步")
-                    status("卫星图偏移已保存，等待设备连接")
-                }
+                toast("卫星图偏移已保存（仅本机显示）")
+                status("卫星图偏移已保存（仅本机显示）")
             }
         }
         dialog.show()
     }
 
     private fun syncTrackSatellite(t: RaceTrack, satellite: TrackSatellite?) {
-        if (satellite == null) {
-            toast("没有可同步的卫星图")
-            return
-        }
-        if (t.id < 0) {
-            toast("本地赛道没有设备槽位，请先恢复到设备")
-            return
-        }
-        enqueueSatelliteJobs(
-            listOf(SatelliteJob(t, satellite, discoveredDevice?.baseUrl ?: base(), true)),
-            manual = true,
-        )
+        toast("同步卫星图到设备已停用，请在设备端操作")
     }
 
     private fun confirmDeleteTrack(t: RaceTrack) {
-        confirm("删除赛道", "删除「${t.name}」？赛道几何会被清空，已保存场次不会删除。") {
-            val gen = ++generation
-            val b = base()
-            showBusy("正在删除赛道", "正在从设备删除「${t.name}」…")
-            worker.execute {
-                runCatching {
-                    RaceApi.transferBusy(b, true)
-                    try { RaceApi.deleteTrack(b, t.id) } finally { RaceApi.transferBusy(b, false) }
-                }
-                    .onSuccess {
-                        main.post {
-                            if (gen != generation) return@post
-                            hideBusy()
-                            tracks = tracks.filterNot { it.id == t.id }
-                            trackDetailCache.remove(t.id)
-                            satelliteCache.remove(t.id)
-                            localDb.markTrackDeleted(t.uuid)
-                            if (filterTrack == t.id) filterTrack = null
-                            markCacheDirty()
-                            toast("已删除赛道")
-                            when {
-                                showingLogs -> renderLogs()
-                                showingSessions -> renderSessions()
-                                else -> renderTracks()
-                            }
-                        }
-                    }
-                    .onFailure { e ->
-                        main.post {
-                            if (gen != generation) return@post
-                            hideBusy()
-                            fail("删除失败：${e.message}")
-                        }
-                    }
-            }
-        }
+        toast("删除赛道已停用，请在设备端操作")
     }
 
     private fun deleteTrackLogs(trackSlot: Int, list: List<RaceSession>) {
-        if (list.isEmpty()) {
-            toast("没有可删除的记录")
-            return
-        }
-        confirm("清空该赛道 Race Log", "删除 ${list.size} 条记录？此操作不可恢复。") {
-            val b = base()
-            worker.execute {
-                val failed = ArrayList<String>()
-                RaceApi.transferBusy(b, true)
-                for (s in list) {
-                    runCatching { RaceApi.deleteSession(b, s.slot) }
-                        .onFailure { failed += "${s.id}: ${it.message}" }
-                }
-                RaceApi.transferBusy(b, false)
-                main.post {
-                    val slots = list.map { it.slot }.toSet()
-                    for (s in list) localDb.markSessionDeleted(s.uuid)
-                    sessions = sessions.filterNot { it.slot in slots }
-                    for (slot in slots) {
-                        traceCache.remove(slot)
-                        sessionLapCache.remove(slot)
-                    }
-                    markCacheDirty()
-                    if (failed.isEmpty()) {
-                        status("已删除 ${list.size} 条 Race Log（仅同步删除动作）")
-                        toast("已清空 ${list.size} 条 Race Log")
-                    } else {
-                        fail("部分删除失败：${failed.first()}")
-                    }
-                    if (showingLogs) renderLogs() else renderSessions()
-                }
-            }
-        }
+        toast("清空 Race Log 已停用，请在设备端操作")
     }
 
     private fun confirmDeleteSession(s: RaceSession) {
-        confirm("删除 Race Log", "从设备删除这条 Race Log？只同步删除动作，不修改原始数据。") {
-            val b = base()
-            worker.execute {
-                runCatching {
-                    RaceApi.transferBusy(b, true)
-                    try { RaceApi.deleteSession(b, s.slot) } finally { RaceApi.transferBusy(b, false) }
-                }
-                    .onSuccess {
-                        main.post {
-                            localDb.markSessionDeleted(s.uuid)
-                            sessions = sessions.filterNot { it.slot == s.slot }
-                            traceCache.remove(s.slot)
-                            sessionLapCache.remove(s.slot)
-                            markCacheDirty()
-                            status("Race Log 已删除：${s.trackName}（仅同步删除动作）")
-                            toast("已删除 Race Log")
-                            if (showingLogs) renderLogs() else renderSessions()
-                        }
-                    }
-                    .onFailure { e -> main.post { fail("删除失败：${e.message}") } }
-            }
-        }
+        toast("删除 Race Log 已停用，请在设备端操作")
     }
 
     private fun exportSession(s: RaceSession) {
-        status("正在下载 CSV…")
-        val b = base()
+        val csv = sessionCsvCache[s.slot].orEmpty()
+        if (csv.isBlank()) {
+            fail("该场次没有可导出的 CSV")
+            return
+        }
+        status("正在生成 CSV…")
         worker.execute {
             runCatching {
-                val bytes = RaceApi.sessionCsv(b, s.slot)
                 val dir = File(cacheDir, "race_exports").apply { mkdirs() }
-                val file = File(dir, "racebrick-session-${s.id}.csv")
-                file.writeBytes(bytes)
+                val name = s.uuid.ifBlank { "session-${s.id}" }
+                val file = File(dir, "racebrick-session-$name.csv")
+                file.writeText(csv, Charsets.UTF_8)
                 file
             }.onSuccess { file ->
                 main.post {
@@ -3148,35 +2397,46 @@ class RaceActivity : LocalizedActivity() {
     }
 
     private fun offlineModeUi() {
-        findViewById<Button>(R.id.btnRaceDirect).visibility = View.GONE
         findViewById<Button>(R.id.btnRaceLoad).visibility = View.GONE
         findViewById<Button>(R.id.btnRaceCloud).visibility = View.GONE
-        findViewById<Button>(R.id.btnRaceSat).visibility = View.GONE
-        etUrl.visibility = View.GONE
         pbLoad.visibility = View.GONE
     }
 
     private fun loadCachedSnapshot() {
         val snap = LocalCache.loadSnapshot(this)
+        trackDetailCache.clear()
+        traceCache.clear()
+        sessionLapCache.clear()
+        logTraceCache.clear()
+        sessionCsvCache.clear()
+        satelliteCache.clear()
         if (snap == null) {
-            status("没有本地缓存；联网完成一次云端同步后即可离线查看")
+            tracks = emptyList()
+            sessions = emptyList()
+            logs = emptyList()
+            perfRecords = emptyList()
             renderTracks()
+            status("没有本地云端缓存；请登录并绑定设备 UID 后刷新云端数据")
             return
         }
         tracks = parseCacheTracks(snap)
         sessions = parseCacheSessions(snap)
         logs = parseCacheLogs(snap)
-        sessionLapCache.clear()
+        perfRecords = emptyList()
         val sIn = snap.optJSONArray("sessions") ?: JSONArray()
         for (i in 0 until sIn.length()) {
-            val o = sIn.getJSONObject(i)
-            val slot = o.optInt("local_slot", -1)
-            val summary = o.optJSONObject("summary") ?: continue
-            val la = summary.optJSONArray("laps") ?: continue
+            val o = sIn.optJSONObject(i) ?: continue
+            val payload = o.optJSONObject("payload")
+            val slot = o.optInt("local_slot", payload?.optInt("slot", -1) ?: -1)
+            if (slot < 0) continue
+            val csv = o.optString("csv", "")
+            if (csv.isNotBlank()) sessionCsvCache[slot] = csv
             val laps = ArrayList<LapDetail>()
             val traces = LinkedHashMap<Int, TraceData>()
-            for (j in 0 until la.length()) {
-                val l = la.getJSONObject(j)
+            val summary = o.optJSONObject("summary")
+            val la = summary?.optJSONArray("laps")
+            if (la != null) for (j in 0 until la.length()) {
+                val l = la.optJSONObject(j) ?: continue
                 val lap = l.optInt("lap")
                 laps += LapDetail(
                     lap = lap, time = l.optDouble("time", 0.0),
@@ -3197,12 +2457,37 @@ class RaceActivity : LocalizedActivity() {
                 }
                 if (pts.size >= 2) traces[lap] = TraceData(pts, sp, tm)
             }
-            if (slot >= 0) sessionLapCache[slot] = laps
+            if (traces.isEmpty() && csv.isNotBlank()) {
+                val parsed = parseCsvTraces(csv)
+                if (parsed.isNotEmpty()) traces.putAll(parsed)
+            }
+            if (laps.isEmpty()) {
+                val s = sessions.firstOrNull { it.slot == slot }
+                if (s != null) {
+                    for ((idx, t) in s.lapTimes.withIndex()) {
+                        laps += LapDetail(idx + 1, t, 0, 0.0, 0.0, 0.0, false)
+                    }
+                }
+            }
+            if (laps.isNotEmpty()) sessionLapCache[slot] = laps
             if (traces.isNotEmpty()) traceCache[slot] = traces
         }
-        renderTracks()
-        val name = LocalCache.uid(this) ?: "本地"
-        status("离线缓存 · $name · ${tracks.size} 赛道 / ${sessions.size} Race Log（只读）")
+        localMode = false
+        val gen = ++generation
+        when {
+            showingLogs -> renderLogs()
+            showingSessions -> renderSessions()
+            showingPerfRecords -> renderPerfRecords()
+            else -> renderTracks()
+        }
+        val uid = LocalCache.uid(this) ?: "未绑定"
+        val version = LocalCache.dataVersion(this)
+        val saved = LocalCache.savedAt(this)
+        status(
+            "${if (offlineMode) "离线缓存" else "云端数据（只读）"} · $uid · 版本 $version · 刷新 ${fmtCloudTime(saved)}" +
+                " · ${tracks.size} 赛道 / ${sessions.size} Race Log"
+        )
+        if (!offlineMode) loadSatellites(gen, tracks, trackDetailCache, false, null)
     }
 
     private fun parseCacheTracks(snap: JSONObject): List<RaceTrack> {
@@ -3211,40 +2496,24 @@ class RaceActivity : LocalizedActivity() {
         for (i in 0 until arr.length()) {
             val o = arr.optJSONObject(i) ?: continue
             val p = o.optJSONObject("payload") ?: JSONObject()
-            val id = o.optInt("local_id", -1)
-            val nscale = p.optDouble("nscale", 0.0)
+            val id = o.optInt("local_id", p.optInt("id", -1))
+            val points = localPoints(p)
+            val detail = localDetail(p, points)
+            if (detail != null) trackDetailCache[id] = detail
             out += RaceTrack(
                 id = id,
-                name = p.optString("name", ""),
-                geo = p.optBoolean("geo", false),
-                lengthM = p.optDouble("length_m", 0.0),
+                name = p.optString("name", o.optString("name", "")),
+                geo = p.optBoolean("geo", detail?.geoRef != null),
+                lengthM = p.optDouble("length_m", detail?.lengthM ?: 0.0),
                 sections = p.optJSONArray("sections")?.length() ?: 0,
                 widthM = p.optDouble("width", 5.0),
                 startWidthM = p.optDouble("start_width", p.optDouble("width", 5.0)),
                 startF = p.optDouble("start_f", 0.0),
                 startOffsetM = p.optDouble("start_offset", 0.0),
                 reverse = p.optBoolean("reverse", false),
-            )
-            val pts = ArrayList<android.graphics.PointF>()
-            val pa = p.optJSONArray("points")
-            if (pa != null) for (j in 0 until pa.length()) {
-                val q = pa.optJSONArray(j) ?: continue
-                if (q.length() >= 2) pts += android.graphics.PointF(q.optDouble(0).toFloat(), q.optDouble(1).toFloat())
-            }
-            val geoRef = if (p.optBoolean("geo", false) && nscale > 1e-9) TrackGeoRef(
-                p.optDouble("glat0", 0.0), p.optDouble("glon0", 0.0), nscale,
-                p.optDouble("nox", 0.0), p.optDouble("noy", 0.0),
-            ) else null
-            val sections = ArrayList<Double>()
-            p.optJSONArray("sections")?.let { a -> for (j in 0 until a.length()) sections += a.optDouble(j, 0.0) }
-            trackDetailCache[id] = TrackDetail(
-                name = p.optString("name", ""), lengthM = p.optDouble("length_m", 0.0),
-                widthM = p.optDouble("width", 5.0),
-                startWidthM = p.optDouble("start_width", p.optDouble("width", 5.0)),
-                startF = p.optDouble("start_f", 0.0), startOffsetM = p.optDouble("start_offset", 0.0),
-                reverse = p.optBoolean("reverse", false),
-                points = listOf(TrackMapView.Layer(pts, 0xFF66E0D2.toInt())),
-                geoRef = geoRef, sections = sections,
+                uuid = o.optString("track_uuid", "").ifBlank { p.optString("uuid", "") },
+                revision = o.optInt("version", p.optInt("version", 1)),
+                revisionId = o.optString("revision_id", "").ifBlank { p.optString("revision_id", "") },
             )
         }
         return out
@@ -3258,14 +2527,27 @@ class RaceActivity : LocalizedActivity() {
             val p = o.optJSONObject("payload") ?: JSONObject()
             val times = ArrayList<Double>()
             p.optJSONArray("lap_times")?.let { a -> for (j in 0 until a.length()) times += a.optDouble(j, 0.0) }
+            val lapIds = ArrayList<String>()
+            p.optJSONArray("lap_ids")?.let { a -> for (j in 0 until a.length()) lapIds += a.optString(j, "") }
             out += RaceSession(
-                slot = o.optInt("local_slot", -1), id = p.optLong("id", 0L),
+                slot = o.optInt("local_slot", p.optInt("slot", -1)),
+                id = p.optLong("id", 0L),
                 trackSlot = p.optInt("track", o.optInt("track_local_id", -1)),
                 trackName = p.optString("track_name", o.optString("track_name", "")),
                 startEpoch = p.optLong("start", o.optLong("start_epoch", 0L)),
-                durationMs = p.optLong("duration_ms", 0L),
-                samples = p.optLong("samples", 0L), laps = p.optInt("laps", 0),
-                deletedLapMask = p.optInt("deleted_laps", 0), lapTimes = times,
+                durationMs = p.optLong("duration_ms", o.optLong("duration_ms", 0L)),
+                samples = p.optLong("samples", 0L),
+                laps = p.optInt("laps", o.optInt("laps", times.size)),
+                deletedLapMask = p.optInt("deleted_laps", 0),
+                lapTimes = times,
+                uuid = p.optString("session_uuid", o.optString("session_uuid", "")),
+                trackUuid = p.optString("track_uuid", o.optString("track_uuid", "")),
+                trackRevisionId = p.optString("track_revision_id", o.optString("track_revision_id", "")),
+                trackVersion = p.optInt("track_version", o.optInt("track_version", 0)),
+                endEpoch = p.optLong("end", o.optLong("end_epoch", 0L)),
+                sampleSize = p.optInt("sample_size", o.optInt("sample_size", 16)),
+                lapIds = lapIds,
+                contentHash = p.optString("content_hash", o.optString("content_hash", "")),
             )
         }
         return out
@@ -3279,21 +2561,30 @@ class RaceActivity : LocalizedActivity() {
             val p = o.optJSONObject("payload") ?: JSONObject()
             val times = ArrayList<Double>()
             p.optJSONArray("lap_times")?.let { a -> for (j in 0 until a.length()) times += a.optDouble(j, 0.0) }
-            val idx = o.optInt("local_index", -1)
+            val idx = o.optInt("local_index", p.optInt("index", -1))
             out += RaceLogEntry(
                 index = idx, trackName = p.optString("track_name", o.optString("track_name", "")),
                 date = p.optString("date", ""), mode = p.optInt("mode", 0),
-                durationS = p.optDouble("duration", 0.0), laps = p.optInt("laps", 0),
+                durationS = p.optDouble("duration", 0.0), laps = p.optInt("laps", o.optInt("laps", 0)),
                 bestS = p.optDouble("best", 0.0), bestIndex = p.optInt("best_index", 0),
                 hasBest = p.optInt("has_best", 0) != 0, vehicle = p.optInt("vehicle", 0),
                 lapTimes = times,
             )
             val trace = ArrayList<android.graphics.PointF>()
             p.optJSONArray("trace")?.let { a ->
-                var j = 0
-                while (j + 1 < a.length()) {
-                    trace += android.graphics.PointF(a.optDouble(j).toFloat(), a.optDouble(j + 1).toFloat())
-                    j += 2
+                if (a.length() > 0 && a.opt(0) is JSONArray) {
+                    for (j in 0 until a.length()) {
+                        val q = a.optJSONArray(j) ?: continue
+                        if (q.length() >= 2) trace += android.graphics.PointF(
+                            q.optDouble(0).toFloat(), q.optDouble(1).toFloat(),
+                        )
+                    }
+                } else {
+                    var j = 0
+                    while (j + 1 < a.length()) {
+                        trace += android.graphics.PointF(a.optDouble(j).toFloat(), a.optDouble(j + 1).toFloat())
+                        j += 2
+                    }
                 }
             }
             if (idx >= 0) logTraceCache[idx] = trace
@@ -3301,402 +2592,8 @@ class RaceActivity : LocalizedActivity() {
         return out
     }
 
-    private fun checkHotspot() {
-        if (!hotspotWatching || hotspotChecking || direct.isConnected || isFinishing) return
-        hotspotChecking = true
-        val saved = RaceApi.baseUrl(this)
-        cloudWorker.execute {
-            val found = HotspotDiscovery.find(saved, 3200)
-            main.post {
-                hotspotChecking = false
-                if (isFinishing || !hotspotWatching) return@post
-                if (found == null) {
-                    hotspotMisses++
-                    if (hotspotMisses >= 3) {
-                        discoveredDevice = null
-                        lastPromptedUid = null
-                        lastPromptedIp = null
-                    }
-                    return@post
-                }
-                hotspotMisses = 0
-                val changed = discoveredDevice?.uid != found.uid || discoveredDevice?.ip != found.ip
-                discoveredDevice = found
-                RaceApi.saveBaseUrl(this, found.baseUrl)
-                etUrl.setText(found.baseUrl)
-                if (changed) {
-                    status("发现 RaceBrick ${found.uid} · ${found.ip}")
-                    if (!cloudSyncRunning && tracks.isEmpty() && !isDestroyed &&
-                        autoSyncUid != found.uid) loadAll()
-                }
-                if (tracks.isNotEmpty() && satelliteCache.isNotEmpty() && !offlineMode) {
-                    autoUploadSatellites()
-                }
-                autoSyncUid = null
-                forceLocalSync = false
-            }
-        }
-    }
-
-    private fun maybePromptCloud(device: DiscoveredDevice) {
-        if (lastPromptedUid == device.uid && lastPromptedIp == device.ip) return
-        lastPromptedUid = device.uid
-        lastPromptedIp = device.ip
-        val token = CloudStore.token(this)
-        if (token == null) {
-            val d = AlertDialog.Builder(this)
-                .setTitle("发现 RaceBrick")
-                .setMessage("设备已连上手机热点。登录云端账号后，可在本机与设备之间同步 Track 和 Race Log。")
-                .setPositiveButton("登录云端") { _, _ -> showCloudAccount() }
-                .setNegativeButton("稍后", null)
-                .create()
-            d.show()
-            Lang.localizeDialog(d)
-            return
-        }
-        val at = CloudStore.lastSyncAt(this, device.uid)
-        val bytes = CloudStore.lastSyncBytes(this, device.uid)
-        val whenText = if (at > 0) fmtCloudTime(at) else "尚未同步"
-        val message = "设备：${device.uid}\n上次同步：$whenText\n上次大小：${fmtCloudBytes(bytes)}\n\n云端保留最近 5 次完整同步记录。现在同步 Track / Race Log？"
-        val d = AlertDialog.Builder(this)
-            .setTitle("与 RaceBrick 同步 Race 信息？")
-            .setMessage(message)
-            .setPositiveButton("同步") { _, _ -> syncCloud(device) }
-            .setNeutralButton("云端账户") { _, _ -> showCloudAccount() }
-            .setNegativeButton("稍后", null)
-            .create()
-        d.show()
-        Lang.localizeDialog(d)
-    }
-
     private fun showCloudAccount() {
-        if (CloudStore.token(this) == null) {
-            startActivityForResult(Intent(this, CloudLoginActivity::class.java), REQUEST_CLOUD_LOGIN)
-        } else {
-            showCloudStatus()
-        }
-    }
-
-    private fun showCloudLogin() {
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(8), dp(20), 0)
-        }
-        val etUser = EditText(this).apply {
-            hint = "RaceBrick Cloud 用户名"
-            setSingleLine(true)
-            setText(CloudStore.username(this@RaceActivity))
-        }
-        val etPass = EditText(this).apply {
-            hint = "密码"
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            setSingleLine(true)
-        }
-        box.addView(etUser)
-        box.addView(etPass)
-        box.addView(TextView(this).apply {
-            text = "登录后可把设备数据传到云端，并在网页端查看和修改。"
-            setTextColor(0xFF6D817D.toInt())
-            textSize = 11f
-            setPadding(0, dp(8), 0, 0)
-        })
-        val d = AlertDialog.Builder(this)
-            .setTitle("云端账户")
-            .setView(box)
-            .setPositiveButton("登录", null)
-            .setNeutralButton("注册", null)
-            .setNegativeButton("取消", null)
-            .create()
-        d.setOnShowListener {
-            d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                cloudAuth(false, etUser.text.toString().trim(), etPass.text.toString(), d)
-            }
-            d.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
-                cloudAuth(true, etUser.text.toString().trim(), etPass.text.toString(), d)
-            }
-        }
-        d.show()
-        Lang.localizeDialog(d)
-    }
-
-    private fun cloudAuth(register: Boolean, username: String, password: String, dialog: AlertDialog) {
-        if (username.isEmpty() || password.isEmpty()) {
-            toast("请输入用户名和密码")
-            return
-        }
-        status(if (register) "正在注册云端账户…" else "正在登录云端…")
-        cloudWorker.execute {
-            runCatching {
-                if (register) cloudApi.register(username, password)
-                else cloudApi.login(username, password)
-            }.onSuccess { account ->
-                main.post {
-                    CloudStore.save(this, account.token, account.username)
-                    toast(if (register) "账户已创建" else "云端登录成功")
-                    dialog.dismiss()
-                    discoveredDevice?.let { device ->
-                        if (!cloudSyncRunning) {
-                            syncCloud(device, forceLocalSync)
-                        }
-                    } ?: status("云端已登录；等待设备连接手机热点")
-                }
-            }.onFailure { e ->
-                main.post { fail("云端登录失败：${e.message}") }
-            }
-        }
-    }
-
-    private fun showCloudStatus() {
-        val token = CloudStore.token(this) ?: return
-        val user = CloudStore.username(this)
-        val device = discoveredDevice
-        val at = device?.let { CloudStore.lastSyncAt(this, it.uid) } ?: 0L
-        val bytes = device?.let { CloudStore.lastSyncBytes(this, it.uid) } ?: 0L
-        val msg = "账户：$user\n设备：${device?.uid ?: "未发现设备"}\n上次同步：${if (at > 0) fmtCloudTime(at) else "尚未同步"}\n上次大小：${fmtCloudBytes(bytes)}"
-        val d = AlertDialog.Builder(this)
-            .setTitle("RaceBrick Cloud")
-            .setMessage(msg)
-            .setPositiveButton("立即同步", null)
-            .setNeutralButton("5次记录", null)
-            .setNegativeButton("退出登录", null)
-            .create()
-        d.setOnShowListener {
-            d.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = device != null
-            d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                device?.let { syncCloud(it); d.dismiss() }
-            }
-            d.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
-                device?.let { showCloudHistory(it.uid) }
-            }
-            d.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener {
-                CloudStore.clear(this)
-                toast("已退出云端账户")
-                d.dismiss()
-            }
-        }
-        d.show()
-        Lang.localizeDialog(d)
-    }
-
-    private fun showCloudHistory(uid: String) {
-        val token = CloudStore.token(this) ?: return
-        status("正在读取云端同步记录…")
-        cloudWorker.execute {
-            runCatching { cloudApi.history(uid, token) }
-                .onSuccess { history ->
-                    main.post {
-                        val lines = ArrayList<String>()
-                        for (i in 0 until history.length()) {
-                            val h = history.getJSONObject(i)
-                            lines += "${fmtCloudTime(h.optLong("created_at", 0L))}  ${fmtCloudBytes(h.optLong("upload_bytes", 0L))}\n" +
-                                "${h.optInt("track_count", 0)} tracks · ${h.optInt("session_count", 0)} sessions · ${h.optInt("log_count", 0)} logs"
-                        }
-                        val text = if (lines.isEmpty()) "云端还没有同步记录。" else lines.joinToString("\n\n")
-                        val d = AlertDialog.Builder(this)
-                            .setTitle("最近 5 次云端记录")
-                            .setMessage(text)
-                            .setPositiveButton("关闭", null)
-                            .create()
-                        d.show()
-                        Lang.localizeDialog(d)
-                    }
-                }
-                .onFailure { e -> main.post { fail("读取云端记录失败：${e.message}") } }
-        }
-    }
-
-    private fun syncCloud(device: DiscoveredDevice, forceLocal: Boolean = false) {
-        if (cloudSyncRunning) return
-        val token = CloudStore.token(this)
-        if (token == null) {
-            showCloudAccount()
-            return
-        }
-        cloudSyncRunning = true
-        discoveredDevice = device
-        RaceApi.saveBaseUrl(this, device.baseUrl)
-        etUrl.setText(device.baseUrl)
-        showBusy("正在与云端同步", "正在检查云端版本…", progress = true)
-        status("正在与云端同步 ${device.uid}…")
-        cloudWorker.execute {
-            runCatching {
-                CloudSyncManager.sync(this, device.baseUrl, device.uid, token,
-                    pullCloud = !forceLocal) { msg, pct ->
-                    main.post {
-                        if (!isFinishing) {
-                            updateBusy(pct, msg)
-                            status(msg)
-                        }
-                    }
-                }
-            }.onSuccess { r ->
-                main.post {
-                    cloudSyncRunning = false
-                    if (isFinishing) return@post
-                    hideBusy()
-                    status("云端同步完成：${r.tracks} 赛道 / ${r.logs} Race Log / ${r.sessions} Session，上传 ${fmtCloudBytes(r.uploadBytes.toLong())}")
-                    toast("云端同步完成")
-                    loadAll()
-                }
-            }.onFailure { e ->
-                main.post {
-                    cloudSyncRunning = false
-                    if (isFinishing) return@post
-                    hideBusy()
-                    fail("云端同步失败：${e.message}")
-                }
-            }
-        }
-    }
-
-    private fun autoUploadSatellites() {
-        uploadAllSatellites(manual = false)
-    }
-
-    private fun forcePushAllSatellites() {
-        if (offlineMode) {
-            toast("离线模式不能推送卫星图")
-            return
-        }
-        if (tracks.isEmpty()) {
-            toast("没有赛道")
-            return
-        }
-        val ready = tracks.count { it.id >= 0 && satelliteCache[it.id] != null }
-        val geo = tracks.count { it.id >= 0 && it.geo }
-        if (geo > 0 && ready < geo) {
-            toast("卫星图尚未全部加载完成，请等数据加载完成后再试")
-            return
-        }
-        val count = tracks.count { it.id >= 0 && satelliteCache[it.id] != null }
-        if (count == 0) {
-            toast("当前没有可推送的卫星图")
-            return
-        }
-        confirm("强制推送全部卫星图", "清空设备旧卫星图，并重新推送 $count 张卫星图？") {
-            val b = discoveredDevice?.baseUrl ?: base()
-            status("正在清空设备旧卫星图…")
-            worker.execute {
-                runCatching { RaceApi.clearTrackImages(b) }
-                    .onSuccess {
-                        main.post {
-                            toast("设备卫星图已清空，开始全量推送")
-                            uploadAllSatellites(manual = true, force = true)
-                        }
-                    }
-                    .onFailure { e ->
-                        main.post { fail("清空设备卫星图失败：${e.message}") }
-                    }
-            }
-        }
-    }
-
-    private fun uploadAllSatellites(manual: Boolean, force: Boolean = false) {
-        // Automatic retries must not pile duplicate jobs behind a running
-        // manual/automatic batch. Manual requests are allowed to queue.
-        if (!manual && satelliteUploadRunning) return
-        val jobs = ArrayList<SatelliteJob>()
-        val uid = discoveredDevice?.uid ?: LocalCache.uid(this) ?: "manual"
-        val b = discoveredDevice?.baseUrl ?: base()
-        for (t in tracks) {
-            if (t.id < 0) continue
-            val sat = satelliteCache[t.id] ?: continue
-            if (force || manual || SatelliteUploadCache.needsUpload(this, uid, t.id, sat)) {
-                jobs += SatelliteJob(t, sat, b, manual || force)
-            }
-        }
-        if (jobs.isEmpty()) {
-            if (manual) toast("卫星图都已是最新")
-            return
-        }
-        if (manual && discoveredDevice == null && RaceApi.baseUrl(this).isBlank()) {
-            toast("请先连接设备热点")
-            return
-        }
-        enqueueSatelliteJobs(jobs, manual || force)
-    }
-
-    /** All uploads share one queue/worker: automatic and manual sync cannot
-     *  interleave flash writes or send competing transfer-begin/end requests. */
-    private fun enqueueSatelliteJobs(jobs: List<SatelliteJob>, manual: Boolean) {
-        if (jobs.isEmpty()) return
-        synchronized(satelliteUploadQueue) { satelliteUploadQueue.addAll(jobs) }
-        if (satelliteUploadRunning) {
-            if (manual) {
-                status("卫星图同步任务已加入队列…")
-                toast("正在同步，任务已排队")
-            }
-            return
-        }
-        satelliteUploadRunning = true
-        if (manual) status("正在上传 ${jobs.size} 张卫星图…")
-        satelliteUploadWorker.execute { runSatelliteUploadQueue() }
-    }
-
-    private fun runSatelliteUploadQueue() {
-        var done = 0
-        var failed = 0
-        var anyManual = false
-        var activeBase: String? = null
-        try {
-            while (true) {
-                val job = synchronized(satelliteUploadQueue) {
-                    satelliteUploadQueue.pollFirst()
-                } ?: break
-                anyManual = anyManual || job.manual
-                if (job.base.isBlank()) {
-                    failed++
-                    continue
-                }
-                if (activeBase != job.base) {
-                    if (activeBase != null) runCatching { RaceApi.transferBusy(activeBase!!, false) }
-                    runCatching { RaceApi.transferBusy(job.base, true) }
-                    activeBase = job.base
-                }
-                if (job.manual) {
-                    main.post { status("正在同步卫星图：${job.track.name}…") }
-                }
-                runCatching {
-                    RaceApi.uploadTrackImage(
-                        job.base, job.track.id, job.satellite.pal16,
-                        job.satellite.bounds.left, job.satellite.bounds.top,
-                        job.satellite.bounds.right, job.satellite.bounds.bottom,
-                    )
-                }.onSuccess {
-                    val uid = discoveredDevice?.uid ?: LocalCache.uid(this) ?: "manual"
-                    SatelliteUploadCache.markUploaded(this, uid, job.track.id, job.satellite)
-                    done++
-                }.onFailure {
-                    failed++
-                }
-                if (job.manual) {
-                    main.post { status("卫星图同步：成功 $done，失败 $failed") }
-                }
-            }
-        } finally {
-            activeBase?.let { runCatching { RaceApi.transferBusy(it, false) } }
-            main.post {
-                satelliteUploadRunning = false
-                val pending = synchronized(satelliteUploadQueue) { satelliteUploadQueue.isNotEmpty() }
-                if (pending) {
-                    satelliteUploadRunning = true
-                    satelliteUploadWorker.execute { runSatelliteUploadQueue() }
-                }
-                if (anyManual) {
-                    if (failed == 0) {
-                        toast("卫星图已全部同步到设备")
-                        status("卫星图同步完成：$done 张")
-                    } else {
-                        fail("卫星图同步：成功 $done，失败 $failed")
-                    }
-                }
-            }
-        }
-    }
-
-    private fun markCacheDirty() {
-        val uid = discoveredDevice?.uid ?: LocalCache.uid(this) ?: return
-        LocalCache.markDirty(this, uid)
+        startActivityForResult(Intent(this, CloudLoginActivity::class.java), REQUEST_CLOUD_LOGIN)
     }
 
     private fun fmtCloudTime(epoch: Long): String {
@@ -3737,13 +2634,8 @@ class RaceActivity : LocalizedActivity() {
     override fun onDestroy() {
         generation++
         hideBusy()
-        direct.disconnect()
-        hotspotHandler.removeCallbacks(hotspotTick)
-        fontSyncHandler.removeCallbacks(fontSyncTick)
-        fontWorker.shutdownNow()
         worker.shutdownNow()
         satelliteWorker.shutdownNow()
-        satelliteUploadWorker.shutdownNow()
         cloudWorker.shutdownNow()
         super.onDestroy()
     }

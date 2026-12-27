@@ -36,6 +36,7 @@ static const char *TAG = "ml307c";
 #define UART_TX_BUF    4096
 #define ML307_HOST     "racebrick.tfworks.cn"
 #define ML307_TASK_STACK 16384
+#define ML307_BAUD_TARGET 921600
 #define SPEED_BODY_CAP (128 * 1024)
 
 static const int PROBE_BAUDS[] = {
@@ -49,6 +50,7 @@ typedef struct {
     int type;
     const char *method;
     const char *path;
+    const char *extra_headers;
     const char *body;
     int body_len;
     char *out;
@@ -457,6 +459,28 @@ static const char *ci_find(const char *hay, const char *needle) {
     return NULL;
 }
 
+static int ssl_write_paced(mbedtls_ssl_context *ssl, const unsigned char *p, int n,
+                           int64_t deadline_us, int chunk, int gap_ms) {
+    int off = 0;
+    while (off < n) {
+        if (s_stop_req) return -1;
+        int want = n - off;
+        if (want > chunk) want = chunk;
+        int r = mbedtls_ssl_write(ssl, p + off, (size_t)want);
+        if (r > 0) {
+            off += r;
+            if (gap_ms > 0) vTaskDelay(pdMS_TO_TICKS(gap_ms));
+            continue;
+        }
+        if (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE) {
+            if (now_us() >= deadline_us) return -1;
+            continue;
+        }
+        return -1;
+    }
+    return 0;
+}
+
 static int ssl_write_all(mbedtls_ssl_context *ssl, const unsigned char *p, int n,
                          int64_t deadline_us) {
     int off = 0;
@@ -554,6 +578,7 @@ static int http_read_response(mbedtls_ssl_context *ssl,
 }
 
 static int http_perform(const char *method, const char *path,
+                        const char *extra_headers,
                         const char *body, int body_len,
                         char *out, int out_cap, int *status_code,
                         int *out_total, int timeout_ms,
@@ -568,32 +593,49 @@ static int http_perform(const char *method, const char *path,
     int64_t deadline = t0 + (int64_t)timeout_ms * 1000;
     if (!tls_ensure(deadline)) return -1;
 
-    char hdr[384];
+    char hdr[640];
     int hn;
+    const char *xh = extra_headers ? extra_headers : "";
     if (body && body_len > 0) {
         hn = snprintf(hdr, sizeof hdr,
             "%s %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: RaceBrick/1.0\r\n"
-            "Accept: */*\r\nContent-Type: application/json\r\n"
+            "Accept: */*\r\n%sContent-Type: application/json\r\n"
             "Content-Length: %d\r\nConnection: keep-alive\r\n\r\n",
-            method, path, ML307_HOST, body_len);
+            method, path, ML307_HOST, xh, body_len);
     } else {
         hn = snprintf(hdr, sizeof hdr,
             "%s %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: RaceBrick/1.0\r\n"
-            "Accept: */*\r\nConnection: keep-alive\r\n\r\n",
-            method, path, ML307_HOST);
+            "Accept: */*\r\n%sConnection: keep-alive\r\n\r\n",
+            method, path, ML307_HOST, xh);
     }
     if (hn <= 0 || hn >= (int)sizeof hdr) return -1;
 
+    int64_t tw0 = now_us();
     if (ssl_write_all(&s_ssl, (const unsigned char *)hdr, hn, deadline) != 0) {
         mark_tls_failure("write header", 0);
         return -1;
     }
+    int64_t tw1 = now_us();
     if (body && body_len > 0) {
-        if (ssl_write_all(&s_ssl, (const unsigned char *)body, body_len, deadline) != 0) {
+        int wrc;
+        if (body_len > 8192) {
+            /* Pace large 4G uploads (~20 KiB/s): faster bursts overflow the
+             * ML307C DTU socket TX queue (queue_size=5, msg_size=4096) and the
+             * server then waits for missing bytes. */
+            wrc = ssl_write_paced(&s_ssl, (const unsigned char *)body, body_len,
+                                  deadline, 1024, 50);
+        } else {
+            wrc = ssl_write_all(&s_ssl, (const unsigned char *)body, body_len, deadline);
+        }
+        if (wrc != 0) {
             mark_tls_failure("write body", 0);
             return -1;
         }
     }
+    int64_t tw2 = now_us();
+    if (body_len > 2048)
+        ESP_LOGI(TAG, "4g post body=%d hdr=%lldms body_write=%lldms", body_len,
+                 (long long)((tw1 - tw0) / 1000), (long long)((tw2 - tw1) / 1000));
 
     int status = 0, total = 0;
     int64_t t_first = 0;
@@ -685,25 +727,30 @@ static bool connect_full(void) {
         ESP_LOGI(TAG, "cfg APN already CMIOT");
     }
 
-    n = at_cmd("AT+UARTQUE=1,8,4096,10", buf, sizeof buf, 1600);
+    /* 100 ms packet-close interval: longer than the 10 ms default so upload
+     * bodies are grouped into full 4 KiB DTU packets instead of tiny ones
+     * that overflow the 5-entry socket TX queue. */
+    n = at_cmd("AT+UARTQUE=1,8,4096,100", buf, sizeof buf, 1600);
     at_summary(buf, sum, sizeof sum);
     ESP_LOGI(TAG, "cfg UARTQUE %s", n > 0 ? sum : "(no reply)");
 
     run_dtu_config();
 
     int pending_baud = 0;
-    if (s_baud != 921600) {
-        n = at_cmd("AT+UART=1,921600,8,0,1", buf, sizeof buf, 1500);
+    if (s_baud != ML307_BAUD_TARGET) {
+        char bc[48];
+        snprintf(bc, sizeof bc, "AT+UART=1,%d,8,0,1", ML307_BAUD_TARGET);
+        n = at_cmd(bc, buf, sizeof buf, 1500);
         if (n > 0 && at_has_ok(buf)) {
             int old = s_baud;
-            if (set_baud(921600)) {
+            if (set_baud(ML307_BAUD_TARGET)) {
                 int m = at_cmd("AT", buf, sizeof buf, 700);
                 if (m > 0 && at_has_ok(buf)) {
-                    ESP_LOGI(TAG, "baud -> 921600 (applied)");
+                    ESP_LOGI(TAG, "baud -> %d (applied)", ML307_BAUD_TARGET);
                 } else {
                     set_baud(old);
-                    pending_baud = 921600;
-                    ESP_LOGI(TAG, "AT+UART accepted; baud 921600 after reset");
+                    pending_baud = ML307_BAUD_TARGET;
+                    ESP_LOGI(TAG, "AT+UART accepted; baud %d after reset", ML307_BAUD_TARGET);
                 }
             }
         } else {
@@ -804,7 +851,7 @@ static bool reconnect_reset(void) {
         at_cmd("AT+RESET", buf, sizeof buf, 1000);
     }
     at_delay(300);
-    if (s_baud != 921600) {
+    if (s_baud != ML307_BAUD_TARGET) {
         char b2[256];
         int m = at_cmd("AT", b2, sizeof b2, 700);
         if (!(m > 0 && at_has_ok(b2))) {
@@ -909,7 +956,7 @@ static bool run_speedtest(void) {
     }
     char hbuf[128];
     int hstatus = 0, htotal = 0, httfb = 0, hms = 0;
-    int rc = http_perform("GET", "/healthz", NULL, 0,
+    int rc = http_perform("GET", "/healthz", NULL, NULL, 0,
                           hbuf, sizeof hbuf - 1, &hstatus, &htotal, 12000,
                           &httfb, &hms);
     if (rc != 0) {
@@ -934,7 +981,7 @@ static bool run_speedtest(void) {
         "\"mode\":\"satellite\",\"coord\":\"wgs84\"}",
         (unsigned long)seq);
     int nstatus = 0, nbytes = 0, nttfb = 0, ntms = 0;
-    rc = http_perform("POST", "/api/v1/nav", json, jl,
+    rc = http_perform("POST", "/api/v1/nav", NULL, json, jl,
                       (char *)s_speed_body, s_speed_body ? SPEED_BODY_CAP : 0,
                       &nstatus, &nbytes, 30000, &nttfb, &ntms);
     if (rc != 0) {
@@ -1017,6 +1064,7 @@ static void process_http_job(job_t *job) {
         int tmo = job->timeout_ms > 0 ? job->timeout_ms : 12000;
         int rc = http_perform(job->method ? job->method : "GET",
                               job->path ? job->path : "/",
+                              job->extra_headers,
                               job->body, job->body_len,
                               job->out, job->out_cap, &st, &total, tmo,
                               &ttfb, &tms);
@@ -1456,10 +1504,11 @@ static int submit_job(job_t *job, int timeout_ms, int extra_wait_ms) {
     return job->done ? 0 : -1;
 }
 
-int ml307c_http_request(const char *method, const char *path,
-                        const char *body, int body_len,
-                        char *out, int out_cap, int *status_code,
-                        int *out_total, int timeout_ms) {
+int ml307c_http_request_ex(const char *method, const char *path,
+                           const char *extra_headers,
+                           const char *body, int body_len,
+                           char *out, int out_cap, int *status_code,
+                           int *out_total, int timeout_ms) {
     if (status_code) *status_code = 0;
     if (out_total) *out_total = 0;
     if (!s_online || !s_started || s_suspending || !path) return -1;
@@ -1469,6 +1518,7 @@ int ml307c_http_request(const char *method, const char *path,
     job.type = JOB_HTTP;
     job.method = method ? method : "GET";
     job.path = path;
+    job.extra_headers = extra_headers;
     job.body = body;
     job.body_len = body_len;
     job.out = out;
@@ -1481,6 +1531,14 @@ int ml307c_http_request(const char *method, const char *path,
     if (status_code) *status_code = job.status;
     if (out_total) *out_total = job.total;
     return job.result;
+}
+
+int ml307c_http_request(const char *method, const char *path,
+                        const char *body, int body_len,
+                        char *out, int out_cap, int *status_code,
+                        int *out_total, int timeout_ms) {
+    return ml307c_http_request_ex(method, path, NULL, body, body_len,
+                                  out, out_cap, status_code, out_total, timeout_ms);
 }
 
 int ml307c_debug_at(const char *cmd, char *out, int cap, int timeout_ms) {

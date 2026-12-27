@@ -48,6 +48,7 @@ typedef int dbgcon_unused_t;
 #include "rf_switch.h"
 #include "netcfg.h"
 #include "btmap.h"
+#include "cloud_sync.h"
 #include "driver/gpio.h"
 #include "speech_pcm.h"
 #include "freertos/FreeRTOS.h"
@@ -106,7 +107,8 @@ static void cmd_help(void) {
            "      micstat | audio | audio idle [quiet|mid|fast] | micrec [sec] | micplay [gain] | micloop [sec] | micdump [off] [cnt]\n"
            "      tone <hz> <ms> [vol] | vol [0..100]\n"
            "      music play|stop|status|verify | music upload <bytes> <crc32>\n"
-           "      outmode [headphone|speaker] | arttest | artdemo [96|192|off] | uistyle [0|1] | lang [0|1]\n"
+           "      outmode [headphone|speaker] | ledbright [0..100] | arttest | artdemo [96|192|off] | uistyle [0|1] | lang [0|1]\n"
+           "      cloud status|register|state|upload <slot>|build <slot>|enqueue <slot>|retry|clear [all]|route [auto|wifi|4g]|pause [0|1]|mark <slot> <0-3|uploaded|pending|failed>\n"
            "      powersave [0|1] | wifi status | 4g status | sys | heapcheck\n");
 }
 
@@ -738,6 +740,13 @@ static void cmd_sys(void) {
         char bc[640];
         app_boot_cal_report(bc, sizeof bc);
         printf("    %s\n", bc);
+    }
+    {
+        char cs[320];
+        cloud_sync_dbg_status(cs, sizeof cs);
+        char *nl = strchr(cs, '\n');
+        if (nl) *nl = 0;
+        printf("    cloud %s\n", cs);
     }
     char ui[512];
     screens_dbg_ui(ui, sizeof ui);
@@ -1881,6 +1890,119 @@ static void dispatch(char *cmd) {
         printf("theme %d\n", g.theme_light);
         return;
     }
+    if (!strcmp(cmd, "cloud")) {
+        char *sub = strtok(NULL, " \t");
+        char out[360];
+        if (!sub || !strcmp(sub, "status")) {
+            cloud_sync_dbg_status(out, sizeof out);
+            printf("CLOUD %s\n", out);
+            return;
+        }
+        if (!strcmp(sub, "register")) {
+            int code = cloud_sync_dbg_register(out, sizeof out);
+            printf("CLOUD register code=%d %s\n", code, out);
+            return;
+        }
+        if (!strcmp(sub, "state")) {
+            int code = cloud_sync_dbg_state(out, sizeof out);
+            printf("CLOUD state code=%d %s\n", code, out);
+            return;
+        }
+        if (!strcmp(sub, "upload")) {
+            char *a = strtok(NULL, " \t");
+            int slot = a ? atoi(a) : -1;
+            int code = cloud_sync_dbg_upload(slot, out, sizeof out);
+            printf("CLOUD upload code=%d %s\n", code, out);
+            return;
+        }
+        if (!strcmp(sub, "build") || !strcmp(sub, "csv") || !strcmp(sub, "payload")) {
+            char *a = strtok(NULL, " \t");
+            int slot = a ? atoi(a) : -1;
+            int rc = cloud_sync_dbg_build(slot, out, sizeof out);
+            printf("CLOUD %s rc=%d %s\n", sub, rc, out);
+            return;
+        }
+        if (!strcmp(sub, "retry")) {
+            int rc = cloud_sync_dbg_retry(out, sizeof out);
+            printf("CLOUD retry rc=%d %s\n", rc, out);
+            return;
+        }
+        if (!strcmp(sub, "clear")) {
+            char *a = strtok(NULL, " \t");
+            int n = cloud_sync_dbg_clear(a && !strcmp(a, "all"), out, sizeof out);
+            printf("CLOUD clear n=%d %s\n", n, out);
+            return;
+        }
+        if (!strcmp(sub, "route")) {
+            char *a = strtok(NULL, " \t");
+            int r = 0;
+            if (a && !strcmp(a, "wifi")) r = 1;
+            else if (a && !strcmp(a, "4g")) r = 2;
+            cloud_sync_dbg_set_route(r, out, sizeof out);
+            printf("CLOUD route %s\n", out);
+            return;
+        }
+        if (!strcmp(sub, "promptnet")) {
+            char *a = strtok(NULL, " \t");
+            int n = -1;
+            if (a && !strcmp(a, "none")) n = 0;
+            else if (a && !strcmp(a, "wifi")) n = 1;
+            else if (a && !strcmp(a, "4g")) n = 2;
+            cloud_sync_dbg_set_prompt_net(n, out, sizeof out);
+            printf("CLOUD %s\n", out);
+            return;
+        }
+        if (!strcmp(sub, "pause")) {
+            char *a = strtok(NULL, " \t");
+            bool p = a && atoi(a) != 0;
+            cloud_sync_dbg_set_pause(p, out, sizeof out);
+            printf("CLOUD %s\n", out);
+            return;
+        }
+        if (!strcmp(sub, "mark")) {
+            char *a = strtok(NULL, " \t");
+            char *b = strtok(NULL, " \t");
+            int slot = a ? atoi(a) : -1;
+            int st = 0;
+            if (b) {
+                if (!strcmp(b, "uploaded")) st = 1;
+                else if (!strcmp(b, "pending")) st = 2;
+                else if (!strcmp(b, "failed")) st = 3;
+                else st = atoi(b);
+            }
+            int r = cloud_sync_dbg_mark(slot, st, out, sizeof out);
+            printf("CLOUD mark rc=%d %s\n", r, out);
+            return;
+        }
+        if (!strcmp(sub, "posttest")) {
+            char *a = strtok(NULL, " \t");
+            char *b = strtok(NULL, " \t");
+            int bytes = a ? atoi(a) : 1024;
+            int code = cloud_sync_dbg_posttest(bytes, b && !strcmp(b, "login"), out, sizeof out);
+            printf("CLOUD posttest code=%d %s\n", code, out);
+            return;
+        }
+        if (!strcmp(sub, "enqueue")) {
+            char *a = strtok(NULL, " \t");
+            int slot = a ? atoi(a) : -1;
+            race_hdr_t h;
+            if (slot < 0 || !race_store_info(slot, &h)) {
+                printf("CLOUD enqueue bad slot\n");
+                return;
+            }
+            bool ok = cloud_sync_enqueue(&h.session_id, true);
+            printf("CLOUD enqueue slot=%d ok=%d queue=%d\n", slot, ok ? 1 : 0,
+                   cloud_sync_pending_count());
+            return;
+        }
+        printf("usage: cloud status|register|state|upload <slot>|build <slot>|enqueue <slot>|retry|clear [all]|route [auto|wifi|4g]|pause [0|1]|mark <slot> <state>\n");
+        return;
+    }
+    if (!strcmp(cmd, "uploadprompt")) {
+        screens_dbg_upload_prompt();
+        printf("uploadprompt pushed\n");
+        return;
+    }
     if (!strcmp(cmd, "arttest")) {
         char out[240];
         bool ok = btmap_dbg_album_rx_test(out, sizeof out);
@@ -1935,6 +2057,19 @@ static void dispatch(char *cmd) {
         }
         printf("OUTMODE %s\n", g.audio_out ? "SPEAKER" : "HEADPHONE");
         print_audio_idle();
+        return;
+    }
+    if (!strcmp(cmd, "ledbright")) {
+        char *a = strtok(NULL, " \t");
+        if (a) {
+            int v = atoi(a);
+            if (v < 0) v = 0;
+            if (v > 100) v = 100;
+            g.set_ledbright = v;
+            app_save_settings();
+            app_apply_lighting();
+        }
+        printf("LEDBRIGHT %d saved\n", g.set_ledbright);
         return;
     }
     if (!strcmp(cmd, "powersave")) {

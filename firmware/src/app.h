@@ -41,6 +41,7 @@ typedef struct {
     int   raw_slot;             /* source raw session slot, -1 if none */
     bool  legacy;               /* summary-only legacy log (no raw samples) */
     int   legacy_index;         /* original legacy local_index, -1 for raw */
+    rb_uuid_t session_id;       /* raw session UUID (zero for legacy logs) */
 } histrec_t;
 
 typedef struct {
@@ -355,6 +356,9 @@ bool screens_home_cache_valid(void);
 void screens_chrome(void);
 void screens_dbg_map(char *out, int cap);
 void screens_dbg_ui(char *out, int cap);
+#ifdef ROW_DEBUG
+void screens_dbg_upload_prompt(void);
+#endif
 
 void app_init(void);
 void app_migrate_records_once(void);

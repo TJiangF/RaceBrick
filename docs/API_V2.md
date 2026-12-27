@@ -468,6 +468,8 @@ The device records successful delivery for diagnostics. It does not edit the imm
 Base URL: `https://racebrick.tfworks.cn/api/v2`
 
 Existing `/api/platform`, `/api/phone/v1`, and disabled `/api/device/v1` remain until migration.
+Legacy `/api/device/v1/*` stays disabled (`410`); direct RaceBrick uploads use the additive
+`/api/device/v2/*` endpoints in Section 11 (device-secret auth + bound account required).
 
 ### 7.1 Authentication
 
@@ -709,3 +711,219 @@ sequenceDiagram
 - Manual cloud-sync tasks survive app restart.
 - Idempotency keys are retained long enough to cover retry windows.
 - Request bodies and raw telemetry are not written to logs.
+
+---
+
+## 11. Direct Device Race Upload (4G / WiFi, Phase 1)
+
+This section is the shared contract for automatic/manual RaceBrick device uploads to the
+bound account space. It is additive to the existing `/api/platform/*`, `/api/phone/v1/*`
+and `/api/v2/*` endpoints; legacy `/api/device/v1/*` remains disabled (`410`).
+
+### 11.1 Roles And Account Binding
+
+- The device owns a stable `device_uid` (MAC-derived, e.g. `esp32s3-774ED0`) and a random
+  `device_secret` persisted in device NVS. The secret is sent only over TLS in the
+  `X-Device-Secret` header and is never logged.
+- The account binds the device by UID using existing `POST /api/platform/bind` (web/Android
+  login). A device row may already exist with `owner_id` set and `secret_hash` empty; the
+  first device registration attaches/verifies `secret_hash` without changing `owner_id`.
+  Once a `secret_hash` exists it can never be replaced by a different secret (`401`).
+- Device uploads are only accepted when `devices.owner_id IS NOT NULL` and the secret
+  matches `devices.secret_hash`. An unbound device gets `409 device_not_bound` and keeps
+  its upload queue local. Bound device data belongs to the owning account and is scoped
+  by `device_uid`.
+- No device-scoped account token is stored on the device in Phase 1; the device only uses
+  its own secret. Account web/Android see uploaded data through the existing account APIs.
+
+### 11.2 Device Upload Endpoints
+
+All endpoints require HTTPS and `X-Device-Secret: <device_secret>` (except `register` may
+also accept it in the same header). Error bodies use FastAPI `{"detail": "..."}` or the
+Section 1.5 envelope; status codes below are normative.
+
+#### Register / refresh device identity
+
+`POST /api/device/v2/register`
+
+```json
+{
+  "device_uid": "esp32s3-774ED0",
+  "board": "ESP32-S3",
+  "fw": "0.9.x"
+}
+```
+
+Response `200`:
+
+```json
+{"ok": true, "created": false, "device_uid": "esp32s3-774ED0", "bound": true}
+```
+
+- Creates the device row if missing (`owner_id` stays null until account binds it).
+- If the row exists with `secret_hash=null`, stores the hash of the supplied secret.
+- If `secret_hash` exists and does not match, returns `401 device_auth_failed`.
+- Updates `fw`/`board`/`last_seen`; never leaks account details beyond `bound`.
+
+#### Cloud state for device sync markers
+
+`GET /api/device/v2/devices/{uid}/state`
+
+Response `200`:
+
+```json
+{
+  "ok": true,
+  "bound": true,
+  "revision": 42,
+  "data_version": 7,
+  "sessions": [{"session_uuid": "…", "device_hash": "…"}],
+  "tracks": [{"track_uuid": "…", "revision_id": "…"}]
+}
+```
+
+- `sessions` lists non-deleted cloud sessions for this device; `device_hash` is the
+  session's `payload.content_hash` when present (may be null for legacy phone uploads).
+- `bound=false` returns empty `sessions`/`tracks` arrays (still authenticated as the
+  device; unbound devices may use this to discover when binding completes).
+- The device marks a local session uploaded if its `session_uuid` appears in `sessions`
+  (UUID presence is authoritative; hashes are diagnostic only because legacy phone
+  uploads may have a different canonical digest).
+
+#### Upload one committed race session
+
+`POST /api/device/v2/devices/{uid}/sessions`
+
+Request body (same session/track payload shape as phone relay, single object):
+
+```json
+{
+  "fw": "0.9.x",
+  "board": "ESP32-S3",
+  "track": {
+    "local_id": 5,
+    "payload": {
+      "id": 5,
+      "uuid": "…",
+      "version": 3,
+      "revision_id": "…",
+      "name": "Kangqiao",
+      "geo": true,
+      "length_m": 1234.5,
+      "width": 7.0,
+      "start_width": 8.0,
+      "start_f": 0.12,
+      "reverse": false,
+      "start_offset": 0.0,
+      "glat0": 31.23,
+      "glon0": 121.47,
+      "nscale": 0.1,
+      "nox": 0.0,
+      "noy": 0.0,
+      "sections": [],
+      "points": [[0.0, 0.0]]
+    }
+  },
+  "session": {
+    "local_slot": 15,
+    "payload": {
+      "slot": 15,
+      "id": 1796216224,
+      "session_uuid": "…",
+      "track": 5,
+      "track_uuid": "…",
+      "track_revision_id": "…",
+      "track_version": 3,
+      "track_name": "Kangqiao",
+      "start": 1796216224,
+      "end": 1796216567,
+      "duration_ms": 343565,
+      "samples": 5518,
+      "sample_size": 24,
+      "laps": 5,
+      "deleted_laps": 0,
+      "lap_times": [42.1, 41.8],
+      "lap_ids": ["…"],
+      "content_hash": "<device data_hash hex>"
+    },
+    "csv_gzip_b64": "<base64(gzip(Format,3 CSV))>"
+  }
+}
+```
+
+- `track` is optional but recommended so the account can draw a track that was never
+  phone-synced; server upserts it idempotently by `content_hash`.
+- `session.csv_gzip_b64` is the gzip-compressed `Format,3` CSV produced by the device
+  (timestamp, lap, elapsed, lat, lon, speed, accuracy, sats, fix_type). Server decodes it
+  and reuses existing `_process_session()` parsing for laps/statistics/traces. Body limit
+  5 MiB; otherwise `413 chunk_too_large`.
+- `local_slot` is a hint only. Identity is `session_uuid`; server must never overwrite a
+  different session UUID. If a different UUID already occupies the incoming `local_slot`,
+  move/retire that existing row to a free slot before inserting the new session.
+- Idempotency: same `session_uuid` + same canonical content/CSV digest returns `200`
+  with `"already": true` and does not bump revision/data_version. Same `session_uuid` with
+  a different digest returns `409 object_exists` without overwriting the stored session
+  (device treats `object_exists` as "cloud already has this session" and marks it uploaded
+  after refreshing state). A retried request must not create duplicate rows or history.
+- Origin protection for phone relay: rows created/updated by direct device upload carry
+  origin `device` (e.g. `uploaded_via='device'` on tracks/sessions). A legacy
+  `POST /api/phone/v1/devices/{uid}/sync` with `replace=true` must not mark
+  `origin='device'` rows deleted; legacy/phone rows keep existing replace behavior.
+- On a successful new upload: bump `devices.data_version`, update `last_seen` /
+  `last_sync_at`, return the global/device revision. The server may store a lightweight
+  sync-history marker or leave full-snapshot history to legacy phone sync, but must not
+  lose the session from account APIs (`/api/platform/devices/{uid}`, `/snapshot`, `/state`).
+
+Response `200`:
+
+```json
+{
+  "ok": true,
+  "session_uuid": "…",
+  "already": false,
+  "revision": 43,
+  "data_version": 8,
+  "synced_at": 1796216600
+}
+```
+
+Error codes: `400 invalid_payload`, `401 device_auth_failed`, `403 forbidden`,
+`409 device_not_bound`, `409 object_exists`, `413 chunk_too_large`, `429 rate_limited`,
+`5xx server_error`.
+
+### 11.3 Firmware Upload UX And Sync State
+
+- After a race log is committed by the device, the device asks the user whether to upload:
+  `UPLOAD TO CLOUD?` with `YES`/`NO` and an estimated time/bytes line. In 4G mode the
+  estimate is calculated from the compressed CSV size (measured ~14 gzip bytes/sample,
+  base64 ~19 bytes/sample + ~10 KB metadata) and a conservative 4G upload rate (default
+  ~2 KiB/s + ~5 s connection overhead; updated from the last successful upload with a
+  floor of 256 B/s; values >=60 s display as minutes, e.g. `~1M2S` / `~1分2秒`); WiFi mode
+  shows a WiFi estimate when STA is connected. If no network is available the prompt
+  indicates no network and saves locally only.
+- Upload transport prefers WiFi STA when connected to an internet-capable network and
+  falls back to ML307C 4G DTU TLS; the device uses the same request body/endpoint.
+- The device persists per-session upload state keyed by `session_uuid` (uploaded vs not
+  uploaded) and reconciles with `GET /state` on register/online. It shows a visible sync
+  marker per row on the RACE LOG list and shows status in RACE LOG detail; opening an
+  unuploaded session provides a manual re-upload action. Upload runs in a background
+  task (UI/nav not blocked), is retried with backoff when offline/network error, survives
+  reboot for queued uploads, and never treats `device_not_bound` as success.
+- 4G/WiFi are unavailable in power-save mode; pending uploads stay queued until network
+  returns. CSVs, secrets, and raw telemetry are never logged.
+
+### 11.4 Android Client Data Policy (Phase 1)
+
+- Android is a **cloud pull client** for race data: it reads server data via existing
+  `GET /api/phone/v1/devices/{uid}/snapshot`, `/state`, `/changes` and caches it locally
+  for offline viewing. Android must **not** call `POST /api/phone/v1/devices/{uid}/sync`
+  or otherwise push device snapshots to the cloud.
+- Normal Android ↔ device interaction is Bluetooth-only (navigation frames, media
+  commands, device keys/settings commands already carried over BLE). Android must not
+  perform device HTTP data sync (no hotspot device snapshot/import/export/upload, no
+  device track/session mutation HTTP calls, no remote track image/font HTTP transfers).
+  Features that require writing data to the device over HTTP are hidden/disabled in this
+  phase (or explicitly reported as unsupported); server-backed library/sharing/public
+  leaderboard and offline cloud cache remain.
+- Android app version increments for the build (current 1.0.39/165 → next patch) and
+  produces a debug APK; report its absolute path and SHA-256.

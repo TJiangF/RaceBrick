@@ -1,10 +1,26 @@
+/* Direct device race upload (Device API v2, API_V2.md section 11).
+ *
+ * Replaces the old full-snapshot /api/device/v1 sync. Keeps the existing
+ * esp32s3-XXXXXX UID and NVS "cloud"/"secret" identity unchanged; uploads
+ * one committed raw session at a time as:
+ *   Format,3 CSV (identical to /api/session/file) -> gzip (rb_gzip) -> base64
+ * inside the track+session JSON payload, authenticated with X-Device-Secret.
+ *
+ * Transport prefers WiFi STA (esp_http_client + crt bundle) and falls back to
+ * ML307C 4G DTU TLS. Upload runs in a PSRAM-stack background task; per-session
+ * uploaded/pending/failed state and the pending queue persist in NVS.
+ */
 #include "cloud_sync.h"
 #include "app.h"
 #include "netcfg.h"
 #include "tstore.h"
 #include "log_store.h"
 #include "race_store.h"
+#include "rb_gzip.h"
+#include "rb_uuid.h"
 #include "geo.h"
+#include "i18n.h"
+#include "ml307c.h"
 #include "config.h"
 
 #include <ctype.h>
@@ -21,104 +37,117 @@
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_random.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "nvs.h"
 
 static const char *TAG = "cloud";
-#define CLOUD_BASE "https://racebrick.tfworks.cn"
-#define CLOUD_BODY_START (384 * 1024)
-#define CLOUD_BODY_MAX   (3 * 1024 * 1024)
+
+#define CLOUD_BASE        "https://racebrick.tfworks.cn"
+#define CLOUD_FW          "6.0"
+#define CLOUD_BOARD       "ESP32-S3"
+#define CLOUD_MAX_REC     128
+#define CLOUD_RX_CAP      (64 * 1024)
+#define CLOUD_BODY_MAX    (5 * 1024 * 1024)
+/* Conservative defaults: field 4G uploads measured ~0.6-1 KiB/s (48 KiB in
+ * ~78 s including TLS/handshake); WiFi uploads ~200 KiB/s. */
+#define CLOUD_RATE4G_DEF  (2u * 1024u)
+#define CLOUD_RATE4G_MIN  256u
+#define CLOUD_RATEWIFI_DEF (200u * 1024u)
+#define CLOUD_RATEWIFI_MIN 4096u
+#define CLOUD_4G_FIXED_OVERHEAD_S 5u
+#define CLOUD_REG_TIMEOUT_MS   25000
+#define CLOUD_STATE_TIMEOUT_MS 25000
+#define CLOUD_UPLOAD_TIMEOUT_MS 300000
+#define CLOUD_BACKOFF_MIN 5
+#define CLOUD_BACKOFF_MAX 300
+
+typedef struct __attribute__((packed)) {
+    uint8_t uuid[16];
+    uint8_t state;
+    uint8_t err;
+    uint16_t reserved;
+    uint32_t updated;
+} cloud_rec_t;
+
+typedef struct {
+    uint8_t *p;
+    size_t len;
+    size_t cap;
+    bool ok;
+} dynbuf;
+
+typedef struct {
+    uint32_t csv_bytes;
+    uint32_t csv_crc;
+    uint32_t gzip_bytes;
+    uint32_t gzip_crc;
+    uint32_t body_bytes;
+    bool has_track;
+    uint32_t samples;
+    uint32_t hdr_crc;
+    uint32_t row0_crc;
+    uint32_t rowN_crc;
+    uint32_t rows;
+} cloud_build_t;
 
 static char s_uid[24] = "esp32s3-000000";
 static char s_secret[33];
+static cloud_rec_t *s_recs;
+static int s_nrecs;
+static uint8_t *s_rx;
+static SemaphoreHandle_t s_mtx;
+static SemaphoreHandle_t s_op_mtx;
+static TaskHandle_t s_task;
+static volatile bool s_inited;
+static volatile bool s_task_up;
+static volatile int s_route;     /* 0 auto, 1 WiFi only, 2 4G only */
+static volatile bool s_dbg_pause;
+static volatile int s_dbg_prompt_net = -1;   /* -1 auto, 0 none, 1 wifi, 2 4g */
+
+/* Protected by s_mtx. */
+static bool s_bound_known;
+static bool s_bound;
+static uint32_t s_revision;
+static uint32_t s_dataver;
+static uint32_t s_rate4g = CLOUD_RATE4G_DEF;
+static uint32_t s_ratewifi = CLOUD_RATEWIFI_DEF;
+static int s_last_err;
+static int s_last_http;
+static int s_last_route;
 static int64_t s_last_time;
 static uint32_t s_last_size;
-static uint32_t s_upload_bytes;
-static uint8_t *s_body;
-static size_t s_body_len;
-static int s_track_count;
-static int s_session_count;
-static int s_log_count;
-static volatile bool s_ready;
-static volatile bool s_prompted;
-static volatile bool s_running;
-static char s_result[64];
-static volatile bool s_has_result;
-static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
+static int64_t s_last_upload_us;
+static uint32_t s_last_upload_bytes;
+static uint32_t s_last_upload_ms;
+static char s_last_msg[48];
+static char s_toast[48];
+static bool s_toast_pending;
+static bool s_notify_valid;
+static uint8_t s_notify_uuid[16];
+static int64_t s_reg_next_us;
+static int64_t s_state_next_us;
+static int64_t s_upload_next_us;
+static int s_reg_backoff_s = CLOUD_BACKOFF_MIN;
+static int s_state_backoff_s = CLOUD_BACKOFF_MIN;
+static int s_upload_backoff_s = CLOUD_BACKOFF_MIN;
+static bool s_net_was_up;
+static bool s_reg_ok;
+static int64_t s_last_prune_us;
+#define NVS_DIRTY_REC     (1u << 0)
+#define NVS_DIRTY_BOUND   (1u << 1)
+#define NVS_DIRTY_SCALARS (1u << 2)
+#define NVS_DIRTY_RATES   (1u << 3)
+#define NVS_DIRTY_LAST    (1u << 4)
+#define CLOUD_BUILD_STACK 6144
+static uint32_t s_nvs_dirty;
 
-static bool wifi_ok(void) { return netcfg_connected(); }
-
-static void set_result(const char *msg) {
-    taskENTER_CRITICAL(&s_mux);
-    snprintf(s_result, sizeof(s_result), "%s", msg);
-    s_has_result = true;
-    taskEXIT_CRITICAL(&s_mux);
-}
-
-bool cloud_sync_take_result(char *buf, int cap) {
-    bool got = false;
-    taskENTER_CRITICAL(&s_mux);
-    if (s_has_result) {
-        if (buf && cap > 0) snprintf(buf, cap, "%s", s_result);
-        s_has_result = false;
-        got = true;
-    }
-    taskEXIT_CRITICAL(&s_mux);
-    return got;
-}
-
-const char *cloud_sync_uid(void) { return s_uid; }
-
-bool cloud_sync_ready(void) {
-    bool r;
-    taskENTER_CRITICAL(&s_mux);
-    r = s_ready && !s_prompted && !s_running;
-    taskEXIT_CRITICAL(&s_mux);
-    return r;
-}
-
-bool cloud_sync_take_ready(void) {
-    bool r = false;
-    taskENTER_CRITICAL(&s_mux);
-    if (s_ready && !s_prompted && !s_running) {
-        s_prompted = true;
-        r = true;
-    }
-    taskEXIT_CRITICAL(&s_mux);
-    return r;
-}
-
-static void fmt_size(char *out, int cap, uint32_t b) {
-    if (b >= 1024u * 1024u) {
-        uint32_t t = (uint32_t)(((uint64_t)b * 100u + (1u << 19)) >> 20);
-        snprintf(out, cap, "%u.%02u MB", (unsigned)(t / 100), (unsigned)(t % 100));
-    } else if (b >= 1024u) {
-        snprintf(out, cap, "%u KB", (unsigned)((b + 512u) / 1024u));
-    } else {
-        snprintf(out, cap, "%u B", (unsigned)b);
-    }
-}
-
-static void fmt_time(char *out, int cap, int64_t t) {
-    if (t < 1700000000) {
-        snprintf(out, cap, "--");
-        return;
-    }
-    time_t tt = (time_t)t;
-    struct tm tmv;
-    if (localtime_r(&tt, &tmv) && strftime(out, cap, "%m-%d %H:%M", &tmv) > 0) return;
-    snprintf(out, cap, "--");
-}
-
-void cloud_sync_summary(char *buf, int cap) {
-    char when[24], last[16], up[16];
-    fmt_time(when, sizeof(when), s_last_time);
-    fmt_size(last, sizeof(last), s_last_size);
-    fmt_size(up, sizeof(up), s_upload_bytes);
-    snprintf(buf, cap, "SYNC TO CLOUD?\nUID %s\nLast %s UTC  %s\nUpload %s  %dT/%dL",
-             s_uid, when, last, up, s_track_count, s_log_count);
-}
+/* ------------------------------------------------------------------ */
+/* identity + persistent queue                                         */
+/* ------------------------------------------------------------------ */
 
 static void gen_secret(void) {
     uint8_t r[16];
@@ -131,14 +160,86 @@ static void gen_secret(void) {
     s_secret[32] = 0;
 }
 
+static void mark_nvs_dirty(uint32_t bits) {
+    if (!s_mtx) return;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    s_nvs_dirty |= bits;
+    xSemaphoreGive(s_mtx);
+}
+
+/* Main-task only: flash/NVS APIs disable caches and must not run from a
+ * PSRAM-stack task (cloud worker). Snapshot records into internal RAM before
+ * nvs_set_blob() so the flash write never dereferences PSRAM. */
+static void flush_nvs_dirty(void) {
+    if (!s_mtx) return;
+    uint32_t dirty;
+    int nrec = 0;
+    cloud_rec_t *copy = NULL;
+    bool bound_known = false, bound = false;
+    uint32_t rev = 0, dv = 0, r4g = 0, rwifi = 0, lsize = 0;
+    int64_t ltime = 0;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    dirty = s_nvs_dirty;
+    if (dirty & NVS_DIRTY_REC) {
+        nrec = s_nrecs;
+        if (nrec > 0) {
+            copy = (cloud_rec_t *)heap_caps_malloc((size_t)nrec * sizeof(cloud_rec_t),
+                                                   MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+            if (!copy) {
+                dirty &= ~NVS_DIRTY_REC;
+                s_nvs_dirty |= NVS_DIRTY_REC;
+            } else {
+                memcpy(copy, s_recs, (size_t)nrec * sizeof(cloud_rec_t));
+            }
+        }
+    }
+    s_nvs_dirty &= ~dirty;
+    bound_known = s_bound_known; bound = s_bound;
+    rev = s_revision; dv = s_dataver;
+    r4g = s_rate4g; rwifi = s_ratewifi;
+    lsize = s_last_size; ltime = s_last_time;
+    xSemaphoreGive(s_mtx);
+    if (!dirty) return;
+    nvs_handle_t h;
+    if (nvs_open("cloud", NVS_READWRITE, &h) != ESP_OK) {
+        free(copy);
+        if (s_mtx) { xSemaphoreTake(s_mtx, portMAX_DELAY); s_nvs_dirty |= dirty; xSemaphoreGive(s_mtx); }
+        return;
+    }
+    if ((dirty & NVS_DIRTY_BOUND) && bound_known) nvs_set_i32(h, "bound", bound ? 1 : 0);
+    if (dirty & NVS_DIRTY_SCALARS) {
+        nvs_set_u32(h, "rev", rev);
+        nvs_set_u32(h, "dataver", dv);
+    }
+    if (dirty & NVS_DIRTY_RATES) {
+        nvs_set_u32(h, "rate4g", r4g);
+        nvs_set_u32(h, "ratewifi", rwifi);
+    }
+    if (dirty & NVS_DIRTY_LAST) {
+        nvs_set_i64(h, "last_time", ltime);
+        nvs_set_u32(h, "last_size", lsize);
+    }
+    if (dirty & NVS_DIRTY_REC) {
+        if (nrec > 0 && copy) nvs_set_blob(h, "sess", copy, (size_t)nrec * sizeof(cloud_rec_t));
+        else if (nrec == 0) nvs_erase_key(h, "sess");
+    }
+    nvs_commit(h);
+    nvs_close(h);
+    free(copy);
+}
+
 static void identity_load(void) {
     uint8_t mac[6] = {0};
     if (esp_read_mac(mac, ESP_MAC_WIFI_STA) == ESP_OK)
         snprintf(s_uid, sizeof(s_uid), "esp32s3-%02X%02X%02X", mac[3], mac[4], mac[5]);
 
+    s_recs = (cloud_rec_t *)heap_caps_malloc(
+        sizeof(cloud_rec_t) * CLOUD_MAX_REC, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (s_recs) s_nrecs = 0;
+
     nvs_handle_t h;
     if (nvs_open("cloud", NVS_READWRITE, &h) != ESP_OK) {
-        gen_secret();
+        if (!s_secret[0]) gen_secret();
         return;
     }
     size_t len = sizeof(s_secret);
@@ -148,616 +249,1813 @@ static void identity_load(void) {
     }
     if (nvs_get_i64(h, "last_time", &s_last_time) != ESP_OK) s_last_time = 0;
     if (nvs_get_u32(h, "last_size", &s_last_size) != ESP_OK) s_last_size = 0;
+    int32_t iv = 0;
+    if (nvs_get_i32(h, "bound", &iv) == ESP_OK && (iv == 0 || iv == 1)) {
+        s_bound_known = true;
+        s_bound = iv != 0;
+    }
+    uint32_t uv = 0;
+    if (nvs_get_u32(h, "rev", &uv) == ESP_OK) s_revision = uv;
+    if (nvs_get_u32(h, "dataver", &uv) == ESP_OK) s_dataver = uv;
+    if (nvs_get_u32(h, "rate4g", &uv) == ESP_OK && uv >= CLOUD_RATE4G_MIN && uv <= 4u * 1024u * 1024u)
+        s_rate4g = uv;
+    if (nvs_get_u32(h, "ratewifi", &uv) == ESP_OK && uv >= CLOUD_RATEWIFI_MIN && uv <= 4u * 1024u * 1024u)
+        s_ratewifi = uv;
+    if (s_recs) {
+        size_t cap = sizeof(cloud_rec_t) * CLOUD_MAX_REC;
+        size_t slen = cap;
+        if (nvs_get_blob(h, "sess", s_recs, &slen) == ESP_OK &&
+            slen <= cap && slen % sizeof(cloud_rec_t) == 0) {
+            s_nrecs = (int)(slen / sizeof(cloud_rec_t));
+            int w = 0;
+            for (int i = 0; i < s_nrecs; i++) {
+                if (s_recs[i].state >= CLOUD_ST_UPLOADED && s_recs[i].state <= CLOUD_ST_FAILED)
+                    s_recs[w++] = s_recs[i];
+            }
+            s_nrecs = w;
+        }
+    }
     nvs_commit(h);
     nvs_close(h);
+    if (!s_secret[0]) gen_secret();
 }
 
-static void save_last_sync(uint32_t bytes) {
-    time_t now = time(NULL);
-    s_last_time = now;
-    s_last_size = bytes;
-    nvs_handle_t h;
-    if (nvs_open("cloud", NVS_READWRITE, &h) != ESP_OK) return;
-    nvs_set_i64(h, "last_time", (int64_t)now);
-    nvs_set_u32(h, "last_size", bytes);
-    nvs_commit(h);
-    nvs_close(h);
+static int rec_find_locked(const rb_uuid_t *id) {
+    if (!s_recs || !id) return -1;
+    for (int i = 0; i < s_nrecs; i++)
+        if (memcmp(s_recs[i].uuid, id->b, 16) == 0) return i;
+    return -1;
 }
 
-typedef struct {
-    uint8_t *p;
-    size_t len;
-    size_t cap;
-    bool ok;
-} obuf_t;
+static void rec_set_locked(const rb_uuid_t *id, uint8_t state, uint8_t err) {
+    if (!s_recs || !id) return;
+    int idx = rec_find_locked(id);
+    if (state == CLOUD_ST_UNSYNCED) {
+        if (idx >= 0) s_recs[idx] = s_recs[--s_nrecs];
+        return;
+    }
+    if (idx < 0) {
+        if (s_nrecs >= CLOUD_MAX_REC) {
+            /* Evict the oldest uploaded marker first; pending/failed stay. */
+            int ev = -1;
+            for (int i = 0; i < s_nrecs; i++) {
+                if (s_recs[i].state != CLOUD_ST_UPLOADED) continue;
+                if (ev < 0 || s_recs[i].updated < s_recs[ev].updated) ev = i;
+            }
+            if (ev < 0) ev = 0;
+            s_recs[ev] = s_recs[--s_nrecs];
+        }
+        idx = s_nrecs++;
+        memset(&s_recs[idx], 0, sizeof(s_recs[idx]));
+        memcpy(s_recs[idx].uuid, id->b, 16);
+    }
+    s_recs[idx].state = state;
+    s_recs[idx].err = err;
+    s_recs[idx].updated = (uint32_t)time(NULL);
+}
 
-static bool ob_reserve(obuf_t *o, size_t add) {
-    if (!o->ok) return false;
-    if (o->len + add <= o->cap) return true;
-    size_t cap = o->cap ? o->cap : CLOUD_BODY_START;
-    while (cap < o->len + add) cap *= 2;
-    if (cap > CLOUD_BODY_MAX) {
-        o->ok = false;
+static void rec_set(const rb_uuid_t *id, uint8_t state, uint8_t err, bool persist) {
+    if (!s_mtx || !s_recs) return;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    rec_set_locked(id, state, err);
+    if (persist) s_nvs_dirty |= NVS_DIRTY_REC;
+    xSemaphoreGive(s_mtx);
+}
+
+static void set_status_msg(const char *msg) {
+    if (!s_mtx) return;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    snprintf(s_last_msg, sizeof(s_last_msg), "%s", msg ? msg : "");
+    xSemaphoreGive(s_mtx);
+}
+
+static void queue_toast(const char *msg) {
+    if (!s_mtx || !msg || !*msg) return;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    snprintf(s_toast, sizeof(s_toast), "%s", msg);
+    s_toast_pending = true;
+    xSemaphoreGive(s_mtx);
+}
+
+bool cloud_sync_take_toast(char *out, int cap) {
+    if (!s_mtx) return false;
+    bool got = false;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    if (s_toast_pending) {
+        if (out && cap > 0) snprintf(out, (size_t)cap, "%s", s_toast);
+        s_toast_pending = false;
+        got = true;
+    }
+    xSemaphoreGive(s_mtx);
+    return got;
+}
+
+static void set_notify_uuid(const rb_uuid_t *id, bool on) {
+    if (!s_mtx) return;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    if (on && id) {
+        memcpy(s_notify_uuid, id->b, 16);
+        s_notify_valid = true;
+    } else if (!on || (id && memcmp(s_notify_uuid, id->b, 16) == 0)) {
+        s_notify_valid = false;
+    }
+    xSemaphoreGive(s_mtx);
+}
+
+static bool take_notify_match(const rb_uuid_t *id) {
+    if (!s_mtx) return false;
+    bool m = false;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    if (s_notify_valid && id && memcmp(s_notify_uuid, id->b, 16) == 0) {
+        s_notify_valid = false;
+        m = true;
+    }
+    xSemaphoreGive(s_mtx);
+    return m;
+}
+
+/* ------------------------------------------------------------------ */
+/* public status queries                                               */
+/* ------------------------------------------------------------------ */
+
+const char *cloud_sync_uid(void) { return s_uid; }
+
+int cloud_sync_session_state(const rb_uuid_t *session_id) {
+    if (!s_mtx || !session_id) return CLOUD_ST_UNSYNCED;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    int idx = rec_find_locked(session_id);
+    int st = idx >= 0 ? (int)s_recs[idx].state : CLOUD_ST_UNSYNCED;
+    xSemaphoreGive(s_mtx);
+    return st;
+}
+
+bool cloud_sync_session_uploaded(const rb_uuid_t *session_id) {
+    return cloud_sync_session_state(session_id) == CLOUD_ST_UPLOADED;
+}
+
+static int count_state(int a, int b) {
+    if (!s_mtx) return 0;
+    int n = 0;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    for (int i = 0; i < s_nrecs; i++)
+        if (s_recs[i].state == a || s_recs[i].state == b) n++;
+    xSemaphoreGive(s_mtx);
+    return n;
+}
+
+int cloud_sync_pending_count(void) {
+    return count_state(CLOUD_ST_PENDING, CLOUD_ST_FAILED);
+}
+int cloud_sync_uploaded_count(void) { return count_state(CLOUD_ST_UPLOADED, CLOUD_ST_UPLOADED); }
+int cloud_sync_failed_count(void) { return count_state(CLOUD_ST_FAILED, CLOUD_ST_FAILED); }
+
+bool cloud_sync_bound_known(void) {
+    if (!s_mtx) return false;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    bool v = s_bound_known;
+    xSemaphoreGive(s_mtx);
+    return v;
+}
+
+bool cloud_sync_bound(void) {
+    if (!s_mtx) return false;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    bool v = s_bound;
+    xSemaphoreGive(s_mtx);
+    return v;
+}
+
+bool cloud_sync_network_available(void) {
+    if (g.power_save) return false;
+    return netcfg_connected() || ml307c_online();
+}
+
+int cloud_sync_last_error(void) {
+    if (!s_mtx) return CLOUD_ERR_NONE;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    int v = s_last_err;
+    xSemaphoreGive(s_mtx);
+    return v;
+}
+
+const char *cloud_sync_last_error_name(int err) {
+    switch (err) {
+    case CLOUD_ERR_NONE: return "none";
+    case CLOUD_ERR_NET: return "network";
+    case CLOUD_ERR_AUTH: return "auth";
+    case CLOUD_ERR_NOT_BOUND: return "device_not_bound";
+    case CLOUD_ERR_OBJECT_EXISTS: return "object_exists";
+    case CLOUD_ERR_SERVER: return "server";
+    case CLOUD_ERR_BUILD: return "build";
+    case CLOUD_ERR_HTTP: return "http";
+    default: return "?";
+    }
+}
+
+const char *cloud_sync_last_transport(void) {
+    int r;
+    if (!s_mtx) return "none";
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    r = s_last_route;
+    xSemaphoreGive(s_mtx);
+    return r == 1 ? "wifi" : r == 2 ? "4g" : "none";
+}
+
+/* ------------------------------------------------------------------ */
+/* growable PSRAM buffer + JSON helpers                                */
+/* ------------------------------------------------------------------ */
+
+static void db_init(dynbuf *b) {
+    b->p = NULL; b->len = 0; b->cap = 0; b->ok = true;
+}
+
+static void db_free(dynbuf *b) {
+    if (!b) return;
+    free(b->p);
+    b->p = NULL; b->len = 0; b->cap = 0; b->ok = false;
+}
+
+static bool db_reserve(dynbuf *b, size_t add) {
+    if (!b->ok) return false;
+    if (b->len + add + 1 <= b->cap) return true;
+    size_t cap = b->cap ? b->cap : 4096;
+    while (cap < b->len + add + 1) {
+        if (cap > CLOUD_BODY_MAX / 2) { cap = CLOUD_BODY_MAX; break; }
+        cap *= 2;
+    }
+    if (cap > CLOUD_BODY_MAX && b->len + add + 1 > CLOUD_BODY_MAX) {
+        b->ok = false;
         return false;
     }
-    uint8_t *p = (uint8_t *)heap_caps_realloc(o->p, cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!p) {
-        o->ok = false;
-        return false;
-    }
-    o->p = p;
-    o->cap = cap;
+    uint8_t *p = (uint8_t *)heap_caps_realloc(b->p, cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!p) { b->ok = false; return false; }
+    b->p = p;
+    b->cap = cap;
     return true;
 }
 
-static void ob_raw(obuf_t *o, const char *s, size_t n) {
-    if (!ob_reserve(o, n)) return;
-    memcpy(o->p + o->len, s, n);
-    o->len += n;
+static void db_raw(dynbuf *b, const void *data, size_t n) {
+    if (!b->ok || n == 0) return;
+    if (!db_reserve(b, n)) return;
+    memcpy(b->p + b->len, data, n);
+    b->len += n;
 }
 
-static void ob_puts(obuf_t *o, const char *s) { ob_raw(o, s, strlen(s)); }
-static void ob_char(obuf_t *o, char c) { ob_raw(o, &c, 1); }
+static void db_puts(dynbuf *b, const char *s) {
+    if (s) db_raw(b, s, strlen(s));
+}
 
-static void ob_printf(obuf_t *o, const char *fmt, ...) {
-    char tmp[512];
+static void db_putc(dynbuf *b, char c) {
+    db_raw(b, &c, 1);
+}
+
+static void db_printf(dynbuf *b, const char *fmt, ...) {
+    char tmp[384];
     va_list ap;
     va_start(ap, fmt);
     int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
     va_end(ap);
-    if (n < 0 || n >= (int)sizeof(tmp)) {
-        o->ok = false;
-        return;
-    }
-    ob_raw(o, tmp, (size_t)n);
+    if (n < 0 || n >= (int)sizeof(tmp)) { b->ok = false; return; }
+    db_raw(b, tmp, (size_t)n);
 }
 
-static void ob_json(obuf_t *o, const char *s) {
-    ob_char(o, '"');
+static void db_json_str(dynbuf *b, const char *s) {
+    db_putc(b, '"');
     for (const unsigned char *p = (const unsigned char *)(s ? s : ""); *p; p++) {
         switch (*p) {
-        case '"': ob_puts(o, "\\\""); break;
-        case '\\': ob_puts(o, "\\\\"); break;
-        case '\n': ob_puts(o, "\\n"); break;
-        case '\r': ob_puts(o, "\\r"); break;
-        case '\t': ob_puts(o, "\\t"); break;
+        case '"': db_puts(b, "\\\""); break;
+        case '\\': db_puts(b, "\\\\"); break;
+        case '\n': db_puts(b, "\\n"); break;
+        case '\r': db_puts(b, "\\r"); break;
+        case '\t': db_puts(b, "\\t"); break;
         default:
-            if (*p < 0x20) ob_printf(o, "\\u%04x", (unsigned)*p);
-            else ob_char(o, (char)*p);
+            if (*p < 0x20) db_printf(b, "\\u%04x", (unsigned)*p);
+            else db_putc(b, (char)*p);
             break;
         }
     }
-    ob_char(o, '"');
+    db_putc(b, '"');
 }
+
+static uint32_t cloud_crc32(uint32_t crc, const uint8_t *p, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        crc ^= p[i];
+        for (int k = 0; k < 8; k++)
+            crc = (crc & 1) ? (0xEDB88320u ^ (crc >> 1)) : (crc >> 1);
+    }
+    return crc;
+}
+
+static void hex_bytes(const uint8_t *data, int n, char *out) {
+    for (int i = 0; i < n; i++) snprintf(out + i * 2, 3, "%02x", data[i]);
+    out[n * 2] = 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* transport: WiFi esp_http_client + ML307C 4G                         */
+/* ------------------------------------------------------------------ */
 
 typedef struct {
-    uint8_t b[3];
-    int n;
-} b64_t;
+    char *buf;
+    int cap;
+    int len;
+    volatile bool *cancel;
+} wifirx_t;
 
-static void b64_feed(b64_t *c, obuf_t *o, const uint8_t *p, size_t n) {
-    static const char tab[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    for (size_t i = 0; i < n; i++) {
-        c->b[c->n++] = p[i];
-        if (c->n == 3) {
-            char out[4] = {
-                tab[c->b[0] >> 2],
-                tab[((c->b[0] & 3) << 4) | (c->b[1] >> 4)],
-                tab[((c->b[1] & 15) << 2) | (c->b[2] >> 6)],
-                tab[c->b[2] & 63],
-            };
-            ob_raw(o, out, 4);
-            c->n = 0;
+static esp_err_t wifi_event(esp_http_client_event_t *ev) {
+    if (ev->event_id == HTTP_EVENT_ON_DATA && ev->user_data) {
+        wifirx_t *rx = (wifirx_t *)ev->user_data;
+        if (rx->cancel && *rx->cancel) return ESP_FAIL;
+        if (ev->data_len > 0 && rx->buf && rx->cap > 0) {
+            int room = rx->cap - 1 - rx->len;
+            int n = ev->data_len < room ? ev->data_len : room;
+            if (n > 0) {
+                memcpy(rx->buf + rx->len, ev->data, (size_t)n);
+                rx->len += n;
+                rx->buf[rx->len] = 0;
+            }
         }
+    } else if (ev->user_data) {
+        wifirx_t *rx = (wifirx_t *)ev->user_data;
+        if (rx->cancel && *rx->cancel) return ESP_FAIL;
+    }
+    return ESP_OK;
+}
+
+static void wifi_set_extra_headers(esp_http_client_handle_t c, const char *extra) {
+    const char *p = extra ? extra : "";
+    while (*p) {
+        const char *e = strstr(p, "\r\n");
+        if (!e) break;
+        const char *colon = memchr(p, ':', (size_t)(e - p));
+        if (colon && colon > p) {
+            char name[48], val[160];
+            int nl = (int)(colon - p);
+            if (nl >= (int)sizeof(name)) nl = (int)sizeof(name) - 1;
+            memcpy(name, p, (size_t)nl);
+            name[nl] = 0;
+            const char *v = colon + 1;
+            while (v < e && (*v == ' ' || *v == '\t')) v++;
+            int vl = (int)(e - v);
+            if (vl >= (int)sizeof(val)) vl = (int)sizeof(val) - 1;
+            memcpy(val, v, (size_t)vl);
+            val[vl] = 0;
+            esp_http_client_set_header(c, name, val);
+        }
+        p = e + 2;
     }
 }
 
-static void b64_done(b64_t *c, obuf_t *o) {
-    static const char tab[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    if (c->n == 1) {
-        char out[4] = {tab[c->b[0] >> 2], tab[(c->b[0] & 3) << 4], '=', '='};
-        ob_raw(o, out, 4);
-    } else if (c->n == 2) {
-        char out[4] = {
-            tab[c->b[0] >> 2],
-            tab[((c->b[0] & 3) << 4) | (c->b[1] >> 4)],
-            tab[(c->b[1] & 15) << 2],
-            '=',
-        };
-        ob_raw(o, out, 4);
+static volatile bool s_cancel_req;
+
+static int wifi_http(const char *method, const char *path, const char *extra_headers,
+                     const uint8_t *body, size_t body_len,
+                     char *rx, int rxcap, int timeout_ms) {
+    if (!netcfg_connected()) return -1;
+    char url[192];
+    snprintf(url, sizeof(url), "%s%s", CLOUD_BASE, path);
+    bool is_post = method && strcmp(method, "POST") == 0;
+    wifirx_t wrx = { rx, rxcap, 0, &s_cancel_req };
+    if (rx && rxcap > 0) rx[0] = 0;
+    esp_http_client_config_t cfg = {
+        .url = url,
+        .method = is_post ? HTTP_METHOD_POST : HTTP_METHOD_GET,
+        .timeout_ms = timeout_ms,
+        .disable_auto_redirect = true,
+        .buffer_size = 1024,
+        .buffer_size_tx = 512,
+        .crt_bundle_attach = esp_crt_bundle_attach,
+        .user_data = &wrx,
+        .event_handler = wifi_event,
+    };
+    esp_http_client_handle_t c = esp_http_client_init(&cfg);
+    if (!c) return -1;
+    if (extra_headers && *extra_headers)
+        wifi_set_extra_headers(c, extra_headers);
+    int code = -1;
+    if (is_post && body && body_len > 0) {
+        /* Chunked manual POST: writing a big body in one mbedtls_ssl_write
+         * makes the hardware AES DMA path allocate 2x1600 B internal blocks
+         * per TLS record, which can fail on this tight internal RAM build.
+         * 512-byte writes keep each AES scratch allocation small while still
+         * sending Content-Length correctly. */
+        esp_http_client_set_header(c, "Content-Type", "application/json");
+        esp_err_t err = esp_http_client_open(c, (int)body_len);
+        if (err == ESP_OK) {
+            size_t off = 0;
+            while (off < body_len) {
+                if (s_cancel_req) { err = ESP_FAIL; break; }
+                int n = (int)((body_len - off) > 512 ? 512 : (body_len - off));
+                int w = esp_http_client_write(c, (const char *)body + off, n);
+                if (w <= 0) { err = ESP_FAIL; break; }
+                off += (size_t)w;
+            }
+            if (err == ESP_OK) {
+                int64_t hlen = esp_http_client_fetch_headers(c);
+                if (hlen < 0) err = ESP_FAIL;
+            }
+            if (err == ESP_OK) {
+                code = esp_http_client_get_status_code(c);
+                int total = 0;
+                char drain[64];
+                int rd_err = 0;
+                for (;;) {
+                    int r;
+                    if (rx && rxcap > 0 && total < rxcap - 1) {
+                        r = esp_http_client_read(c, rx + total, rxcap - 1 - total);
+                    } else {
+                        r = esp_http_client_read(c, drain, (int)sizeof(drain));
+                    }
+                    if (r < 0) { rd_err = 1; break; }
+                    if (r == 0) break;
+                    if (rx && rxcap > 0 && total < rxcap - 1)
+                        total += r;
+                }
+                if (rx && rxcap > 0) rx[total < rxcap ? total : rxcap - 1] = 0;
+                if (rd_err) code = -1;
+            }
+            esp_http_client_close(c);
+        }
+    } else {
+        if (is_post) {
+            esp_http_client_set_header(c, "Content-Type", "application/json");
+            esp_http_client_set_post_field(c,
+                (const char *)(body ? body : (const uint8_t *)""), (int)body_len);
+        }
+        esp_err_t err = esp_http_client_perform(c);
+        code = err == ESP_OK ? esp_http_client_get_status_code(c) : -1;
+        if (rx && rxcap > 0) rx[wrx.len < rxcap ? wrx.len : rxcap - 1] = 0;
     }
-    c->n = 0;
+    esp_http_client_cleanup(c);
+    if (code <= 0) ESP_LOGW(TAG, "wifi http transport failed");
+    return code > 0 ? code : -1;
 }
 
-static float track_start_f(const track_t *t) {
-    float sf = 0;
-    if (!t || !t->geo || t->nscale <= 1e-9f) return 0;
-    geo_ref_t r = {t->glat0, t->glon0};
-    float mx, my, sdist, ddist;
-    geo_meters(&r, t->line_lat, t->line_lon, &mx, &my);
-    pt_t q = {mx * t->nscale + t->nox, my * t->nscale + t->noy};
-    if (track_project(t, q, &sdist, &ddist)) sf = sdist / (float)t->N;
-    return sf;
+static int cell_http(const char *method, const char *path, const char *extra_headers,
+                     const uint8_t *body, size_t body_len,
+                     char *rx, int rxcap, int timeout_ms) {
+    if (!ml307c_online()) return -1;
+    int code = 0, total = 0;
+    int cap = rxcap > 1 ? rxcap - 1 : 0;
+    int rc = ml307c_http_request_ex(method, path, extra_headers,
+                                    (const char *)(body ? body : (const uint8_t *)""),
+                                    (int)body_len, rx, cap, &code, &total, timeout_ms);
+    if (rc != 0 || code <= 0) return -1;
+    if (rx && rxcap > 0) {
+        int n = total < cap ? total : cap;
+        if (n < 0) n = 0;
+        rx[n] = 0;
+    }
+    return code;
 }
 
-static bool add_track(obuf_t *o, const track_t *t, int slot, bool *first) {
-    if (!*first) ob_char(o, ',');
-    *first = false;
-    float sf = track_start_f(t);
-    ob_printf(o, "{\"local_id\":%d,\"payload\":{\"id\":%d,\"name\":", slot, slot);
-    ob_json(o, t->name);
-    ob_printf(o, ",\"geo\":%d,\"length_m\":%.1f,\"width\":%.1f,"
-                 "\"start_width\":%.1f,\"start_f\":%.4f,\"reverse\":%d,"
-                 "\"start_offset\":%.2f,\"start\":{\"lat\":%.7f,\"lon\":%.7f,"
-                 "\"hdg\":%.3f},\"glat0\":%.7f,\"glon0\":%.7f,"
-                 "\"nscale\":%.9f,\"nox\":%.6f,\"noy\":%.6f,\"sections\":[",
-              t->geo ? 1 : 0, (double)t->lengthM, (double)t->widthM,
-              (double)t->start_width, (double)sf, t->reverse ? 1 : 0,
-              (double)t->start_offset, t->line_lat, t->line_lon,
-              (double)t->line_hdg, t->glat0, t->glon0, (double)t->nscale,
-              (double)t->nox, (double)t->noy);
-    for (int i = 0; i < t->nsec && i < MAX_SECTIONS; i++)
-        ob_printf(o, "%s%.5f", i ? "," : "", (double)t->sections[i]);
-    ob_puts(o, "],\"points\":[");
-    for (int i = 0; i < t->N && i < TRK_N; i++)
-        ob_printf(o, "%s[%.4f,%.4f]", i ? "," : "", (double)t->points[i].x,
-                  (double)t->points[i].y);
-    ob_puts(o, "]}}");
-    return o->ok;
+static int cloud_http_request(const char *what, const char *method, const char *path,
+                              const char *extra_headers,
+                              const uint8_t *body, size_t body_len,
+                              char *rx, int rxcap, int *out_total,
+                              int timeout_ms, int *route_out) {
+    int route = s_route;
+    *route_out = 0;
+    if (out_total) *out_total = 0;
+    if (rx && rxcap > 0) rx[0] = 0;
+    s_cancel_req = false;
+    int code = -1;
+    if (route == 1) {
+        code = wifi_http(method, path, extra_headers, body, body_len, rx, rxcap, timeout_ms);
+        if (code > 0) *route_out = 1;
+    } else if (route == 2) {
+        code = cell_http(method, path, extra_headers, body, body_len, rx, rxcap, timeout_ms);
+        if (code > 0) *route_out = 2;
+    } else {
+        bool tried_wifi = false;
+        if (netcfg_connected()) {
+            tried_wifi = true;
+            code = wifi_http(method, path, extra_headers, body, body_len, rx, rxcap, timeout_ms);
+            if (code > 0) *route_out = 1;
+        }
+        if (code < 0 && ml307c_online()) {
+            code = cell_http(method, path, extra_headers, body, body_len, rx, rxcap, timeout_ms);
+            if (code > 0) *route_out = 2;
+        }
+        (void)tried_wifi;
+    }
+    if (out_total && rx) {
+        *out_total = (int)strlen(rx);
+    }
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    s_last_http = code > 0 ? code : 0;
+    s_last_route = *route_out;
+    xSemaphoreGive(s_mtx);
+    if (code > 0)
+        ESP_LOGI(TAG, "%s -> HTTP %d via %s", what, code,
+                 *route_out == 1 ? "wifi" : *route_out == 2 ? "4g" : "-");
+    else
+        ESP_LOGW(TAG, "%s transport failed (route=%s)", what,
+                 *route_out == 1 ? "wifi" : *route_out == 2 ? "4g" : "-");
+    return code;
 }
 
-static bool add_log(obuf_t *o, const histrec_t *r, int idx, bool *first) {
-    if (!*first) ob_char(o, ',');
-    *first = false;
-    ob_printf(o, "{\"local_index\":%d,\"payload\":{\"index\":%d,\"track_name\":",
-              idx, idx);
-    ob_json(o, r->trackName);
-    ob_puts(o, ",\"date\":");
-    ob_json(o, r->date);
-    ob_printf(o, ",\"mode\":%d,\"duration\":%.3f,\"laps\":%d,\"best\":%.3f,"
-                 "\"best_index\":%d,\"has_best\":%d,\"vehicle\":%d,\"lap_times\":[",
-              r->mode, (double)r->duration, r->lapCount, (double)r->bestTime,
-              r->bestIndex, r->hasBest ? 1 : 0, r->vehicle);
-    for (int i = 0; i < r->lapCount; i++)
-        ob_printf(o, "%s%.3f", i ? "," : "", (double)(r->lapTime ? r->lapTime[i] : 0.0f));
-    ob_puts(o, "],\"trace\":[");
-    pt_t *tr = NULL;
-    int ntr = 0;
-    const pt_t *tp = r->trace;
-    if (!tp || r->nTrace <= 0) {
-        tr = (pt_t *)heap_caps_malloc(sizeof(pt_t) * TRACE_MAX,
-                                       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        if (tr) { ntr = log_store_build_trace(r->raw_slot, tr, TRACE_MAX); tp = tr; }
-    } else ntr = r->nTrace;
-    for (int i = 0; i < ntr && i < TRACE_MAX; i++)
-        ob_printf(o, "%s[%.5f,%.5f]", i ? "," : "", (double)tp[i].x,
-                  (double)tp[i].y);
-    if (tr) free(tr);
-    ob_puts(o, "]}}");
-    return o->ok;
+static bool json_bool_key(const char *json, const char *key, bool *out) {
+    if (!json || !key) return false;
+    char pat[48];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(json, pat);
+    if (!p) return false;
+    p += strlen(pat);
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != ':') return false;
+    p++;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (strncmp(p, "true", 4) == 0) { if (out) *out = true; return true; }
+    if (strncmp(p, "false", 5) == 0) { if (out) *out = false; return true; }
+    return false;
 }
 
-static int64_t session_lap1_cutoff(int slot, const race_hdr_t *h) {
-    if (h->lap_count < 1) return 0;
+static bool json_u32_key(const char *json, const char *key, uint32_t *out) {
+    if (!json || !key) return false;
+    char pat[48];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(json, pat);
+    if (!p) return false;
+    p += strlen(pat);
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != ':') return false;
+    p++;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (!isdigit((unsigned char)*p)) return false;
+    char *end = NULL;
+    unsigned long v = strtoul(p, &end, 10);
+    if (end == p) return false;
+    if (out) *out = (uint32_t)v;
+    return true;
+}
+
+/* ------------------------------------------------------------------ */
+/* HTTP operations: register / state / upload                          */
+/* ------------------------------------------------------------------ */
+
+static void set_bound_state(bool known, bool bound) {
+    bool changed = false;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    if (s_bound_known != known || s_bound != bound) changed = true;
+    s_bound_known = known;
+    s_bound = bound;
+    if (known && changed) s_nvs_dirty |= NVS_DIRTY_BOUND;
+    xSemaphoreGive(s_mtx);
+}
+
+static void update_scalar_field(uint32_t *field, uint32_t v) {
+    if (v && *field != v) {
+        *field = v;
+        s_nvs_dirty |= NVS_DIRTY_SCALARS;
+    }
+}
+
+static bool mark_local_uuid_uploaded(const rb_uuid_t *id) {
+    /* Called from the PSRAM-stack worker: memory-only (local existence is
+     * checked/pruned later by the main-task poll). */
+    bool changed = false;
+    if (!s_mtx || !s_recs) return false;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    int idx = rec_find_locked(id);
+    if (idx < 0 || s_recs[idx].state != CLOUD_ST_UPLOADED || s_recs[idx].err != CLOUD_ERR_NONE) {
+        rec_set_locked(id, CLOUD_ST_UPLOADED, CLOUD_ERR_NONE);
+        s_nvs_dirty |= NVS_DIRTY_REC;
+        changed = true;
+    }
+    xSemaphoreGive(s_mtx);
+    return changed;
+}
+
+static int op_register(void) {
+    char body[192];
+    int blen = snprintf(body, sizeof(body),
+        "{\"device_uid\":\"%s\",\"board\":\"%s\",\"fw\":\"%s\"}",
+        s_uid, CLOUD_BOARD, CLOUD_FW);
+    char xh[96];
+    snprintf(xh, sizeof(xh), "X-Device-Secret: %s\r\n", s_secret);
+    int route = 0;
+    char path[96];
+    snprintf(path, sizeof(path), "/api/device/v2/register");
+    int code = cloud_http_request("register", "POST", path, xh,
+                                  (const uint8_t *)body, (size_t)blen,
+                                  (char *)s_rx, CLOUD_RX_CAP, NULL,
+                                  CLOUD_REG_TIMEOUT_MS, &route);
+    bool bound = false;
+    bool have_bound = false;
+    if (code == 200 && s_rx) {
+        have_bound = json_bool_key((const char *)s_rx, "bound", &bound);
+        if (have_bound) set_bound_state(true, bound);
+        set_status_msg(bound ? "REGISTER OK BOUND" : "REGISTER OK UNBOUND");
+        xSemaphoreTake(s_mtx, portMAX_DELAY);
+        s_last_err = CLOUD_ERR_NONE;
+        s_reg_ok = true;
+        xSemaphoreGive(s_mtx);
+    } else if (code == 401) {
+        xSemaphoreTake(s_mtx, portMAX_DELAY);
+        s_reg_ok = false;
+        xSemaphoreGive(s_mtx);
+        xSemaphoreTake(s_mtx, portMAX_DELAY);
+        s_last_err = CLOUD_ERR_AUTH;
+        xSemaphoreGive(s_mtx);
+        set_status_msg("REGISTER AUTH FAILED");
+    } else if (code > 0) {
+        xSemaphoreTake(s_mtx, portMAX_DELAY);
+        s_last_err = CLOUD_ERR_HTTP;
+        s_reg_ok = false;
+        xSemaphoreGive(s_mtx);
+        set_status_msg("REGISTER FAILED");
+    } else {
+        xSemaphoreTake(s_mtx, portMAX_DELAY);
+        s_last_err = CLOUD_ERR_NET;
+        s_reg_ok = false;
+        xSemaphoreGive(s_mtx);
+        set_status_msg("REGISTER NO NETWORK");
+    }
+    return code;
+}
+
+static int op_state(void) {
+    char path[128];
+    snprintf(path, sizeof(path), "/api/device/v2/devices/%s/state", s_uid);
+    char xh[96];
+    snprintf(xh, sizeof(xh), "X-Device-Secret: %s\r\n", s_secret);
+    int route = 0;
+    int code = cloud_http_request("state", "GET", path, xh, NULL, 0,
+                                  (char *)s_rx, CLOUD_RX_CAP, NULL,
+                                  CLOUD_STATE_TIMEOUT_MS, &route);
+    if (code == 200 && s_rx) {
+        const char *js = (const char *)s_rx;
+        bool bound = false;
+        if (json_bool_key(js, "bound", &bound)) set_bound_state(true, bound);
+        uint32_t rev = 0, dv = 0;
+        xSemaphoreTake(s_mtx, portMAX_DELAY);
+        if (json_u32_key(js, "revision", &rev)) update_scalar_field(&s_revision, rev);
+        if (json_u32_key(js, "data_version", &dv)) update_scalar_field(&s_dataver, dv);
+        s_last_err = CLOUD_ERR_NONE;
+        xSemaphoreGive(s_mtx);
+        /* Reconcile every session_uuid listed in the state response. */
+        bool rec_changed = false;
+        const char *p = js;
+        while ((p = strstr(p, "\"session_uuid\"")) != NULL) {
+            const char *q = strchr(p + 14, ':');
+            if (!q) break;
+            q++;
+            while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
+            if (*q != '"') { p += 14; continue; }
+            q++;
+            const char *e = strchr(q, '"');
+            if (!e || e - q >= 40) break;
+            char ubuf[40];
+            memcpy(ubuf, q, (size_t)(e - q));
+            ubuf[e - q] = 0;
+            rb_uuid_t u;
+            if (rb_uuid_parse(ubuf, &u) && mark_local_uuid_uploaded(&u)) rec_changed = true;
+            p = e + 1;
+        }
+        (void)rec_changed;
+        set_status_msg("STATE OK");
+    } else if (code == 401) {
+        xSemaphoreTake(s_mtx, portMAX_DELAY);
+        s_last_err = CLOUD_ERR_AUTH;
+        xSemaphoreGive(s_mtx);
+        set_status_msg("STATE AUTH FAILED");
+    } else if (code > 0) {
+        xSemaphoreTake(s_mtx, portMAX_DELAY);
+        s_last_err = CLOUD_ERR_HTTP;
+        xSemaphoreGive(s_mtx);
+        set_status_msg("STATE FAILED");
+    } else {
+        xSemaphoreTake(s_mtx, portMAX_DELAY);
+        s_last_err = CLOUD_ERR_NET;
+        xSemaphoreGive(s_mtx);
+        set_status_msg("STATE NO NETWORK");
+    }
+    return code;
+}
+
+/* ---- CSV -> gzip -> base64 ---------------------------------------- */
+
+static int64_t cloud_lap1_cutoff_ms(int slot, const race_hdr_t *h) {
+    if (!h || h->lap_count < 1) return 0;
     race_lap_t lap;
     if (!race_store_get_lap(slot, 1, &lap) || lap.time <= 0.0f) return 0;
     int64_t last = -1;
-    for (uint32_t i = 0; i < h->sample_count; i++) {
-        race_sample_t sm;
-        if (!race_store_read_sample(slot, (int)i, &sm)) break;
-        if (sm.lap == 1 && (sm.flags & 1)) last = sm.t_ms;
+    if (lap.samples > 0 && lap.sample_end < h->sample_count) {
+        race_sample_v2_t sm;
+        if (race_store_read_sample_v2(slot, (int)lap.sample_end, &sm) &&
+            sm.lap == 1 && (sm.flags & 1))
+            last = sm.t_ms;
+    }
+    if (last < 0) {
+        const uint32_t CHUNK = 512;
+        race_sample_v2_t *buf = (race_sample_v2_t *)heap_caps_malloc(
+            sizeof(race_sample_v2_t) * CHUNK, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (buf) {
+            for (uint32_t off = 0; off < h->sample_count; ) {
+                uint32_t want = h->sample_count - off;
+                if (want > CHUNK) want = CHUNK;
+                uint32_t got = race_store_read_samples(slot, off, want, buf);
+                if (!got) break;
+                for (uint32_t k = 0; k < got; k++)
+                    if (buf[k].lap == 1 && (buf[k].flags & 1)) last = buf[k].t_ms;
+                off += got;
+            }
+            free(buf);
+        }
     }
     if (last < 0) return 0;
     int64_t cut = last - (int64_t)(lap.time * 1000.0f);
     return cut > 0 ? cut : 0;
 }
 
-static bool add_session(obuf_t *o, int slot, const race_hdr_t *h, bool *first) {
-    if (!*first) ob_char(o, ',');
-    *first = false;
+typedef struct {
+    dynbuf *out;
+    uint8_t carry[3];
+    int ncarry;
+    uint32_t gzip_bytes;
+    uint32_t gzip_crc;
+    bool ok;
+} b64ctx_t;
+
+static const char *B64_TAB =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+static bool b64_emit(void *ctx, const uint8_t *data, size_t len) {
+    b64ctx_t *c = (b64ctx_t *)ctx;
+    if (!c || !c->ok) return false;
+    c->gzip_crc = cloud_crc32(c->gzip_crc, data, len);
+    c->gzip_bytes += (uint32_t)len;
+    for (size_t i = 0; i < len; i++) {
+        c->carry[c->ncarry++] = data[i];
+        if (c->ncarry == 3) {
+            uint32_t v = ((uint32_t)c->carry[0] << 16) |
+                         ((uint32_t)c->carry[1] << 8) | c->carry[2];
+            char o[4] = { B64_TAB[(v >> 18) & 63], B64_TAB[(v >> 12) & 63],
+                          B64_TAB[(v >> 6) & 63], B64_TAB[v & 63] };
+            db_raw(c->out, o, 4);
+            if (!c->out->ok) { c->ok = false; return false; }
+            c->ncarry = 0;
+        }
+    }
+    return true;
+}
+
+static void b64_flush(b64ctx_t *c) {
+    if (!c || !c->ok) return;
+    if (c->ncarry == 1) {
+        uint32_t v = (uint32_t)c->carry[0] << 16;
+        char o[4] = { B64_TAB[(v >> 18) & 63], B64_TAB[(v >> 12) & 63], '=', '=' };
+        db_raw(c->out, o, 4);
+    } else if (c->ncarry == 2) {
+        uint32_t v = ((uint32_t)c->carry[0] << 16) | ((uint32_t)c->carry[1] << 8);
+        char o[4] = { B64_TAB[(v >> 18) & 63], B64_TAB[(v >> 12) & 63],
+                      B64_TAB[(v >> 6) & 63], '=' };
+        db_raw(c->out, o, 4);
+    }
+    c->ncarry = 0;
+    if (!c->out->ok) c->ok = false;
+}
+
+typedef struct {
+    rb_gzip_t *gz;
+    uint32_t bytes;
+    uint32_t crc;
+    uint32_t yield_bytes;
+} csvsink_t;
+
+static bool csv_write(csvsink_t *s, const char *line, int n) {
+    if (n <= 0) return true;
+    s->bytes += (uint32_t)n;
+    s->yield_bytes += (uint32_t)n;
+    s->crc = cloud_crc32(s->crc, (const uint8_t *)line, (size_t)n);
+    bool ok = rb_gzip_write(s->gz, (const uint8_t *)line, (size_t)n);
+    if (s->yield_bytes >= 8192) {
+        s->yield_bytes = 0;
+        /* Let the idle task feed the task watchdog during long builds. */
+        vTaskDelay(pdMS_TO_TICKS(1));
+    }
+    return ok;
+}
+
+static bool build_payload_for_session(const rb_uuid_t *id, dynbuf *body, cloud_build_t *st) {
+    memset(st, 0, sizeof(*st));
+    int slot = -1;
+    race_hdr_t h;
+    if (!race_store_find_session(id, &slot, &h)) return false;
     uint32_t nlaps = 0;
     race_lap_t *laps = race_store_load_laps(slot, &nlaps);
+    track_t *tr = (track_t *)heap_caps_malloc(sizeof(track_t),
+                                              MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    bool has_track = false;
+    int tslot = -1;
+    if (tr) {
+        if (!rb_uuid_is_zero(&h.track_id)) {
+            tslot = tstore_find_slot_by_uuid(&h.track_id, tr);
+            if (tslot >= 0 && tr->N > 0) has_track = true;
+        }
+        if (!has_track && rb_uuid_is_zero(&h.track_id) && h.track_slot < TSTORE_EXT_SLOTS) {
+            if (tstore_load(h.track_slot, tr) && tr->N > 0) {
+                tslot = h.track_slot;
+                has_track = true;
+            }
+        }
+        if (!has_track && h.track_slot < TSTORE_EXT_SLOTS) {
+            if (tstore_load(h.track_slot, tr) && tr->N > 0 &&
+                (rb_uuid_is_zero(&tr->id) || rb_uuid_equal(&tr->id, &h.track_id))) {
+                tslot = h.track_slot;
+                has_track = true;
+            }
+        }
+        if (has_track && tslot < 0) tslot = h.track_slot;
+    }
+    st->has_track = has_track;
+
+    char sid[40], tid[40], rid[40], chash[65];
+    rb_uuid_format(&h.session_id, sid, sizeof(sid));
+    rb_uuid_format(&h.track_id, tid, sizeof(tid));
+    rb_uuid_format(&h.track_revision_id, rid, sizeof(rid));
+    hex_bytes(h.data_hash, 32, chash);
+
+    db_puts(body, "{\"fw\":\"");
+    db_puts(body, CLOUD_FW);
+    db_puts(body, "\",\"board\":\"");
+    db_puts(body, CLOUD_BOARD);
+    db_puts(body, "\"");
+    if (has_track && tr) {
+        char tuuid[40], trev[40], tpar[40];
+        rb_uuid_format(&tr->id, tuuid, sizeof(tuuid));
+        rb_uuid_format(&tr->rev_id, trev, sizeof(trev));
+        bool has_parent = !rb_uuid_is_zero(&tr->parent_rev_id);
+        if (has_parent) rb_uuid_format(&tr->parent_rev_id, tpar, sizeof(tpar));
+        float start_f = 0;
+        if (tr->geo && tr->nscale > 1e-9f) {
+            geo_ref_t r = { tr->glat0, tr->glon0 };
+            float mx, my, sdist, ddist;
+            geo_meters(&r, tr->line_lat, tr->line_lon, &mx, &my);
+            pt_t q = { mx * tr->nscale + tr->nox, my * tr->nscale + tr->noy };
+            if (track_project(tr, q, &sdist, &ddist)) start_f = sdist / (float)tr->N;
+        }
+        db_printf(body, ",\"track\":{\"local_id\":%d,\"payload\":{\"id\":%d,"
+                        "\"uuid\":\"%s\",\"version\":%u,\"revision_id\":\"%s\",",
+                  tslot, tslot, tuuid, (unsigned)tr->revision, trev);
+        if (has_parent) db_printf(body, "\"parent_revision_id\":\"%s\",", tpar);
+        db_puts(body, "\"name\":");
+        db_json_str(body, tr->name);
+        db_printf(body, ",\"geo\":%d,\"length_m\":%.1f,\"width\":%.1f,"
+                        "\"start_width\":%.1f,\"start_f\":%.4f,\"reverse\":%d,"
+                        "\"start_offset\":%.2f,\"glat0\":%.7f,\"glon0\":%.7f,"
+                        "\"nscale\":%.9f,\"nox\":%.6f,\"noy\":%.6f,\"sections\":[",
+                  tr->geo ? 1 : 0, (double)tr->lengthM, (double)tr->widthM,
+                  (double)tr->start_width, (double)start_f, tr->reverse ? 1 : 0,
+                  (double)tr->start_offset, tr->glat0, tr->glon0,
+                  (double)tr->nscale, (double)tr->nox, (double)tr->noy);
+        int nsec = tr->nsec;
+        if (nsec > MAX_SECTIONS) nsec = MAX_SECTIONS;
+        for (int i = 0; i < nsec; i++)
+            db_printf(body, "%s%.5f", i ? "," : "", (double)tr->sections[i]);
+        db_puts(body, "],\"points\":[");
+        for (int i = 0; i < tr->N; i++)
+            db_printf(body, "%s[%.4f,%.4f]", i ? "," : "",
+                      (double)tr->points[i].x, (double)tr->points[i].y);
+        db_puts(body, "]}}");
+    }
     uint32_t del_mask = 0;
     if (laps) {
         for (uint32_t i = 0; i < nlaps && i < 32; i++)
             if (laps[i].flags & 1) del_mask |= (1u << i);
     }
-    ob_printf(o, "{\"local_slot\":%d,\"payload\":{\"slot\":%d,\"id\":%lu,"
-                 "\"track\":%u,\"track_name\":",
-              slot, slot, (unsigned long)h->id, h->track_slot);
-    ob_json(o, h->track_name);
-    ob_printf(o, ",\"start\":%lu,\"duration_ms\":%lu,\"samples\":%lu,"
-                 "\"laps\":%u,\"deleted_laps\":%u,\"lap_times\":[",
-              (unsigned long)h->start_epoch, (unsigned long)h->duration_ms,
-              (unsigned long)h->sample_count, (unsigned)h->lap_count, del_mask);
-    for (uint32_t i = 0; i < nlaps && i < h->lap_count; i++)
-        ob_printf(o, "%s%.3f", i ? "," : "",
-                  (double)((laps && (laps[i].flags & 1)) ? 0.0f : (laps ? laps[i].time : 0.0f)));
-    ob_puts(o, "]},\"csv_b64\":\"");
+    db_printf(body,
+        ",\"session\":{\"local_slot\":%d,\"payload\":{\"slot\":%d,\"id\":%lu,"
+        "\"session_uuid\":\"%s\",\"track\":%u,\"track_uuid\":\"%s\","
+        "\"track_revision_id\":\"%s\",\"track_version\":%lu,\"track_name\":",
+        slot, slot, (unsigned long)h.id, sid, (unsigned)h.track_slot, tid, rid,
+        (unsigned long)h.track_revision);
+    db_json_str(body, h.track_name);
+    db_printf(body,
+        ",\"start\":%lu,\"end\":%lu,\"duration_ms\":%lu,\"samples\":%lu,"
+        "\"sample_size\":%u,\"laps\":%lu,\"deleted_laps\":%u,\"lap_times\":[",
+        (unsigned long)h.start_epoch, (unsigned long)h.end_epoch,
+        (unsigned long)h.duration_ms, (unsigned long)h.sample_count,
+        (unsigned)(h.sample_size ? h.sample_size : RACE_SAMPLE_V3_SIZE),
+        (unsigned long)h.lap_count, (unsigned)del_mask);
+    for (uint32_t i = 0; i < nlaps; i++)
+        db_printf(body, "%s%.3f", i ? "," : "",
+                  (double)((laps[i].flags & 1) ? 0.0f : laps[i].time));
+    db_puts(body, "],\"lap_ids\":[");
+    for (uint32_t i = 0; i < nlaps; i++) {
+        char lid[40];
+        rb_uuid_format(&laps[i].id, lid, sizeof(lid));
+        db_printf(body, "%s\"%s\"", i ? "," : "", lid);
+    }
+    db_printf(body, "],\"content_hash\":\"%s\"},\"csv_gzip_b64\":\"", chash);
+    if (!body->ok) {
+        free(laps);
+        free(tr);
+        return false;
+    }
 
-    b64_t b64 = {0};
-    char line[256];
+    b64ctx_t bc;
+    memset(&bc, 0, sizeof(bc));
+    bc.out = body;
+    bc.gzip_crc = 0xFFFFFFFFu;
+    bc.ok = true;
+    rb_gzip_t *gz = rb_gzip_begin(b64_emit, &bc);
+    if (!gz) {
+        free(laps);
+        free(tr);
+        return false;
+    }
+    csvsink_t sink = { gz, 0, 0xFFFFFFFFu, 0 };
+    bool ok = true;
+    char line[512];
     int n = snprintf(line, sizeof(line),
         "Format,3\nSession title,\"%s\"\nSession type,Lap timing\nTrack name,\"%s\"\n"
-        "timestamp,fragment_id,lap_number,elapsed_time,latitude,longitude,speed\n"
-        "unix time,,,s,deg,deg,m/s\n"
-        ",,,,100: gps,100: gps,100: gps\n", h->track_name, h->track_name);
-    b64_feed(&b64, o, (const uint8_t *)line, (size_t)n);
-
-    int64_t l1cut = session_lap1_cutoff(slot, h);
-    uint32_t per = h->lap_count ? ((uint32_t)h->lap_count * 96u) : 96u;
-    uint32_t step = h->sample_count > per ? (h->sample_count + per - 1) / per : 1;
-    if (step < 1) step = 1;
-    uint32_t seen = 0;
-    for (uint32_t i = 0; i < h->sample_count; i++) {
-        race_sample_t sm;
-        if (!race_store_read_sample(slot, (int)i, &sm)) break;
-        if (sm.lap == 0 || sm.lap > h->lap_count) continue;
-        if (!(sm.flags & 1)) continue;
-        if (sm.lap == 1 && (int64_t)sm.t_ms < l1cut) continue;
-        if (laps && sm.lap <= nlaps && (laps[sm.lap - 1].flags & 1)) continue;
-        if ((seen++ % step) != 0) continue;
-        n = snprintf(line, sizeof(line), "%.3f,0,%u,%.3f,%.7f,%.7f,%.3f\n",
-                     (double)h->start_epoch + sm.t_ms / 1000.0, sm.lap,
-                     sm.t_ms / 1000.0, sm.lat_e7 / 1e7, sm.lon_e7 / 1e7,
-                     sm.speed10 / 36.0);
-        b64_feed(&b64, o, (const uint8_t *)line, (size_t)n);
+        "timestamp,fragment_id,lap_number,elapsed_time,latitude,longitude,speed,gps_accuracy_m,satellites,fix_type\n"
+        "unix time,,,s,deg,deg,m/s,m,,count\n"
+        ",,,,100: gps,100: gps,100: gps,100: gps,100: gps,100: gps\n",
+        h.track_name, h.track_name);
+    ok = csv_write(&sink, line, n);
+    uint32_t hdr_crc = cloud_crc32(0xFFFFFFFFu, (const uint8_t *)line, (size_t)n) ^ 0xFFFFFFFFu;
+    uint32_t row0_crc = 0, rowN_crc = 0, rowc = 0;
+    int64_t l1cut = cloud_lap1_cutoff_ms(slot, &h);
+    const uint32_t CHUNK = 512;
+    race_sample_v2_t *smp = NULL;
+    if (ok) {
+        smp = (race_sample_v2_t *)heap_caps_malloc(
+            sizeof(race_sample_v2_t) * CHUNK, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!smp) ok = false;
     }
-    b64_done(&b64, o);
-    ob_puts(o, "\"}");
+    for (uint32_t off = 0; ok && off < h.sample_count; ) {
+        uint32_t want = h.sample_count - off;
+        if (want > CHUNK) want = CHUNK;
+        uint32_t got = race_store_read_samples(slot, off, want, smp);
+        if (!got) break;
+        for (uint32_t k = 0; k < got && ok; k++) {
+            race_sample_v2_t *sm = &smp[k];
+            if (sm->lap == 0 || sm->lap > h.lap_count) continue;
+            if (sm->lap == 1 && (int64_t)sm->t_ms < l1cut) continue;
+            if (laps && sm->lap <= nlaps && (laps[sm->lap - 1].flags & 1)) continue;
+            n = snprintf(line, sizeof(line),
+                "%.3f,0,%u,%.3f,%.7f,%.7f,%.3f,%.2f,%u,%u\n",
+                (double)h.start_epoch + sm->t_ms / 1000.0, sm->lap,
+                sm->t_ms / 1000.0, sm->lat_e7 / 1e7, sm->lon_e7 / 1e7,
+                sm->speed10 / 36.0,
+                sm->accuracy_cm == 0xFFFFu ? -1.0 : sm->accuracy_cm / 100.0,
+                sm->sats, sm->fix_type);
+            uint32_t rc = cloud_crc32(0xFFFFFFFFu, (const uint8_t *)line, (size_t)n) ^ 0xFFFFFFFFu;
+            if (rowc == 0) row0_crc = rc;
+            rowN_crc = rc;
+            rowc++;
+            ok = csv_write(&sink, line, n);
+        }
+        off += got;
+    }
+    free(smp);
     free(laps);
-    return o->ok;
+    free(tr);
+    if (ok) ok = rb_gzip_finish(gz);
+    rb_gzip_free(gz);
+    if (ok) b64_flush(&bc);
+    if (ok) db_puts(body, "\"}}");
+    if (!ok || !body->ok || !bc.ok) {
+        ESP_LOGW(TAG, "payload build failed slot=%d", slot);
+        return false;
+    }
+    st->csv_bytes = sink.bytes;
+    st->csv_crc = sink.crc ^ 0xFFFFFFFFu;
+    st->gzip_bytes = bc.gzip_bytes;
+    st->gzip_crc = bc.gzip_crc ^ 0xFFFFFFFFu;
+    st->body_bytes = (uint32_t)body->len;
+    st->samples = h.sample_count;
+    st->hdr_crc = hdr_crc;
+    st->row0_crc = row0_crc;
+    st->rowN_crc = rowN_crc;
+    st->rows = rowc;
+    return true;
 }
 
-static bool build_payload(void) {
-    obuf_t o = {0};
-    o.ok = true;
-    ob_printf(&o, "{\"device_uid\":\"%s\",\"device_secret\":\"%s\",\"since\":0,"
-                  "\"tracks\":[", s_uid, s_secret);
-    int tracks = 0, sessions = 0, logs = 0;
-    bool first = true;
+/* ---- single-session upload ---------------------------------------- */
 
-    track_t *t = (track_t *)heap_caps_malloc(sizeof(track_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (t) {
-        int *slots = (int *)heap_caps_malloc(sizeof(int) * TSTORE_EXT_SLOTS,
-                                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        if (slots) {
-            int ns = tstore_slots(slots, TSTORE_EXT_SLOTS);
-            for (int i = 0; i < ns; i++) {
-                if (!tstore_load(slots[i], t)) continue;
-                if (!add_track(&o, t, slots[i], &first)) break;
-                tracks++;
-            }
-            free(slots);
-        }
-        free(t);
-    }
-    if (!o.ok) goto fail;
+typedef struct {
+    uint32_t body_bytes;
+    uint32_t csv_bytes;
+    uint32_t gzip_bytes;
+    uint32_t csv_crc;
+    uint32_t gzip_crc;
+    uint32_t elapsed_ms;
+    bool has_track;
+    bool already;
+} cloud_upload_info_t;
 
-    ob_puts(&o, "],\"logs\":[");
-    first = true;
-    histrec_t *arr = NULL;
-    int nrec = log_store_load_all(&arr);
-    if (arr) {
-        for (int i = 0; i < nrec; i++) {
-            if (!add_log(&o, &arr[i], i, &first)) break;
-            logs++;
-        }
-        log_store_free_all(arr, nrec);
-    }
-    if (!o.ok) goto fail;
+static void update_rate(bool wifi, uint32_t bytes, uint32_t ms) {
+    if (ms < 1) ms = 1;
+    uint64_t rate = (uint64_t)bytes * 1000u / ms;
+    uint64_t min_rate = wifi ? CLOUD_RATEWIFI_MIN : CLOUD_RATE4G_MIN;
+    if (rate < min_rate) rate = min_rate;
+    if (rate > 4u * 1024u * 1024u) rate = 4u * 1024u * 1024u;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    if (wifi) s_ratewifi = (uint32_t)rate;
+    else s_rate4g = (uint32_t)rate;
+    s_nvs_dirty |= NVS_DIRTY_RATES;
+    xSemaphoreGive(s_mtx);
+}
 
-    ob_puts(&o, "],\"sessions\":[");
-    first = true;
-    int raw_count = race_store_count();
-    for (int i = 0; i < raw_count; i++) {
-        race_hdr_t h;
-        if (!race_store_info(i, &h)) continue;
-        if (!add_session(&o, i, &h, &first)) break;
-        sessions++;
-    }
-    if (!o.ok) goto fail;
-    ob_puts(&o, "],\"command_acks\":[]}");
-
-    s_upload_bytes = (uint32_t)o.len;
-    s_body = o.p;
-    s_body_len = o.len;
-    s_track_count = tracks;
-    s_session_count = sessions;
-    s_log_count = logs;
-    ESP_LOGI(TAG, "prepared %u bytes: %d tracks, %d sessions, %d logs",
-             (unsigned)o.len, tracks, sessions, logs);
-    return true;
-
-fail:
-    ESP_LOGW(TAG, "payload build failed at %u bytes", (unsigned)o.len);
-    free(o.p);
-    return false;
+static void save_last_sync(uint32_t bytes) {
+    time_t now = time(NULL);
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    s_last_time = (int64_t)now;
+    s_last_size = bytes;
+    s_nvs_dirty |= NVS_DIRTY_LAST;
+    xSemaphoreGive(s_mtx);
 }
 
 typedef struct {
-    char *buf;
-    int cap;
-    int len;
-} rxbuf_t;
+    rb_uuid_t id;
+    dynbuf body;
+    cloud_build_t st;
+    int rc;              /* 0 ok, 1 not found, 2 build failed */
+    int slot;
+    TaskHandle_t task;
+    SemaphoreHandle_t ready;
+} build_job_t;
 
-static esp_err_t http_event(esp_http_client_event_t *ev) {
-    if (ev->event_id == HTTP_EVENT_ON_DATA && ev->user_data && ev->data_len > 0) {
-        rxbuf_t *rx = (rxbuf_t *)ev->user_data;
-        if (rx->buf && rx->len + ev->data_len < rx->cap) {
-            memcpy(rx->buf + rx->len, ev->data, (size_t)ev->data_len);
-            rx->len += ev->data_len;
-            rx->buf[rx->len] = 0;
-        }
-    }
-    return ESP_OK;
-}
-
-static int http_req(const char *path, bool post, const uint8_t *body, int blen,
-                    char *rx, int rxcap) {
-    char url[192];
-    snprintf(url, sizeof(url), "%s%s", CLOUD_BASE, path);
-    rxbuf_t rxb = {rx, rxcap, 0};
-    if (rx && rxcap > 0) rx[0] = 0;
-    esp_http_client_config_t cfg = {
-        .url = url,
-        .method = post ? HTTP_METHOD_POST : HTTP_METHOD_GET,
-        .timeout_ms = 30000,
-        .disable_auto_redirect = true,
-        .buffer_size = 2048,
-        .buffer_size_tx = 1024,
-        .crt_bundle_attach = esp_crt_bundle_attach,
-        .user_data = &rxb,
-        .event_handler = http_event,
-    };
-    esp_http_client_handle_t c = esp_http_client_init(&cfg);
-    if (!c) return -1;
-    if (s_secret[0]) esp_http_client_set_header(c, "X-Device-Secret", s_secret);
-    if (post) {
-        esp_http_client_set_header(c, "Content-Type", "application/json");
-        esp_http_client_set_post_field(c, (const char *)(body ? body : (const uint8_t *)""), blen);
-    }
-    esp_err_t err = esp_http_client_perform(c);
-    int code = err == ESP_OK ? esp_http_client_get_status_code(c) : -1;
-    if (err != ESP_OK) ESP_LOGW(TAG, "%s failed: %s", path, esp_err_to_name(err));
-    else ESP_LOGI(TAG, "%s -> %d", path, code);
-    esp_http_client_cleanup(c);
-    return code;
-}
-
-static bool register_device(void) {
-    char body[320];
-    int n = snprintf(body, sizeof(body),
-        "{\"device_uid\":\"%s\",\"device_secret\":\"%s\","
-        "\"board\":\"ESP32-S3\",\"fw\":\"cloud-1\"}", s_uid, s_secret);
-    return http_req("/api/device/v1/register", true, (const uint8_t *)body, n, NULL, 0) == 200;
-}
-
-static int b64_value(char c) {
-    if (c >= 'A' && c <= 'Z') return c - 'A';
-    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-    if (c >= '0' && c <= '9') return c - '0' + 52;
-    if (c == '+') return 62;
-    if (c == '/') return 63;
-    return -1;
-}
-
-static bool name_decode(const char *in, char *out, int cap) {
-    int val = 0, bits = -8, n = 0;
-    for (const char *p = in; p && *p && *p != '='; p++) {
-        int v = b64_value(*p);
-        if (v < 0) return false;
-        val = (val << 6) | v;
-        bits += 6;
-        if (bits >= 0) {
-            if (n < cap - 1) out[n++] = (char)((val >> bits) & 0xFF);
-            bits -= 8;
-        }
-    }
-    out[n] = 0;
-    return n > 0;
-}
-
-static void apply_track_command(int cid, int local, float sf, float width,
-                                float offset, int reverse, const char *name_b64) {
-    track_t *t = (track_t *)heap_caps_malloc(sizeof(track_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!t) return;
-    if (!tstore_load(local, t)) {
-        free(t);
-        char path[160];
-        snprintf(path, sizeof(path), "/api/device/v1/ack?uid=%s&id=%d", s_uid, cid);
-        http_req(path, true, NULL, 0, NULL, 0);
-        return;
-    }
-    char old_name[48];
-    snprintf(old_name, sizeof(old_name), "%s", t->name);
-    char new_name[49];
-    bool has_name = name_b64 && name_b64[0] && name_decode(name_b64, new_name, sizeof(new_name));
-    if (has_name) snprintf(t->name, sizeof(t->name), "%s", new_name);
-    if (width < 1.0f) width = 1.0f;
-    if (width > 50.0f) width = 50.0f;
-    if (offset < -50.0f) offset = -50.0f;
-    if (offset > 50.0f) offset = 50.0f;
-    sf = fmodf(sf, 1.0f);
-    if (sf < 0) sf += 1.0f;
-    t->start_width = width;
-    t->start_offset = offset;
-    t->reverse = reverse ? 1 : 0;
-    if (t->geo && t->nscale > 1e-9f) {
-        pt_t q = track_point_at(t, sf);
-        pt_t a = track_point_at(t, sf - 0.004f);
-        pt_t b = track_point_at(t, sf + 0.004f);
-        float hdg = atan2f(b.y - a.y, b.x - a.x);
-        if (t->reverse) hdg += (float)M_PI;
-        float offn = t->start_offset * t->nscale;
-        q.x += sinf(hdg) * offn;
-        q.y += -cosf(hdg) * offn;
-        geo_ref_t r = {t->glat0, t->glon0};
-        geo_from_meters(&r, (q.x - t->nox) / t->nscale,
-                        (q.y - t->noy) / t->nscale,
-                        &t->line_lat, &t->line_lon);
-        t->line_hdg = hdg;
-    }
-    int old_slot = local;
-    bool ok = tstore_commit(&local, t);
-    if (ok) {
-        if (has_name && strcmp(old_name, t->name) != 0) {
-            log_store_rename(old_name, t->name);
-            race_store_rename(old_name, t->name);
-            if (g.log) {
-                for (int i = 0; i < g.nlog; i++)
-                    if (strcmp(g.log[i].trackName, old_name) == 0)
-                        snprintf(g.log[i].trackName, sizeof(g.log[i].trackName), "%s", t->name);
-            }
-        }
-        for (int i = 0; i < g.ntracks; i++)
-            if (g.tracks[i].store_slot == old_slot) g.tracks[i] = *t;
-        if (g.engine_valid && g.engine.track && g.engine.track->store_slot == old_slot)
-            *g.engine.track = *t;
-        char path[160];
-        snprintf(path, sizeof(path), "/api/device/v1/ack?uid=%s&id=%d", s_uid, cid);
-        http_req(path, true, NULL, 0, NULL, 0);
-        ESP_LOGI(TAG, "applied track command %d to slot %d", cid, local);
-    }
-    free(t);
-}
-
-static void pull_commands(void) {
-    char path[192];
-    char *rx = (char *)heap_caps_malloc(16384, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!rx) return;
-    snprintf(path, sizeof(path), "/api/device/v1/commands?uid=%s", s_uid);
-    if (http_req(path, false, NULL, 0, rx, 16384) != 200) {
-        free(rx);
-        return;
-    }
-    char *line = rx;
-    while (line && *line) {
-        char *nl = strchr(line, '\n');
-        if (nl) *nl = 0;
-        int cid, local, reverse;
-        float sf, width, offset;
-        char name_b64[72] = {0};
-        int got = sscanf(line, "%d|%d|%f|%f|%f|%d|%63s", &cid, &local, &sf,
-                         &width, &offset, &reverse, name_b64);
-        if (got >= 6) {
-            apply_track_command(cid, local, sf, width, offset, reverse, name_b64);
-        }
-        line = nl ? nl + 1 : NULL;
-    }
-    free(rx);
-}
-
-static void sync_task(void *arg) {
-    (void)arg;
-    int code = http_req("/api/device/v1/sync?nodata=1", true, s_body,
-                        (int)s_body_len, NULL, 0);
-    char msg[48];
-    uint32_t bytes = s_upload_bytes;
-    if (code == 200) {
-        save_last_sync(bytes);
-        snprintf(msg, sizeof(msg), "CLOUD SYNC OK");
-        pull_commands();
+/* Runs with an INTERNAL-RAM stack: race_store/tstore/ext-flash accesses are
+ * only safe with a DRAM stack while the SPI flash cache is disabled. */
+static void build_job_task(void *arg) {
+    build_job_t *job = (build_job_t *)arg;
+    int slot = -1;
+    race_hdr_t h;
+    if (!race_store_find_session(&job->id, &slot, &h)) {
+        job->rc = 1;
+        job->slot = -1;
     } else {
-        snprintf(msg, sizeof(msg), "CLOUD SYNC FAILED %d", code);
+        job->slot = slot;
+        job->rc = build_payload_for_session(&job->id, &job->body, &job->st) ? 0 : 2;
     }
-    free(s_body);
-    s_body = NULL;
-    s_body_len = 0;
-    s_upload_bytes = 0;
-    s_running = false;
-    set_result(msg);
-    vTaskDelete(NULL);
+    ESP_LOGI(TAG, "builder slot=%d rc=%d body=%u stack_free=%u",
+             job->slot, job->rc, (unsigned)job->body.len,
+             (unsigned)uxTaskGetStackHighWaterMark(NULL));
+    xSemaphoreGive(job->ready);
+    /* Do not touch `job` after signalling: the worker deletes this task. */
+    for (;;) vTaskDelay(portMAX_DELAY);
 }
 
-void cloud_sync_start(void) {
-    taskENTER_CRITICAL(&s_mux);
-    if (!s_ready || s_running) {
-        taskEXIT_CRITICAL(&s_mux);
+static int build_payload_via_task(const rb_uuid_t *id, dynbuf *body, cloud_build_t *st, int *slot_out) {
+    db_init(body);
+    memset(st, 0, sizeof(*st));
+    build_job_t *job = (build_job_t *)heap_caps_calloc(1, sizeof(*job),
+                                                      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!job) return -1;
+    job->id = *id;
+    db_init(&job->body);
+    job->ready = xSemaphoreCreateBinary();
+    if (!job->ready) { free(job); return -1; }
+    /* INTERNAL-RAM stack (flash-safe) and internal TCB; WithCaps frees both. */
+    if (xTaskCreatePinnedToCoreWithCaps(build_job_task, "cloud_build", CLOUD_BUILD_STACK,
+                                        job, 2, &job->task, 0,
+                                        MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) != pdPASS) {
+        vSemaphoreDelete(job->ready);
+        free(job);
+        return -1;
+    }
+    xSemaphoreTake(job->ready, portMAX_DELAY);
+    vTaskDeleteWithCaps(job->task);
+    job->task = NULL;
+    int rc = job->rc;
+    if (slot_out) *slot_out = job->slot;
+    *body = job->body;
+    *st = job->st;
+    if (rc != 0) db_free(body);
+    vSemaphoreDelete(job->ready);
+    free(job);
+    return rc;
+}
+
+static int op_upload_one(const rb_uuid_t *id, bool notify, cloud_upload_info_t *info,
+                         char *msg, int msglen) {
+    memset(info, 0, sizeof(*info));
+    dynbuf body;
+    cloud_build_t bst;
+    int slot = -1;
+    int brc = build_payload_via_task(id, &body, &bst, &slot);
+    if (brc == 1) {
+        if (msg && msglen > 0) snprintf(msg, (size_t)msglen, "NONE");
+        rec_set(id, CLOUD_ST_UNSYNCED, CLOUD_ERR_NONE, true);
+        return -1;
+    }
+    if (brc != 0) {
+        rec_set(id, CLOUD_ST_FAILED, CLOUD_ERR_BUILD, true);
+        bool nf = take_notify_match(id);
+        if (nf && notify) queue_toast("UPLOAD FAILED");
+        xSemaphoreTake(s_mtx, portMAX_DELAY);
+        s_last_err = CLOUD_ERR_BUILD;
+        xSemaphoreGive(s_mtx);
+        if (msg && msglen > 0) snprintf(msg, (size_t)msglen, "BUILD FAILED");
+        return -1;
+    }
+    info->body_bytes = bst.body_bytes;
+    info->csv_bytes = bst.csv_bytes;
+    info->gzip_bytes = bst.gzip_bytes;
+    info->csv_crc = bst.csv_crc;
+    info->gzip_crc = bst.gzip_crc;
+    info->has_track = bst.has_track;
+
+    char path[160];
+    snprintf(path, sizeof(path), "/api/device/v2/devices/%s/sessions", s_uid);
+    char xh[96];
+    snprintf(xh, sizeof(xh), "X-Device-Secret: %s\r\n", s_secret);
+    int route = 0;
+    int64_t t0 = esp_timer_get_time();
+    int code = cloud_http_request("upload", "POST", path, xh, body.p, body.len,
+                                  (char *)s_rx, CLOUD_RX_CAP, NULL,
+                                  CLOUD_UPLOAD_TIMEOUT_MS, &route);
+    int64_t t1 = esp_timer_get_time();
+    uint32_t ms = (uint32_t)((t1 - t0) / 1000);
+    if (ms < 1) ms = 1;
+    info->elapsed_ms = ms;
+    ESP_LOGI(TAG, "upload slot=%d http=%d route=%d csv=%u gzip=%u body=%u ms=%u",
+             slot, code, route, (unsigned)bst.csv_bytes, (unsigned)bst.gzip_bytes,
+             (unsigned)bst.body_bytes, (unsigned)ms);
+
+    bool notify_me = take_notify_match(id);
+    (void)notify_me;
+    int result = code;
+    if (code == 200) {
+        bool already = false;
+        uint32_t rev = 0, dv = 0;
+        if (s_rx) {
+            json_bool_key((const char *)s_rx, "already", &already);
+            json_u32_key((const char *)s_rx, "revision", &rev);
+            json_u32_key((const char *)s_rx, "data_version", &dv);
+        }
+        info->already = already;
+        xSemaphoreTake(s_mtx, portMAX_DELAY);
+        if (rev) update_scalar_field(&s_revision, rev);
+        if (dv) update_scalar_field(&s_dataver, dv);
+        s_last_err = CLOUD_ERR_NONE;
+        s_last_upload_us = t1;
+        s_last_upload_bytes = bst.body_bytes;
+        s_last_upload_ms = ms;
+        xSemaphoreGive(s_mtx);
+        rec_set(id, CLOUD_ST_UPLOADED, CLOUD_ERR_NONE, true);
+        update_rate(route == 1, bst.body_bytes, ms);
+        save_last_sync(bst.body_bytes);
+        set_status_msg(already ? "UPLOAD ALREADY" : "UPLOAD OK");
+        if (notify && notify_me) queue_toast("CLOUD UPLOAD OK");
+        if (msg && msglen > 0) snprintf(msg, (size_t)msglen, "OK already=%d", already ? 1 : 0);
+        goto done;
+    }
+    if (code == 409 && s_rx && strstr((const char *)s_rx, "object_exists")) {
+        int sc = op_state();
+        (void)sc;
+        if (cloud_sync_session_state(id) == CLOUD_ST_UPLOADED) {
+            xSemaphoreTake(s_mtx, portMAX_DELAY);
+            s_last_err = CLOUD_ERR_NONE;
+            s_last_upload_us = t1;
+            s_last_upload_bytes = bst.body_bytes;
+            s_last_upload_ms = ms;
+            xSemaphoreGive(s_mtx);
+            update_rate(route == 1, bst.body_bytes, ms);
+            set_status_msg("UPLOAD EXISTS IN CLOUD");
+            if (notify && notify_me) queue_toast("CLOUD UPLOAD OK");
+            if (msg && msglen > 0) snprintf(msg, (size_t)msglen, "OK object_exists");
+            result = 200;
+        } else {
+            rec_set(id, CLOUD_ST_FAILED, CLOUD_ERR_OBJECT_EXISTS, true);
+            xSemaphoreTake(s_mtx, portMAX_DELAY);
+            s_last_err = CLOUD_ERR_OBJECT_EXISTS;
+            xSemaphoreGive(s_mtx);
+            set_status_msg("UPLOAD OBJECT EXISTS");
+            if (notify && notify_me) queue_toast("UPLOAD FAILED");
+            if (msg && msglen > 0) snprintf(msg, (size_t)msglen, "OBJECT EXISTS");
+            result = 409;
+        }
+        goto done;
+    }
+    if (code == 409 && s_rx && strstr((const char *)s_rx, "device_not_bound")) {
+        set_bound_state(true, false);
+        rec_set(id, CLOUD_ST_PENDING, CLOUD_ERR_NOT_BOUND, true);
+        xSemaphoreTake(s_mtx, portMAX_DELAY);
+        s_last_err = CLOUD_ERR_NOT_BOUND;
+        s_state_next_us = 0;
+        s_reg_next_us = 0;
+        xSemaphoreGive(s_mtx);
+        set_status_msg("DEVICE NOT BOUND");
+        if (notify && notify_me) queue_toast("NOT BOUND - BIND IN APP");
+        if (msg && msglen > 0) snprintf(msg, (size_t)msglen, "NOT BOUND");
+        result = 409;
+        goto done;
+    }
+    if (code == 401) {
+        rec_set(id, CLOUD_ST_FAILED, CLOUD_ERR_AUTH, true);
+        xSemaphoreTake(s_mtx, portMAX_DELAY);
+        s_last_err = CLOUD_ERR_AUTH;
+        xSemaphoreGive(s_mtx);
+        set_status_msg("UPLOAD AUTH FAILED");
+        if (notify && notify_me) queue_toast("UPLOAD FAILED");
+        if (msg && msglen > 0) snprintf(msg, (size_t)msglen, "AUTH FAILED");
+        result = 401;
+        goto done;
+    }
+    uint8_t er = code < 0 ? CLOUD_ERR_NET : (code >= 500 ? CLOUD_ERR_SERVER : CLOUD_ERR_HTTP);
+    rec_set(id, CLOUD_ST_FAILED, er, true);
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    s_last_err = er;
+    xSemaphoreGive(s_mtx);
+    set_status_msg(code < 0 ? "UPLOAD NO NETWORK" : "UPLOAD FAILED");
+    if (notify && notify_me) queue_toast("UPLOAD FAILED");
+    if (msg && msglen > 0) snprintf(msg, (size_t)msglen, "HTTP %d", code);
+done:
+    db_free(&body);
+    return result;
+}
+
+/* ------------------------------------------------------------------ */
+/* enqueue / prompts / debug                                           */
+/* ------------------------------------------------------------------ */
+
+static bool find_hdr_for_id(const rb_uuid_t *id, race_hdr_t *h) {
+    int slot = -1;
+    if (!id || rb_uuid_is_zero(id)) return false;
+    return race_store_find_session(id, &slot, h);
+}
+
+bool cloud_sync_latest_session(rb_uuid_t *out) {
+    int n = race_store_count();
+    bool ok = false;
+    uint32_t best_epoch = 0;
+    race_hdr_t best;
+    for (int i = 0; i < n; i++) {
+        race_hdr_t h;
+        if (!race_store_info(i, &h)) continue;
+        if (h.valid != 1 || h.lap_count == 0) continue;
+        if (!ok || h.start_epoch >= best_epoch) {
+            best_epoch = h.start_epoch;
+            best = h;
+            ok = true;
+        }
+    }
+    if (!ok) return false;
+    if (out) *out = best.session_id;
+    return true;
+}
+
+static uint32_t estimate_seconds(uint32_t bytes, bool wifi) {
+    uint32_t rate;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    rate = wifi ? s_ratewifi : s_rate4g;
+    xSemaphoreGive(s_mtx);
+    if (wifi) {
+        if (rate < CLOUD_RATEWIFI_MIN) rate = CLOUD_RATEWIFI_DEF;
+        uint64_t sec = ((uint64_t)bytes + rate - 1u) / rate;
+        if (sec < 1) sec = 1;
+        if (sec > 99999) sec = 99999;
+        return (uint32_t)sec;
+    }
+    if (rate < CLOUD_RATE4G_MIN) rate = CLOUD_RATE4G_DEF;
+    uint64_t sec = ((uint64_t)bytes + rate - 1u) / rate;
+    sec += CLOUD_4G_FIXED_OVERHEAD_S;      /* TLS handshake + 4G RTT/setup */
+    if (sec < 1) sec = 1;
+    if (sec > 99999) sec = 99999;
+    return (uint32_t)sec;
+}
+
+/* Compact ETA: "~45S" below 100 s, then "~1M2S" / "~2M" (ZH: "~1分2秒"). */
+static void fmt_eta(char *out, int cap, uint32_t sec, bool zh) {
+    if (!out || cap <= 0) return;
+    if (sec < 60) {
+        snprintf(out, (size_t)cap, zh ? "~%u秒" : "~%uS", (unsigned)sec);
         return;
     }
-    s_running = true;
-    s_ready = false;
-    taskEXIT_CRITICAL(&s_mux);
-    if (xTaskCreate(sync_task, "cloud_sync", 12288, NULL, 4, NULL) != pdPASS) {
-        s_running = false;
-        set_result("CLOUD TASK FAILED");
+    uint32_t m = sec / 60u, s = sec % 60u;
+    if (m > 999) m = 999;
+    if (s == 0) snprintf(out, (size_t)cap, zh ? "~%u分" : "~%uM", (unsigned)m);
+    else snprintf(out, (size_t)cap, zh ? "~%u分%u秒" : "~%uM%uS", (unsigned)m, (unsigned)s);
+}
+
+void cloud_sync_prompt_text(const rb_uuid_t *session_id, char *out, int cap) {
+    if (!out || cap <= 0) return;
+    out[0] = 0;
+    race_hdr_t h;
+    if (!find_hdr_for_id(session_id, &h)) {
+        snprintf(out, (size_t)cap, "UPLOAD TO CLOUD?");
+        return;
+    }
+    uint64_t est64 = (uint64_t)h.sample_count * 19u + 10240u;
+    if (est64 > 0xFFFFFFFFu) est64 = 0xFFFFFFFFu;
+    uint32_t est = (uint32_t)est64;
+    uint32_t kb = (est + 1023u) / 1024u;
+    bool wifi, cell, net;
+    if (s_dbg_prompt_net >= 0) {
+        wifi = s_dbg_prompt_net == 1;
+        cell = s_dbg_prompt_net == 2;
+        net = wifi || cell;
+    } else {
+        wifi = netcfg_connected();
+        cell = ml307c_online();
+        net = !g.power_save && (wifi || cell);
+    }
+    bool zh = i18n_is_zh();
+    bool unbound = cloud_sync_bound_known() && !cloud_sync_bound();
+    if (net) {
+        uint32_t sec = estimate_seconds(est, wifi);
+        char eta[24];
+        fmt_eta(eta, sizeof eta, sec, zh);
+        if (zh) {
+            if (wifi) snprintf(out, (size_t)cap, "上传到云端？\n约%uKB  WIFI %s", (unsigned)kb, eta);
+            else snprintf(out, (size_t)cap, "上传到云端？\n约%uKB  4G %s", (unsigned)kb, eta);
+        } else {
+            if (wifi) snprintf(out, (size_t)cap, "UPLOAD TO CLOUD?\n~%uKB  WIFI %s", (unsigned)kb, eta);
+            else snprintf(out, (size_t)cap, "UPLOAD TO CLOUD?\n~%uKB  4G %s", (unsigned)kb, eta);
+        }
+    } else {
+        if (zh) snprintf(out, (size_t)cap, "上传到云端？\n约%uKB  无网络", (unsigned)kb);
+        else snprintf(out, (size_t)cap, "UPLOAD TO CLOUD?\n~%uKB  NO NETWORK", (unsigned)kb);
+    }
+    if (unbound) {
+        int len = (int)strlen(out);
+        if (zh) snprintf(out + len, (size_t)(cap > len ? cap - len : 0), "\n未绑定 - 请先绑定设备");
+        else snprintf(out + len, (size_t)(cap > len ? cap - len : 0), "\nUNBOUND - BIND IN APP");
+    } else if (!net) {
+        int len = (int)strlen(out);
+        if (zh) snprintf(out + len, (size_t)(cap > len ? cap - len : 0), "\n是=入队 否=仅本地");
+        else snprintf(out + len, (size_t)(cap > len ? cap - len : 0), "\nYES QUEUE / NO LOCAL");
     }
 }
 
-void cloud_sync_cancel(void) {
-    taskENTER_CRITICAL(&s_mux);
-    s_ready = false;
-    s_prompted = true;
-    taskEXIT_CRITICAL(&s_mux);
-    free(s_body);
-    s_body = NULL;
-    s_body_len = 0;
-    s_upload_bytes = 0;
+bool cloud_sync_enqueue(const rb_uuid_t *session_id, bool notify) {
+    race_hdr_t h;
+    if (!s_inited || !find_hdr_for_id(session_id, &h)) return false;
+    rec_set(session_id, CLOUD_ST_PENDING, CLOUD_ERR_NONE, true);
+    if (notify) set_notify_uuid(session_id, true);
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    s_upload_next_us = 0;
+    s_upload_backoff_s = CLOUD_BACKOFF_MIN;
+    xSemaphoreGive(s_mtx);
+    flush_nvs_dirty();                 /* enqueue runs in the main task */
+    if (s_task) xTaskNotifyGive(s_task);
+    return true;
 }
 
-static void clear_snapshot(void) {
-    free(s_body);
-    s_body = NULL;
-    s_body_len = 0;
-    s_upload_bytes = 0;
-    s_ready = false;
+void cloud_sync_request_state(void) {
+    if (!s_inited) return;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    s_state_next_us = 0;
+    s_state_backoff_s = CLOUD_BACKOFF_MIN;
+    xSemaphoreGive(s_mtx);
+    if (s_task) xTaskNotifyGive(s_task);
+}
+
+void cloud_sync_request_register(void) {
+    if (!s_inited) return;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    s_reg_next_us = 0;
+    s_reg_backoff_s = CLOUD_BACKOFF_MIN;
+    xSemaphoreGive(s_mtx);
+    if (s_task) xTaskNotifyGive(s_task);
+}
+
+void cloud_sync_retry_now(void) {
+    if (!s_inited) return;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    s_upload_next_us = 0;
+    s_upload_backoff_s = CLOUD_BACKOFF_MIN;
+    s_state_next_us = 0;
+    s_state_backoff_s = CLOUD_BACKOFF_MIN;
+    s_reg_next_us = 0;
+    s_reg_backoff_s = CLOUD_BACKOFF_MIN;
+    xSemaphoreGive(s_mtx);
+    if (s_task) xTaskNotifyGive(s_task);
+}
+
+/* ------------------------------------------------------------------ */
+/* worker                                                              */
+/* ------------------------------------------------------------------ */
+
+static int next_backoff(int cur) {
+    int n = cur * 2;
+    if (n < CLOUD_BACKOFF_MIN) n = CLOUD_BACKOFF_MIN;
+    if (n > CLOUD_BACKOFF_MAX) n = CLOUD_BACKOFF_MAX;
+    return n;
+}
+
+static void prune_missing_records(void) {
+    if (!s_mtx || !s_recs) return;
+    rb_uuid_t *ids = (rb_uuid_t *)heap_caps_malloc(
+        sizeof(rb_uuid_t) * CLOUD_MAX_REC, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    uint8_t *del = (uint8_t *)heap_caps_malloc(CLOUD_MAX_REC, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!ids || !del) { free(ids); free(del); return; }
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    int n = s_nrecs;
+    for (int i = 0; i < n; i++) memcpy(ids[i].b, s_recs[i].uuid, 16);
+    xSemaphoreGive(s_mtx);
+    bool any = false;
+    for (int i = 0; i < n; i++) {
+        race_hdr_t h;
+        del[i] = find_hdr_for_id(&ids[i], &h) ? 0 : 1;
+        if (del[i]) any = true;
+    }
+    if (any) {
+        int removed = 0;
+        xSemaphoreTake(s_mtx, portMAX_DELAY);
+        for (int i = 0; i < n; i++) {
+            if (!del[i]) continue;
+            int idx = rec_find_locked(&ids[i]);
+            if (idx >= 0) { rec_set_locked(&ids[i], CLOUD_ST_UNSYNCED, 0); removed++; }
+        }
+        n = s_nrecs;
+        if (removed > 0) s_nvs_dirty |= NVS_DIRTY_REC;
+        xSemaphoreGive(s_mtx);
+        ESP_LOGI(TAG, "pruned %d removed session marker(s), %d left", removed, n);
+    }
+    free(ids);
+    free(del);
+}
+
+static bool next_pending_uuid(rb_uuid_t *out) {
+    bool found = false;
+    if (!s_mtx || !s_recs) return false;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    for (int i = 0; i < s_nrecs; i++) {
+        if (s_recs[i].state == CLOUD_ST_PENDING || s_recs[i].state == CLOUD_ST_FAILED) {
+            memcpy(out->b, s_recs[i].uuid, 16);
+            found = true;
+            break;
+        }
+    }
+    xSemaphoreGive(s_mtx);
+    return found;
+}
+
+static bool nav_busy(void) {
+    return g.cur == SC_NAV && g.entered;
 }
 
 static void cloud_task(void *arg) {
     (void)arg;
-    bool connected = false;
-    bool health = false;
     for (;;) {
-        if (!wifi_ok()) {
-            if (connected) {
-                connected = false;
-                health = false;
-                if (!s_running) {
-                    s_prompted = false;
-                    clear_snapshot();
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
+        if (!s_inited) continue;
+        if (s_dbg_pause) continue;
+        if (g.power_save) { s_net_was_up = false; continue; }
+        bool wifi = netcfg_connected();
+        bool cell = ml307c_online();
+        bool net = wifi || cell;
+        if (!net) { s_net_was_up = false; continue; }
+        if (nav_busy() && s_route == 0) continue;   /* keep WiFi TLS from competing with nav */
+        int64_t now = esp_timer_get_time();
+        if (!s_net_was_up) {
+            s_net_was_up = true;
+            xSemaphoreTake(s_mtx, portMAX_DELAY);
+            s_reg_next_us = 0;
+            s_state_next_us = 0;
+            s_reg_backoff_s = CLOUD_BACKOFF_MIN;
+            s_state_backoff_s = CLOUD_BACKOFF_MIN;
+            xSemaphoreGive(s_mtx);
+        }
+
+        int64_t reg_due, state_due, up_due;
+        bool bound_known, bound, reg_ok;
+        xSemaphoreTake(s_mtx, portMAX_DELAY);
+        reg_due = s_reg_next_us;
+        state_due = s_state_next_us;
+        up_due = s_upload_next_us;
+        bound_known = s_bound_known;
+        bound = s_bound;
+        reg_ok = s_reg_ok;
+        xSemaphoreGive(s_mtx);
+
+        if (now >= reg_due) {
+            if (xSemaphoreTake(s_op_mtx, pdMS_TO_TICKS(300)) == pdTRUE) {
+                int code = op_register();
+                xSemaphoreGive(s_op_mtx);
+                xSemaphoreTake(s_mtx, portMAX_DELAY);
+                if (code == 200) {
+                    s_reg_backoff_s = CLOUD_BACKOFF_MIN;
+                    s_reg_next_us = esp_timer_get_time() + 6LL * 3600LL * 1000000LL;
+                    if (s_bound) s_state_next_us = 0;
+                    else {
+                        int b = s_reg_backoff_s;
+                        s_reg_next_us = esp_timer_get_time() + (int64_t)b * 1000000LL;
+                        if (s_state_next_us > s_reg_next_us) s_state_next_us = s_reg_next_us;
+                        s_reg_backoff_s = next_backoff(b);
+                    }
+                } else {
+                    int b = s_reg_backoff_s;
+                    s_reg_next_us = esp_timer_get_time() + (int64_t)b * 1000000LL;
+                    s_reg_backoff_s = next_backoff(b);
                 }
+                xSemaphoreGive(s_mtx);
             }
-            vTaskDelay(pdMS_TO_TICKS(2000));
             continue;
         }
-        if (!connected) {
-            connected = true;
-            health = false;
-            if (!s_running) {
-                s_prompted = false;
-                clear_snapshot();
-            }
-            ESP_LOGI(TAG, "wifi connected, probing cloud");
-        }
-        if (!health) {
-            int hc = http_req("/healthz", false, NULL, 0, NULL, 0);
-            if (hc == 200) {
-                health = true;
-                if (!register_device()) {
-                    health = false;
-                    ESP_LOGW(TAG, "device register failed");
-                    vTaskDelay(pdMS_TO_TICKS(15000));
-                    continue;
+        if (now >= state_due && reg_ok) {
+            if (xSemaphoreTake(s_op_mtx, pdMS_TO_TICKS(300)) == pdTRUE) {
+                int code = op_state();
+                xSemaphoreGive(s_op_mtx);
+                xSemaphoreTake(s_mtx, portMAX_DELAY);
+                if (code == 200) {
+                    if (s_bound) {
+                        s_state_backoff_s = CLOUD_BACKOFF_MIN;
+                        s_state_next_us = esp_timer_get_time() + 120LL * 1000000LL;
+                    } else {
+                        int b = s_state_backoff_s;
+                        s_state_next_us = esp_timer_get_time() + (int64_t)b * 1000000LL;
+                        s_state_backoff_s = next_backoff(b);
+                    }
+                } else {
+                    int b = s_state_backoff_s;
+                    s_state_next_us = esp_timer_get_time() + (int64_t)b * 1000000LL;
+                    s_state_backoff_s = next_backoff(b);
                 }
-            } else {
-                vTaskDelay(pdMS_TO_TICKS(15000));
-                continue;
+                xSemaphoreGive(s_mtx);
+            }
+            continue;
+        }
+        if (bound_known && !bound) {
+            /* Wait for account binding (periodic register/state recheck above). */
+            continue;
+        }
+        if (now >= up_due) {
+            rb_uuid_t id;
+            if (next_pending_uuid(&id)) {
+                if (xSemaphoreTake(s_op_mtx, pdMS_TO_TICKS(300)) == pdTRUE) {
+                    cloud_upload_info_t info;
+                    char msg[32];
+                    int code = op_upload_one(&id, true, &info, msg, sizeof(msg));
+                    xSemaphoreGive(s_op_mtx);
+                    xSemaphoreTake(s_mtx, portMAX_DELAY);
+                    if (code == 200) {
+                        s_upload_backoff_s = CLOUD_BACKOFF_MIN;
+                        s_upload_next_us = esp_timer_get_time();
+                    } else {
+                        int b = s_upload_backoff_s;
+                        s_upload_next_us = esp_timer_get_time() + (int64_t)b * 1000000LL;
+                        s_upload_backoff_s = next_backoff(b);
+                        if (code == 409 && s_last_err == CLOUD_ERR_NOT_BOUND) {
+                            s_state_next_us = 0;
+                            s_reg_next_us = 0;
+                        }
+                    }
+                    xSemaphoreGive(s_mtx);
+                }
             }
         }
-        if (health && !s_ready && !s_prompted && !s_running) {
-            if (build_payload()) {
-                s_ready = true;
-            } else {
-                s_prompted = true;
-                set_result("CLOUD PREP FAILED");
-            }
-        }
-        vTaskDelay(pdMS_TO_TICKS(5000));
     }
 }
 
 void cloud_sync_init(void) {
+    if (s_inited) return;
+    s_mtx = xSemaphoreCreateMutex();
+    s_op_mtx = xSemaphoreCreateMutex();
+    s_rx = (uint8_t *)heap_caps_malloc(CLOUD_RX_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!s_mtx || !s_op_mtx || !s_rx) {
+        ESP_LOGE(TAG, "cloud init alloc failed");
+        return;
+    }
+    s_rx[0] = 0;
     identity_load();
-    ESP_LOGI(TAG, "uid=%s direct cloud disabled", s_uid);
+    s_inited = true;
+    prune_missing_records();
+    flush_nvs_dirty();
+    BaseType_t ok = xTaskCreatePinnedToCoreWithCaps(cloud_task, "cloud", 24576, NULL, 3,
+                                                    &s_task, 0,
+                                                    MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (ok != pdPASS) {
+        ok = xTaskCreatePinnedToCore(cloud_task, "cloud", 12288, NULL, 3, &s_task, 0);
+    }
+    s_task_up = (ok == pdPASS);
+    ESP_LOGI(TAG, "uid=%s direct upload v2 ready bound=%d/%d queue=%d",
+             s_uid, s_bound_known ? 1 : 0, s_bound ? 1 : 0, cloud_sync_pending_count());
+}
+
+void cloud_sync_poll(void) {
+    if (!s_inited || !s_mtx) return;
+    int64_t now = esp_timer_get_time();
+    if (now - s_last_prune_us > 5000000LL) {
+        s_last_prune_us = now;
+        prune_missing_records();
+    }
+    flush_nvs_dirty();
+}
+
+/* ------------------------------------------------------------------ */
+/* debug helpers                                                       */
+/* ------------------------------------------------------------------ */
+
+void cloud_sync_dbg_status(char *out, int cap) {
+    if (!out || cap <= 0) return;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    int pending = 0, failed = 0, uploaded = 0;
+    for (int i = 0; i < s_nrecs; i++) {
+        if (s_recs[i].state == CLOUD_ST_UPLOADED) uploaded++;
+        else if (s_recs[i].state == CLOUD_ST_PENDING) pending++;
+        else if (s_recs[i].state == CLOUD_ST_FAILED) failed++;
+    }
+    char net[16];
+    if (g.power_save) snprintf(net, sizeof(net), "power-save");
+    else if (netcfg_connected()) snprintf(net, sizeof(net), "wifi");
+    else if (ml307c_online()) snprintf(net, sizeof(net), "4g");
+    else snprintf(net, sizeof(net), "none");
+    snprintf(out, (size_t)cap,
+        "uid=%s bound=%s%s net=%s route=%s queue=%d(pending=%d failed=%d) uploaded=%d\n"
+        "    last_http=%d last_transport=%s last_err=%s msg='%s' rev=%lu dataver=%lu\n"
+        "    last_upload=%lldms bytes=%u last_size=%u rate4g=%luB/s ratewifi=%luB/s",
+        s_uid, s_bound_known ? "" : "?", s_bound_known ? (s_bound ? "1" : "0") : "-",
+        net, s_route == 1 ? "wifi" : s_route == 2 ? "4g" : "auto",
+        pending + failed, pending, failed, uploaded,
+        s_last_http, s_last_route == 1 ? "wifi" : s_last_route == 2 ? "4g" : "none",
+        cloud_sync_last_error_name(s_last_err), s_last_msg,
+        (unsigned long)s_revision, (unsigned long)s_dataver,
+        (long long)(s_last_upload_ms), (unsigned)s_last_upload_bytes,
+        (unsigned)s_last_size, (unsigned long)s_rate4g, (unsigned long)s_ratewifi);
+    xSemaphoreGive(s_mtx);
+}
+
+int cloud_sync_dbg_register(char *msg, int cap) {
+    if (!s_inited || !s_op_mtx) { if (msg && cap) snprintf(msg, (size_t)cap, "not init"); return -1; }
+    xSemaphoreTake(s_op_mtx, portMAX_DELAY);
+    int code = op_register();
+    xSemaphoreGive(s_op_mtx);
+    if (msg && cap > 0) {
+        xSemaphoreTake(s_mtx, portMAX_DELAY);
+        snprintf(msg, (size_t)cap, "http=%d bound=%d/%d err=%s",
+                 code, s_bound_known ? 1 : 0, s_bound ? 1 : 0,
+                 cloud_sync_last_error_name(s_last_err));
+        xSemaphoreGive(s_mtx);
+    }
+    return code;
+}
+
+int cloud_sync_dbg_state(char *msg, int cap) {
+    if (!s_inited || !s_op_mtx) { if (msg && cap) snprintf(msg, (size_t)cap, "not init"); return -1; }
+    xSemaphoreTake(s_op_mtx, portMAX_DELAY);
+    int code = op_state();
+    xSemaphoreGive(s_op_mtx);
+    if (msg && cap > 0) {
+        xSemaphoreTake(s_mtx, portMAX_DELAY);
+        snprintf(msg, (size_t)cap, "http=%d bound=%d/%d rev=%lu dataver=%lu err=%s",
+                 code, s_bound_known ? 1 : 0, s_bound ? 1 : 0,
+                 (unsigned long)s_revision, (unsigned long)s_dataver,
+                 cloud_sync_last_error_name(s_last_err));
+        xSemaphoreGive(s_mtx);
+    }
+    return code;
+}
+
+int cloud_sync_dbg_upload(int raw_slot, char *msg, int cap) {
+    if (!s_inited || !s_op_mtx) { if (msg && cap) snprintf(msg, (size_t)cap, "not init"); return -1; }
+    race_hdr_t h;
+    if (raw_slot < 0 || !race_store_info(raw_slot, &h)) {
+        if (msg && cap > 0) snprintf(msg, (size_t)cap, "bad slot");
+        return -1;
+    }
+    cloud_upload_info_t info;
+    xSemaphoreTake(s_op_mtx, portMAX_DELAY);
+    int code = op_upload_one(&h.session_id, false, &info, msg, cap);
+    xSemaphoreGive(s_op_mtx);
+    if (msg && cap > 0) {
+        int len = (int)strlen(msg);
+        snprintf(msg + len, (size_t)(cap > len ? cap - len : 0),
+                 " http=%d csv=%u gzip=%u body=%u ms=%u track=%d",
+                 code, (unsigned)info.csv_bytes, (unsigned)info.gzip_bytes,
+                 (unsigned)info.body_bytes, (unsigned)info.elapsed_ms,
+                 info.has_track ? 1 : 0);
+    }
+    return code;
+}
+
+int cloud_sync_dbg_build(int raw_slot, char *msg, int cap) {
+    race_hdr_t h;
+    if (raw_slot < 0 || !race_store_info(raw_slot, &h)) {
+        if (msg && cap > 0) snprintf(msg, (size_t)cap, "bad slot");
+        return -1;
+    }
+    dynbuf body;
+    cloud_build_t st;
+    int slot_found = -1;
+    int brc = build_payload_via_task(&h.session_id, &body, &st, &slot_found);
+    bool ok = brc == 0;
+    int len = (int)body.len;
+    db_free(&body);
+    if (msg && cap > 0) {
+        if (ok)
+            snprintf(msg, (size_t)cap,
+                     "ok=1 slot=%d samples=%u csv=%u crc=%08lx gzip=%u gcrc=%08lx body=%u track=%d "
+                     "rows=%u hdr=%08lx r0=%08lx rN=%08lx",
+                     raw_slot, (unsigned)st.samples, (unsigned)st.csv_bytes,
+                     (unsigned long)st.csv_crc, (unsigned)st.gzip_bytes,
+                     (unsigned long)st.gzip_crc, (unsigned)st.body_bytes,
+                     st.has_track ? 1 : 0, (unsigned)st.rows,
+                     (unsigned long)st.hdr_crc, (unsigned long)st.row0_crc,
+                     (unsigned long)st.rowN_crc);
+        else
+            snprintf(msg, (size_t)cap, "ok=0 slot=%d body=%d", raw_slot, len);
+    }
+    return ok ? 0 : -1;
+}
+
+int cloud_sync_dbg_retry(char *msg, int cap) {
+    cloud_sync_retry_now();
+    if (msg && cap > 0)
+        snprintf(msg, (size_t)cap, "retry scheduled queue=%d", cloud_sync_pending_count());
+    return 0;
+}
+
+int cloud_sync_dbg_clear(bool all, char *msg, int cap) {
+    if (!s_inited || !s_mtx) { if (msg && cap) snprintf(msg, (size_t)cap, "not init"); return -1; }
+    int cleared = 0;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    if (all) {
+        cleared = s_nrecs;
+        s_nrecs = 0;
+    } else {
+        for (int i = s_nrecs - 1; i >= 0; i--) {
+            if (s_recs[i].state == CLOUD_ST_PENDING || s_recs[i].state == CLOUD_ST_FAILED) {
+                s_recs[i] = s_recs[--s_nrecs];
+                cleared++;
+            }
+        }
+    }
+    s_nvs_dirty |= NVS_DIRTY_REC;
+    xSemaphoreGive(s_mtx);
+    flush_nvs_dirty();
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    s_upload_next_us = 0;
+    s_upload_backoff_s = CLOUD_BACKOFF_MIN;
+    xSemaphoreGive(s_mtx);
+    if (msg && cap > 0)
+        snprintf(msg, (size_t)cap, "cleared=%d left=%d", cleared, all ? 0 : cloud_sync_uploaded_count());
+    return cleared;
+}
+
+void cloud_sync_dbg_set_route(int route, char *msg, int cap) {
+    if (route < 0) route = 0;
+    if (route > 2) route = 2;
+    s_route = route;
+    if (msg && cap > 0)
+        snprintf(msg, (size_t)cap, "route=%s", route == 1 ? "wifi" : route == 2 ? "4g" : "auto");
+}
+
+void cloud_sync_dbg_set_pause(bool pause, char *msg, int cap) {
+    s_dbg_pause = pause;
+    if (msg && cap > 0) snprintf(msg, (size_t)cap, "pause=%d", pause ? 1 : 0);
+}
+
+int cloud_sync_dbg_mark(int raw_slot, int state, char *msg, int cap) {
+    race_hdr_t h;
+    if (raw_slot < 0 || !race_store_info(raw_slot, &h)) {
+        if (msg && cap > 0) snprintf(msg, (size_t)cap, "bad slot");
+        return -1;
+    }
+    if (state < 0 || state > 3) state = 0;
+    rec_set(&h.session_id, (uint8_t)state, CLOUD_ERR_NONE, true);
+    flush_nvs_dirty();
+    if (msg && cap > 0)
+        snprintf(msg, (size_t)cap, "slot=%d state=%d", raw_slot, state);
+    return state;
+}
+
+int cloud_sync_dbg_posttest(int bytes, int use_login, char *msg, int cap) {
+    if (bytes < 2) bytes = 2;
+    if (bytes > 600000) bytes = 600000;
+    char *body = (char *)heap_caps_malloc((size_t)bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!body) { if (msg && cap) snprintf(msg, (size_t)cap, "oom"); return -1; }
+    if (bytes >= 32) {
+        const char *pre = "{\"username\":\"";
+        const char *post = "\",\"password\":\"x\"}";
+        int pl = (int)strlen(pre), sl = (int)strlen(post);
+        memcpy(body, pre, (size_t)pl);
+        memset(body + pl, 'u', (size_t)(bytes - pl - sl));
+        memcpy(body + bytes - sl, post, (size_t)sl);
+    } else {
+        body[0] = '{';
+        memset(body + 1, 'x', (size_t)bytes - 2);
+        body[bytes - 1] = '}';
+    }
+    char path[160];
+    if (use_login) snprintf(path, sizeof(path), "/api/platform/login");
+    else snprintf(path, sizeof(path), "/api/device/v2/devices/%s/sessions", s_uid);
+    char xh[96];
+    snprintf(xh, sizeof(xh), "X-Device-Secret: %s\r\n", s_secret);
+    int route = 0;
+    int64_t t0 = esp_timer_get_time();
+    int code = cloud_http_request("posttest", "POST", path, xh,
+                                  (const uint8_t *)body, (size_t)bytes,
+                                  (char *)s_rx, CLOUD_RX_CAP, NULL, 30000, &route);
+    int ms = (int)((esp_timer_get_time() - t0) / 1000);
+    free(body);
+    if (msg && cap > 0)
+        snprintf(msg, (size_t)cap, "bytes=%d code=%d route=%d ms=%d", bytes, code, route, ms);
+    return code;
+}
+
+void cloud_sync_dbg_set_prompt_net(int net, char *msg, int cap) {
+    if (net < 0 || net > 2) s_dbg_prompt_net = -1;
+    else s_dbg_prompt_net = net;
+    if (msg && cap > 0)
+        snprintf(msg, (size_t)cap, "prompt_net=%s",
+                 s_dbg_prompt_net < 0 ? "auto" : s_dbg_prompt_net == 0 ? "none" :
+                 s_dbg_prompt_net == 1 ? "wifi" : "4g");
 }

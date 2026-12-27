@@ -264,8 +264,7 @@ class WifiSetupDialog(
                 val text = Uri.decode(body.substringAfter(',', ""))
                 status.text = text.ifEmpty { "未知状态" }
                 Regex("(\\d{1,3}(?:\\.\\d{1,3}){3})").find(text)?.value?.let { ip ->
-                    RaceApi.saveBaseUrl(activity, "http://$ip")
-                    status.text = "$text\n设备地址已记录：http://$ip"
+                    status.text = "$text\n设备局域网 IP：$ip（仅 BLE 设置/导航使用）"
                 }
             }
             "SCAN_START" -> {

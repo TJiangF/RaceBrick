@@ -17,6 +17,7 @@
 #include "nav.h"
 #include "rf_switch.h"
 #include "btmap.h"
+#include "cloud_sync.h"
 #include "netcfg.h"
 #include "ml307c.h"
 #include "discovery.h"
@@ -502,6 +503,10 @@ void app_dispatch(const event_t *ev) {
 }
 
 void app_update(float dt) {
+    {
+        char cm[48];
+        if (cloud_sync_take_toast(cm, sizeof cm)) app_toast(cm);
+    }
     if (g.rec_flash > 0) {
         g.rec_flash -= dt;
         if (g.rec_flash < 0) g.rec_flash = 0;

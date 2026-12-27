@@ -383,6 +383,7 @@ static bool fill_from_raw(int slot, const race_hdr_t *h, histrec_t *r) {
     r->raw_slot = slot;
     r->legacy = false;
     r->legacy_index = -1;
+    r->session_id = h->session_id;
     r->vehicle = (int)h->vehicle | (h->reverse ? VEH_REVERSE_FLAG : 0);
     if (r->lapCount > 0) {
         r->lapTime = (float *)heap_caps_malloc(sizeof(float) * (size_t)r->lapCount,

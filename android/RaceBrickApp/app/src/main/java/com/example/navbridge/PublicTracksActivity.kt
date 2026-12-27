@@ -35,12 +35,10 @@ class PublicTracksActivity : AppCompatActivity() {
     private var nextCursor: String? = null
     private var loading = false
     private var imported = false
-    private var deviceBase = ""
     private var deviceUid = ""
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        deviceBase = intent.getStringExtra(EXTRA_BASE) ?: RaceApi.baseUrl(this)
         deviceUid = intent.getStringExtra(EXTRA_UID) ?: LocalCache.uid(this).orEmpty()
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -62,7 +60,6 @@ class PublicTracksActivity : AppCompatActivity() {
             text = "我的云端库"
             setOnClickListener {
                 startActivity(android.content.Intent(this@PublicTracksActivity, LibraryTracksActivity::class.java)
-                    .putExtra(LibraryTracksActivity.EXTRA_BASE, deviceBase)
                     .putExtra(LibraryTracksActivity.EXTRA_UID, deviceUid))
             }
         })
@@ -223,19 +220,12 @@ class PublicTracksActivity : AppCompatActivity() {
             textSize = 11f
             setPadding(0, dp(6), 0, 0)
         })
-        if (deviceBase.isNotBlank()) {
-            box.addView(Button(this).apply {
-                text = "导入到 RaceBrick 设备"
-                setOnClickListener { importToDevice(track, this) }
-            })
-        } else {
-            box.addView(TextView(this).apply {
-                text = "从 Race 页面连接设备后可直接导入 Track。"
-                setTextColor(0xFF6D817D.toInt())
-                textSize = 11f
-                setPadding(0, dp(6), 0, 0)
-            })
-        }
+        box.addView(TextView(this).apply {
+            text = "写入 RaceBrick 设备已停用；可导入 Local 或保存到云端库，通过设备端同步赛道。"
+            setTextColor(0xFF6D817D.toInt())
+            textSize = 11f
+            setPadding(0, dp(6), 0, 0)
+        })
         box.addView(TextView(this).apply {
             text = "圈速榜单"
             setTextColor(0xFF66E0D2.toInt())
@@ -357,26 +347,6 @@ class PublicTracksActivity : AppCompatActivity() {
         dialog.show()
         Lang.localizeDialog(dialog)
     }
-
-    private fun importToDevice(track: PublicTrack, button: Button) {
-        button.isEnabled = false
-        button.text = "正在写入设备…"
-        worker.execute {
-            runCatching { DeviceTrackImporter.import(this, deviceBase, deviceUid, track.payload) }
-                .onSuccess { result -> main.post {
-                    imported = true
-                    runCatching { db.importSharedTrack(track.payload) }
-                    button.text = if (result.updated) "已更新设备槽位 ${result.slot}" else "已导入设备槽位 ${result.slot}"
-                    toast(if (result.updated) "已更新设备 Track：${result.name}（已加入 Local）" else "已导入设备：${result.name}（已加入 Local）")
-                } }
-                .onFailure { e -> main.post {
-                    button.isEnabled = true
-                    button.text = "导入到 RaceBrick 设备"
-                    toast("导入设备失败：${e.message}")
-                } }
-        }
-    }
-
 
     private fun downloadRaw(trackPublicId: String, raw: PublicRawSession) {
         val token = CloudStore.token(this)

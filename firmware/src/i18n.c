@@ -460,6 +460,20 @@ static const i18n_entry_t T[] = {
     {"STORE FULL - SAVING", "存储已满 - 正在保存"},
     {"5H LIMIT - SAVING", "已达 5 小时 - 正在保存"},
     {"RECORD STORE FULL", "记录存储已满"},
+    {"UPLOAD TO CLOUD?", "上传到云端？"},
+    {"CLOUD: UPLOADED", "云端: 已上传"},
+    {"CLOUD: NOT UPLOADED", "云端: 未上传"},
+    {"CLOUD: PENDING", "云端: 待上传"},
+    {"CLOUD: FAILED", "云端: 上传失败"},
+    {"CLOUD: UNBOUND", "云端: 未绑定"},
+    {"NO NETWORK", "无网络"},
+    {"NO RAW SESSION", "无原始记录"},
+    {"HOLD PUSH: UPLOAD", "长按上传"},
+    {"HOLD PUSH: REFRESH", "长按刷新"},
+    {"UPLOAD QUEUED", "已加入上传队列"},
+    {"CLOUD UPLOAD OK", "云端上传成功"},
+    {"UPLOAD FAILED", "上传失败"},
+    {"NOT BOUND - BIND IN APP", "请先在网页/APP绑定设备"},
 };
 
 void i18n_set_lang(int lang) { s_lang = lang ? 1 : 0; }

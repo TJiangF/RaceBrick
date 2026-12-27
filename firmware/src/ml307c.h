@@ -74,6 +74,15 @@ int ml307c_http_request(const char *method, const char *path,
                         char *out, int out_cap, int *status_code,
                         int *out_total, int timeout_ms);
 
+/* Same as ml307c_http_request() plus optional extra request headers
+ * (e.g. "X-Device-Secret: ...\r\n"; every line must end with CRLF). The
+ * header text is never logged. */
+int ml307c_http_request_ex(const char *method, const char *path,
+                           const char *extra_headers,
+                           const char *body, int body_len,
+                           char *out, int out_cap, int *status_code,
+                           int *out_total, int timeout_ms);
+
 /* Settings 4G speed test (runs on the ML307C worker task). start() is
  * non-blocking and returns false if offline or a test is already running. */
 bool ml307c_speedtest_start(void);
