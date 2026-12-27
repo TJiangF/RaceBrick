@@ -1,5 +1,12 @@
 package com.example.navbridge
 
+/** Album cover wire format agreed with firmware: 192x192 RGB565 little-endian. */
+object AlbumArtSpec {
+    const val SIZE = 192
+    const val BYTES_PER_PIXEL = 2
+    const val PAYLOAD_BYTES = SIZE * SIZE * BYTES_PER_PIXEL
+}
+
 /**
  * 8-bit bulk transfer id used by album art. Each new cover/retry gets a
  * distinct id so the firmware can discard the previous partial transfer and

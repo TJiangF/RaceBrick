@@ -719,8 +719,8 @@ object MediaBridge {
 
     private fun sendAlbumArt(context: Context, bitmap: Bitmap): Boolean {
         if (!BleSession.initialized || !BleSession.verified) return false
-        val w = 96
-        val h = 96
+        val w = AlbumArtSpec.SIZE
+        val h = AlbumArtSpec.SIZE
         val scaled = Bitmap.createScaledBitmap(bitmap, w, h, true)
         val px = IntArray(w * h)
         scaled.getPixels(px, 0, w, 0, 0, w, h)
@@ -742,7 +742,7 @@ object MediaBridge {
         }
         val id = MediaBulkId.next(albumBulkId)
         albumBulkId = id
-        log("封面TX：96x96 ${out.size}B hash=${java.lang.Long.toHexString(txHash)} id=$id")
+        log("封面TX：${w}x${h} ${out.size}B hash=${java.lang.Long.toHexString(txHash)} id=$id")
         val ok = BleSession.sendAlbumBulk(id, out)
         if (ok) armArtWatchdog()
         return ok

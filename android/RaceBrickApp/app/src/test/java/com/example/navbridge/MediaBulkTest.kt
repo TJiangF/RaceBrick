@@ -55,6 +55,18 @@ class MediaBulkTest {
     }
 
     @Test
+    fun albumPayloadMatches192x192Rgb565() {
+        assertEquals(192, AlbumArtSpec.SIZE)
+        assertEquals(73728, AlbumArtSpec.PAYLOAD_BYTES)
+        // Typical MTU 517 => payload cap 497 bytes; ~149 parts, far below 4000
+        // and well within the 5-second ACK watchdog at the 6 ms pump pace.
+        val parts = (AlbumArtSpec.PAYLOAD_BYTES + 497 - 1) / 497
+        assertEquals(149, parts)
+        assertTrue(parts <= 4000)
+        assertTrue(parts * 6L < 5000L)
+    }
+
+    @Test
     fun queueCapDropsOldestPackets() {
         val q = BulkPacketQueue(maxSize = 2)
         q.addLast(packet(5, 1, 1))
