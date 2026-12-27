@@ -48,10 +48,17 @@ typedef struct {
 } track_t;
 
 void track_build_def(track_t *t, int defIndex);
-void track_build_from_points(track_t *t, const pt_t *pts, int n, const char *name, int vehicle);
+/* Build from normalized trace points; `src` supplies the physical scale
+ * (lengthM / total) and, when geo, the geo origin/transform + start metadata.
+ * Pass NULL only for raw metre-space points (legacy fallback). */
+void track_build_from_points(track_t *t, const pt_t *pts, int n,
+                             const track_t *src, const char *name, int vehicle);
 /* build from real-GNSS metre-space points, keeping the geo origin + transform */
 void track_build_geo(track_t *t, const pt_t *mpts, int n, double lat0, double lon0,
                      const char *name, int vehicle);
+/* Perimeter of the stored closed polyline in metres for geo tracks
+ * (total/nscale), or normalized units for local tracks. */
+float track_geometry_perimeter(const track_t *t);
 pt_t track_geo_to_norm(const track_t *t, double lat, double lon);
 bool track_project(const track_t *t, pt_t norm, float *s, float *dist);
 /* project but only near s_hint (+/- window samples) to keep continuity */

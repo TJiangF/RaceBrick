@@ -184,21 +184,54 @@ void track_build_def(track_t *t, int idx) {
     track_finalize(t);
 }
 
-void track_build_from_points(track_t *t, const pt_t *pts, int n, const char *name, int vehicle) {
+void track_build_from_points(track_t *t, const pt_t *pts, int n,
+                             const track_t *src, const char *name, int vehicle) {
     memset(t, 0, sizeof(*t));
     t->N = TRK_N;
-    t->lapTarget = 9.5f;
-    t->lengthM = 180;
-    t->widthM = TRACK_WIDTH_M;
-    t->start_width = START_LINE_WIDTH_M;
+    t->lapTarget = (src && src->lapTarget > 0) ? src->lapTarget : 9.5f;
+    t->widthM = (src && src->widthM > 0) ? src->widthM : TRACK_WIDTH_M;
+    t->start_width = (src && src->start_width > 0) ? src->start_width : START_LINE_WIDTH_M;
+    t->start_offset = src ? src->start_offset : 0.0f;
+    t->reverse = src ? src->reverse : 0;
     t->store_slot = -1;
     t->maxSpeed = 90;
     t->vehicle = vehicle;
     t->hasBest = false;
     strncpy(t->name, name, sizeof(t->name) - 1);
     resample_closed(pts, n, TRK_N, t->points);
-    normalize(t->points, TRK_N);
+    float sx = 1.0f, ox = 0.0f, oy = 0.0f;
+    normalize_ex(t->points, TRK_N, &sx, &ox, &oy);
     track_finalize(t);
+    if (src && src->lengthM > 1.0f && src->total > 1e-9f) {
+        /* Scale from the source track's physical/normalized ratio; never 180m. */
+        float len = src->lengthM * (t->total / src->total);
+        t->lengthM = len > 1.0f ? len : 1.0f;
+        if (src->geo && src->nscale > 1e-9f) {
+            t->geo = true;
+            t->glat0 = src->glat0;
+            t->glon0 = src->glon0;
+            /* input norm = m*nscale + nox; output = input*sx + ox */
+            t->nscale = src->nscale * sx;
+            t->nox = src->nox * sx + ox;
+            t->noy = src->noy * sx + oy;
+            t->line_lat = src->line_lat;
+            t->line_lon = src->line_lon;
+            t->line_hdg = src->line_hdg;
+            t->start_hdg = src->start_hdg;
+        } else {
+            t->start_hdg = src->start_hdg;
+        }
+    } else {
+        /* No source scale: if the input is metric (e.g. raw metres) use its
+         * closed perimeter; normalized-only input cannot imply a distance
+         * without a source, so fall back to 1 m instead of a fake 180 m. */
+        float per = 0.0f;
+        for (int i = 0; i < n; i++) {
+            pt_t a = pts[i], b = pts[(i + 1) % n];
+            per += hypotf(b.x - a.x, b.y - a.y);
+        }
+        t->lengthM = per > 20.0f ? per : 1.0f;
+    }
 }
 
 void track_build_geo(track_t *t, const pt_t *mpts, int n, double lat0, double lon0,
@@ -219,6 +252,7 @@ void track_build_geo(track_t *t, const pt_t *mpts, int n, double lat0, double lo
         per += hypotf(b.x - a.x, b.y - a.y);
     }
     t->lengthM = per > 1.0f ? per : 1.0f;
+    float raw_per = t->lengthM;
     /* forward heading at the start (a few points in, to reduce noise) */
     int k = n > 5 ? 5 : (n > 1 ? 1 : 0);
     if (k) {
@@ -230,6 +264,24 @@ void track_build_geo(track_t *t, const pt_t *mpts, int n, double lat0, double lo
     t->geo = true; t->glat0 = lat0; t->glon0 = lon0;
     t->line_lat = lat0; t->line_lon = lon0; t->line_hdg = t->start_hdg;
     track_finalize(t);
+    /* Authoritative distance = final resampled geometry in metres (chord sum
+     * of TRK_N points divided by metres->norm scale), consistent with the
+     * stored geometry and track_geometry_perimeter(). */
+    float geom = (t->nscale > 1e-9f && t->total > 0.0f) ? t->total / t->nscale : 0.0f;
+    if (geom > 1.0f) t->lengthM = geom;
+    else if (raw_per > 1.0f) t->lengthM = raw_per;
+    else t->lengthM = 1.0f;
+}
+
+float track_geometry_perimeter(const track_t *t) {
+    if (!t || t->N <= 0) return 0.0f;
+    float per = 0.0f;
+    for (int i = 0; i < t->N; i++) {
+        pt_t a = t->points[i], b = t->points[(i + 1) % t->N];
+        per += hypotf(b.x - a.x, b.y - a.y);
+    }
+    if (t->geo && t->nscale > 1e-9f) return per / t->nscale;
+    return per;
 }
 
 pt_t track_geo_to_norm(const track_t *t, double lat, double lon) {

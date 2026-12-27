@@ -474,6 +474,16 @@ static const i18n_entry_t T[] = {
     {"CLOUD UPLOAD OK", "云端上传成功"},
     {"UPLOAD FAILED", "上传失败"},
     {"NOT BOUND - BIND IN APP", "请先在网页/APP绑定设备"},
+    {"ACCOUNT", "账户"},
+    {"BOUND", "已绑定"},
+    {"UNBOUND", "未绑定"},
+    {"UNKNOWN", "未知"},
+    {"LAST SYNC", "上次同步"},
+    {"CLOUD", "云端"},
+    {"OFFLINE", "离线"},
+    {"SPEAKER TUNE", "喇叭调音"},
+    {"REFRESHING...", "刷新中..."},
+    {"PUSH: REFRESH  BACK: EXIT", "按下刷新  返回退出"},
 };
 
 void i18n_set_lang(int lang) { s_lang = lang ? 1 : 0; }

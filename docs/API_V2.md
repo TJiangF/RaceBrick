@@ -757,13 +757,16 @@ Section 1.5 envelope; status codes below are normative.
 Response `200`:
 
 ```json
-{"ok": true, "created": false, "device_uid": "esp32s3-774ED0", "bound": true}
+{"ok": true, "created": false, "device_uid": "esp32s3-774ED0", "bound": true,
+ "account": "admin"}
 ```
 
 - Creates the device row if missing (`owner_id` stays null until account binds it).
 - If the row exists with `secret_hash=null`, stores the hash of the supplied secret.
 - If `secret_hash` exists and does not match, returns `401 device_auth_failed`.
-- Updates `fw`/`board`/`last_seen`; never leaks account details beyond `bound`.
+- Updates `fw`/`board`/`last_seen`; `account` is the owning account's username
+  (`null` when unbound) so the device `ACCOUNT` page can display the logged-in
+  account status. No email, token, or other account data is returned.
 
 #### Cloud state for device sync markers
 
@@ -775,6 +778,7 @@ Response `200`:
 {
   "ok": true,
   "bound": true,
+  "account": "admin",
   "revision": 42,
   "data_version": 7,
   "sessions": [{"session_uuid": "…", "device_hash": "…"}],
@@ -784,8 +788,9 @@ Response `200`:
 
 - `sessions` lists non-deleted cloud sessions for this device; `device_hash` is the
   session's `payload.content_hash` when present (may be null for legacy phone uploads).
-- `bound=false` returns empty `sessions`/`tracks` arrays (still authenticated as the
-  device; unbound devices may use this to discover when binding completes).
+- `bound=false` returns `account=null` and empty `sessions`/`tracks` arrays (still
+  authenticated as the device; unbound devices may use this to discover when binding
+  completes). `account` is the owner username when bound, else `null`.
 - The device marks a local session uploaded if its `session_uuid` appears in `sessions`
   (UUID presence is authoritative; hashes are diagnostic only because legacy phone
   uploads may have a different canonical digest).

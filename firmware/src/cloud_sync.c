@@ -50,6 +50,7 @@ static const char *TAG = "cloud";
 #define CLOUD_FW          "6.0"
 #define CLOUD_BOARD       "ESP32-S3"
 #define CLOUD_MAX_REC     128
+#define CLOUD_ACCOUNT_MAX CLOUD_SYNC_ACCOUNT_MAX
 #define CLOUD_RX_CAP      (64 * 1024)
 #define CLOUD_BODY_MAX    (5 * 1024 * 1024)
 /* Conservative defaults: field 4G uploads measured ~0.6-1 KiB/s (48 KiB in
@@ -111,6 +112,8 @@ static volatile int s_dbg_prompt_net = -1;   /* -1 auto, 0 none, 1 wifi, 2 4g */
 /* Protected by s_mtx. */
 static bool s_bound_known;
 static bool s_bound;
+static char s_account[CLOUD_ACCOUNT_MAX];   /* owner username, empty = null/unknown */
+static int64_t s_sync_time;                 /* last successful register/state/upload */
 static uint32_t s_revision;
 static uint32_t s_dataver;
 static uint32_t s_rate4g = CLOUD_RATE4G_DEF;
@@ -142,6 +145,7 @@ static int64_t s_last_prune_us;
 #define NVS_DIRTY_SCALARS (1u << 2)
 #define NVS_DIRTY_RATES   (1u << 3)
 #define NVS_DIRTY_LAST    (1u << 4)
+#define NVS_DIRTY_META    (1u << 5)
 #define CLOUD_BUILD_STACK 6144
 static uint32_t s_nvs_dirty;
 
@@ -177,7 +181,9 @@ static void flush_nvs_dirty(void) {
     cloud_rec_t *copy = NULL;
     bool bound_known = false, bound = false;
     uint32_t rev = 0, dv = 0, r4g = 0, rwifi = 0, lsize = 0;
-    int64_t ltime = 0;
+    int64_t ltime = 0, stime = 0;
+    char acct[CLOUD_ACCOUNT_MAX];
+    memset(acct, 0, sizeof acct);
     xSemaphoreTake(s_mtx, portMAX_DELAY);
     dirty = s_nvs_dirty;
     if (dirty & NVS_DIRTY_REC) {
@@ -198,6 +204,9 @@ static void flush_nvs_dirty(void) {
     rev = s_revision; dv = s_dataver;
     r4g = s_rate4g; rwifi = s_ratewifi;
     lsize = s_last_size; ltime = s_last_time;
+    stime = s_sync_time;
+    memcpy(acct, s_account, sizeof acct);
+    acct[sizeof(acct) - 1] = 0;
     xSemaphoreGive(s_mtx);
     if (!dirty) return;
     nvs_handle_t h;
@@ -218,6 +227,11 @@ static void flush_nvs_dirty(void) {
     if (dirty & NVS_DIRTY_LAST) {
         nvs_set_i64(h, "last_time", ltime);
         nvs_set_u32(h, "last_size", lsize);
+    }
+    if (dirty & NVS_DIRTY_META) {
+        if (acct[0]) nvs_set_str(h, "account", acct);
+        else nvs_erase_key(h, "account");
+        nvs_set_i64(h, "sync_time", stime);
     }
     if (dirty & NVS_DIRTY_REC) {
         if (nrec > 0 && copy) nvs_set_blob(h, "sess", copy, (size_t)nrec * sizeof(cloud_rec_t));
@@ -249,11 +263,16 @@ static void identity_load(void) {
     }
     if (nvs_get_i64(h, "last_time", &s_last_time) != ESP_OK) s_last_time = 0;
     if (nvs_get_u32(h, "last_size", &s_last_size) != ESP_OK) s_last_size = 0;
+    if (nvs_get_i64(h, "sync_time", &s_sync_time) != ESP_OK) s_sync_time = 0;
+    size_t alen = sizeof(s_account);
+    if (nvs_get_str(h, "account", s_account, &alen) != ESP_OK) s_account[0] = 0;
+    s_account[sizeof(s_account) - 1] = 0;
     int32_t iv = 0;
     if (nvs_get_i32(h, "bound", &iv) == ESP_OK && (iv == 0 || iv == 1)) {
         s_bound_known = true;
         s_bound = iv != 0;
     }
+    if (s_bound_known && !s_bound) s_account[0] = 0;
     uint32_t uv = 0;
     if (nvs_get_u32(h, "rev", &uv) == ESP_OK) s_revision = uv;
     if (nvs_get_u32(h, "dataver", &uv) == ESP_OK) s_dataver = uv;
@@ -421,6 +440,24 @@ bool cloud_sync_bound(void) {
     if (!s_mtx) return false;
     xSemaphoreTake(s_mtx, portMAX_DELAY);
     bool v = s_bound;
+    xSemaphoreGive(s_mtx);
+    return v;
+}
+
+const char *cloud_sync_account(void) {
+    static char snap[CLOUD_ACCOUNT_MAX];
+    snap[0] = 0;
+    if (!s_mtx) return snap;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    snprintf(snap, sizeof snap, "%s", s_account);
+    xSemaphoreGive(s_mtx);
+    return snap;
+}
+
+int64_t cloud_sync_last_sync_time(void) {
+    if (!s_mtx) return 0;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    int64_t v = s_sync_time;
     xSemaphoreGive(s_mtx);
     return v;
 }
@@ -790,6 +827,38 @@ static bool json_u32_key(const char *json, const char *key, uint32_t *out) {
     return true;
 }
 
+/* Parses a JSON string or null value for key. Returns true when the key is
+ * present; *is_null is set for null, empty string for an empty value. */
+static bool json_str_key(const char *json, const char *key, char *out,
+                         size_t cap, bool *is_null) {
+    if (is_null) *is_null = false;
+    if (out && cap) out[0] = 0;
+    if (!json || !key) return false;
+    char pat[48];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(json, pat);
+    if (!p) return false;
+    p += strlen(pat);
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != ':') return false;
+    p++;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (strncmp(p, "null", 4) == 0) {
+        if (is_null) *is_null = true;
+        return true;
+    }
+    if (*p != '"') return false;
+    p++;
+    size_t n = 0;
+    while (*p && *p != '"') {
+        char c = *p++;
+        if (c == '\\' && *p) c = *p++;
+        if (out && n + 1 < cap) out[n++] = c;
+    }
+    if (out && cap) out[n] = 0;
+    return *p == '"';
+}
+
 /* ------------------------------------------------------------------ */
 /* HTTP operations: register / state / upload                          */
 /* ------------------------------------------------------------------ */
@@ -801,6 +870,39 @@ static void set_bound_state(bool known, bool bound) {
     s_bound_known = known;
     s_bound = bound;
     if (known && changed) s_nvs_dirty |= NVS_DIRTY_BOUND;
+    if (known && !bound && s_account[0]) {
+        s_account[0] = 0;
+        s_nvs_dirty |= NVS_DIRTY_META;
+    }
+    xSemaphoreGive(s_mtx);
+}
+
+static void set_account_field(bool present, const char *name) {
+    if (!present) return;   /* old server without account field: keep cache */
+    char clean[CLOUD_ACCOUNT_MAX];
+    snprintf(clean, sizeof clean, "%s", name ? name : "");
+    /* Keep only printable non-control username characters. */
+    for (size_t i = 0; clean[i]; i++) {
+        unsigned char c = (unsigned char)clean[i];
+        if (c < 0x20 || c == 0x7f) clean[i] = '?';
+    }
+    bool changed = false;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    if (strcmp(s_account, clean) != 0) {
+        snprintf(s_account, sizeof s_account, "%s", clean);
+        s_nvs_dirty |= NVS_DIRTY_META;
+        changed = true;
+    }
+    xSemaphoreGive(s_mtx);
+    (void)changed;
+}
+
+static void mark_sync_time(void) {
+    time_t now = time(NULL);
+    if (now <= 0) return;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    s_sync_time = (int64_t)now;
+    s_nvs_dirty |= NVS_DIRTY_META;
     xSemaphoreGive(s_mtx);
 }
 
@@ -844,8 +946,15 @@ static int op_register(void) {
     bool bound = false;
     bool have_bound = false;
     if (code == 200 && s_rx) {
-        have_bound = json_bool_key((const char *)s_rx, "bound", &bound);
+        const char *js = (const char *)s_rx;
+        have_bound = json_bool_key(js, "bound", &bound);
         if (have_bound) set_bound_state(true, bound);
+        char acct[CLOUD_ACCOUNT_MAX];
+        bool acct_null = false;
+        bool have_acct = json_str_key(js, "account", acct, sizeof acct, &acct_null);
+        if (have_bound && !bound) set_account_field(true, "");
+        else if (have_acct) set_account_field(true, acct_null ? "" : acct);
+        mark_sync_time();
         set_status_msg(bound ? "REGISTER OK BOUND" : "REGISTER OK UNBOUND");
         xSemaphoreTake(s_mtx, portMAX_DELAY);
         s_last_err = CLOUD_ERR_NONE;
@@ -887,7 +996,14 @@ static int op_state(void) {
     if (code == 200 && s_rx) {
         const char *js = (const char *)s_rx;
         bool bound = false;
-        if (json_bool_key(js, "bound", &bound)) set_bound_state(true, bound);
+        bool have_bound = json_bool_key(js, "bound", &bound);
+        if (have_bound) set_bound_state(true, bound);
+        char acct[CLOUD_ACCOUNT_MAX];
+        bool acct_null = false;
+        bool have_acct = json_str_key(js, "account", acct, sizeof acct, &acct_null);
+        if (have_bound && !bound) set_account_field(true, "");
+        else if (have_acct) set_account_field(true, acct_null ? "" : acct);
+        mark_sync_time();
         uint32_t rev = 0, dv = 0;
         xSemaphoreTake(s_mtx, portMAX_DELAY);
         if (json_u32_key(js, "revision", &rev)) update_scalar_field(&s_revision, rev);
@@ -1267,6 +1383,10 @@ static void save_last_sync(uint32_t bytes) {
     s_last_time = (int64_t)now;
     s_last_size = bytes;
     s_nvs_dirty |= NVS_DIRTY_LAST;
+    if (now > 0) {
+        s_sync_time = (int64_t)now;
+        s_nvs_dirty |= NVS_DIRTY_META;
+    }
     xSemaphoreGive(s_mtx);
 }
 
@@ -1417,6 +1537,7 @@ static int op_upload_one(const rb_uuid_t *id, bool notify, cloud_upload_info_t *
             s_last_upload_ms = ms;
             xSemaphoreGive(s_mtx);
             update_rate(route == 1, bst.body_bytes, ms);
+            mark_sync_time();
             set_status_msg("UPLOAD EXISTS IN CLOUD");
             if (notify && notify_me) queue_toast("CLOUD UPLOAD OK");
             if (msg && msglen > 0) snprintf(msg, (size_t)msglen, "OK object_exists");
@@ -1859,10 +1980,11 @@ void cloud_sync_dbg_status(char *out, int cap) {
     else if (ml307c_online()) snprintf(net, sizeof(net), "4g");
     else snprintf(net, sizeof(net), "none");
     snprintf(out, (size_t)cap,
-        "uid=%s bound=%s%s net=%s route=%s queue=%d(pending=%d failed=%d) uploaded=%d\n"
+        "uid=%s bound=%s%s account='%s' sync=%lld net=%s route=%s queue=%d(pending=%d failed=%d) uploaded=%d\n"
         "    last_http=%d last_transport=%s last_err=%s msg='%s' rev=%lu dataver=%lu\n"
         "    last_upload=%lldms bytes=%u last_size=%u rate4g=%luB/s ratewifi=%luB/s",
         s_uid, s_bound_known ? "" : "?", s_bound_known ? (s_bound ? "1" : "0") : "-",
+        s_account, (long long)s_sync_time,
         net, s_route == 1 ? "wifi" : s_route == 2 ? "4g" : "auto",
         pending + failed, pending, failed, uploaded,
         s_last_http, s_last_route == 1 ? "wifi" : s_last_route == 2 ? "4g" : "none",
@@ -1880,8 +2002,8 @@ int cloud_sync_dbg_register(char *msg, int cap) {
     xSemaphoreGive(s_op_mtx);
     if (msg && cap > 0) {
         xSemaphoreTake(s_mtx, portMAX_DELAY);
-        snprintf(msg, (size_t)cap, "http=%d bound=%d/%d err=%s",
-                 code, s_bound_known ? 1 : 0, s_bound ? 1 : 0,
+        snprintf(msg, (size_t)cap, "http=%d bound=%d/%d account='%s' err=%s",
+                 code, s_bound_known ? 1 : 0, s_bound ? 1 : 0, s_account,
                  cloud_sync_last_error_name(s_last_err));
         xSemaphoreGive(s_mtx);
     }
@@ -1895,8 +2017,8 @@ int cloud_sync_dbg_state(char *msg, int cap) {
     xSemaphoreGive(s_op_mtx);
     if (msg && cap > 0) {
         xSemaphoreTake(s_mtx, portMAX_DELAY);
-        snprintf(msg, (size_t)cap, "http=%d bound=%d/%d rev=%lu dataver=%lu err=%s",
-                 code, s_bound_known ? 1 : 0, s_bound ? 1 : 0,
+        snprintf(msg, (size_t)cap, "http=%d bound=%d/%d account='%s' rev=%lu dataver=%lu err=%s",
+                 code, s_bound_known ? 1 : 0, s_bound ? 1 : 0, s_account,
                  (unsigned long)s_revision, (unsigned long)s_dataver,
                  cloud_sync_last_error_name(s_last_err));
         xSemaphoreGive(s_mtx);

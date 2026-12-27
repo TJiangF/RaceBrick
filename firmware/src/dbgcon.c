@@ -107,7 +107,8 @@ static void cmd_help(void) {
            "      micstat | audio | audio idle [quiet|mid|fast] | micrec [sec] | micplay [gain] | micloop [sec] | micdump [off] [cnt]\n"
            "      tone <hz> <ms> [vol] | vol [0..100]\n"
            "      music play|stop|status|verify | music upload <bytes> <crc32>\n"
-           "      outmode [headphone|speaker] | ledbright [0..100] | arttest | artdemo [96|192|off] | uistyle [0|1] | lang [0|1]\n"
+           "      outmode [headphone|speaker] | spkprof [a|b|c|d] | ledbright [0..100] | arttest | artdemo [96|192|off] | uistyle [0|1] | lang [0|1]\n"
+           "      tracklen [all|slot] | tracklentest\n"
            "      cloud status|register|state|upload <slot>|build <slot>|enqueue <slot>|retry|clear [all]|route [auto|wifi|4g]|pause [0|1]|mark <slot> <0-3|uploaded|pending|failed>\n"
            "      powersave [0|1] | wifi status | 4g status | sys | heapcheck\n");
 }
@@ -249,6 +250,7 @@ static const struct { const char *name; scid_t id; } TOUR[] = {
     { "home", SC_HOME }, { "race", SC_RACE_MENU }, { "navmenu", SC_NAV_MENU },
     { "trackedit", SC_TRACK_EDIT }, { "settings", SC_SETTINGS },
     { "mode", SC_MODE_SELECT }, { "markstart", SC_NEW_TRACK_MARK_START },
+    { "account", SC_ACCOUNT },
     { "lapsel", SC_REC_LAP_SELECT }, { "recprev", SC_REC_PREVIEW },
     { "racing", SC_RACING }, { "racingrec", SC_RACING_RECORDED },
     { "lapselect", SC_LAP_SELECT }, { "section", SC_SECTION_MARKING },
@@ -713,6 +715,98 @@ static void print_power_status(void) {
            st4.csq, st4.at_ok ? 1 : 0, ml307c_uart_ready() ? 1 : 0);
 }
 
+static void cmd_tracklen(const char *arg) {
+    int *slots = (int *)heap_caps_malloc(sizeof(int) * (size_t)TSTORE_EXT_SLOTS,
+                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    track_t *t = (track_t *)heap_caps_malloc(sizeof(track_t),
+                                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!slots || !t) {
+        printf("TRACKLEN oom\n");
+        free(slots); free(t);
+        return;
+    }
+    int n = tstore_slots(slots, TSTORE_EXT_SLOTS);
+    if (arg && strcmp(arg, "all") != 0) {
+        int want = atoi(arg);
+        n = (want >= 0 && want < TSTORE_EXT_SLOTS) ? tstore_load(want, t) ? 1 : 0 : 0;
+        if (n) slots[0] = want;
+    }
+    int shown = 0;
+    for (int i = 0; i < n; i++) {
+        int slot = slots[i];
+        if (!tstore_load(slot, t)) continue;
+        float geom = track_geometry_perimeter(t);
+        float diff = (geom > 0.001f) ? (t->lengthM - geom) / geom * 100.0f : 0.0f;
+        if (!t->geo || t->nscale <= 1e-9f) {
+            printf("TRACKLEN slot=%d name='%s' len=%.1fm geom=%.1f(norm) diff=%+.2f%% pts=%d geo=%d\n",
+                   slot, t->name, (double)t->lengthM, (double)geom, (double)diff,
+                   t->N, t->geo ? 1 : 0);
+        } else {
+            printf("TRACKLEN slot=%d name='%s' len=%.1fm geom=%.1fm diff=%+.2f%% pts=%d geo=%d\n",
+                   slot, t->name, (double)t->lengthM, (double)geom, (double)diff,
+                   t->N, t->geo ? 1 : 0);
+        }
+        shown++;
+    }
+    printf("TRACKLEN done=%d\n", shown);
+    free(slots);
+    free(t);
+}
+
+static void cmd_tracklentest(void) {
+    track_t *a = (track_t *)heap_caps_malloc(sizeof(track_t),
+                                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    track_t *b = (track_t *)heap_caps_malloc(sizeof(track_t),
+                                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    pt_t *mix = (pt_t *)heap_caps_malloc(sizeof(pt_t) * TRK_N,
+                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!a || !b || !mix) {
+        printf("TRACKLENTEST oom\n");
+        free(a); free(b); free(mix);
+        return;
+    }
+    bool ok = true;
+    /* 1) known closed square 100x100 m -> 400 m */
+    pt_t sq[4] = { {0, 0}, {100, 0}, {100, 100}, {0, 100} };
+    track_build_geo(a, sq, 4, 31.0, 121.0, "TSQ", 0);
+    float e1 = fabsf(a->lengthM - 400.0f) / 400.0f * 100.0f;
+    printf("TRACKLENTEST square100 len=%.2f geom=%.2f err=%.3f%% pts=%d\n",
+           (double)a->lengthM, (double)track_geometry_perimeter(a),
+           (double)e1, a->N);
+    if (e1 >= 1.0f) ok = false;
+    /* 2) rectangle 120x60 m -> 360 m */
+    pt_t rc[4] = { {0, 0}, {120, 0}, {120, 60}, {0, 60} };
+    track_build_geo(b, rc, 4, 31.0, 121.0, "TRC", 0);
+    float e2 = fabsf(b->lengthM - 360.0f) / 360.0f * 100.0f;
+    printf("TRACKLENTEST rect120x60 len=%.2f geom=%.2f err=%.3f%% pts=%d\n",
+           (double)b->lengthM, (double)track_geometry_perimeter(b),
+           (double)e2, b->N);
+    if (e2 >= 1.0f) ok = false;
+    /* 3) track_build_from_points with source track: must inherit ~400 m, not 180 */
+    track_build_from_points(b, a->points, a->N, a, "TNEW", 0);
+    float e3 = fabsf(b->lengthM - 400.0f) / 400.0f * 100.0f;
+    bool bug180 = fabsf(b->lengthM - 180.0f) < 10.0f;
+    printf("TRACKLENTEST from_points len=%.2f geom=%.2f err=%.3f%% bug180=%d geo=%d pts=%d\n",
+           (double)b->lengthM, (double)track_geometry_perimeter(b),
+           (double)e3, bug180 ? 1 : 0, b->geo ? 1 : 0, b->N);
+    if (e3 >= 1.0f || bug180 || !b->geo || b->glat0 != 31.0) ok = false;
+    /* 4) fusion-like: average two slightly different traces, then build with source */
+    for (int i = 0; i < TRK_N; i++) {
+        float dx = 0.003f * cosf((float)i * 0.05f);
+        float dy = 0.003f * sinf((float)i * 0.05f);
+        mix[i] = a->points[i];
+        if (i >= TRK_N / 2) { mix[i].x += dx; mix[i].y += dy; }
+    }
+    track_build_from_points(b, mix, TRK_N, a, "TFUSE", 0);
+    float e4 = fabsf(b->lengthM - 400.0f) / 400.0f * 100.0f;
+    printf("TRACKLENTEST fuse len=%.2f geom=%.2f err=%.3f%% pts=%d\n",
+           (double)b->lengthM, (double)track_geometry_perimeter(b),
+           (double)e4, b->N);
+    if (e4 >= 1.0f) ok = false;   /* mixed trace intentionally perturbed */
+    printf("TRACKLENTEST ok=%d\n", ok ? 1 : 0);
+    free(a); free(b); free(mix);
+}
+
 static void cmd_sys(void) {
     printf("SYS uptime=%.1fs reset_reason=%d screen=%d panel=%d overlay=%d sel=%d toast='%s'\n",
            (double)esp_timer_get_time() / 1e6, (int)esp_reset_reason(),
@@ -732,9 +826,11 @@ static void cmd_sys(void) {
     {
         buzzer_idle_info_t ii;
         buzzer_get_idle_info(&ii);
-        printf("    out=%s idle_mode=%d carrier=%dHz res=%dbit saved_outmode=%d\n",
-               g.audio_out ? "SPEAKER" : "HEADPHONE", ii.mode, ii.carrier_hz,
-               ii.res_bits, g.audio_out);
+        printf("    out=%s profile=%s(%s) idle_mode=%d carrier=%dHz res=%dbit saved_outmode=%d\n",
+               g.audio_out ? "SPEAKER" : "HEADPHONE",
+               buzzer_speaker_profile_code(buzzer_speaker_profile()),
+               buzzer_speaker_profile_name(buzzer_speaker_profile()),
+               ii.mode, ii.carrier_hz, ii.res_bits, g.audio_out);
     }
     {
         char bc[640];
@@ -912,8 +1008,10 @@ static void print_audio_idle(void) {
     const char *m = ii.mode == BUZZER_IDLE_QUIET ? "quiet" :
                     ii.mode == BUZZER_IDLE_MID ? "mid" : "fast";
     const char *om = buzzer_output_mode() == BUZZER_OUT_SPEAKER ? "SPEAKER" : "HEADPHONE";
-    printf("AUDIO idle mode=%s out=%s carrier=%dHz res=%dbit duty=%u(raw=%u) sigout=%d gptimer=%s stage=%d busy=%d gpio=%d task_prio=%d task_state=%d\n",
-           m, om, ii.carrier_hz, ii.res_bits, (unsigned)ii.duty, (unsigned)ii.duty_raw,
+    int sp = buzzer_speaker_profile();
+    printf("AUDIO idle mode=%s out=%s prof=%s(%s) carrier=%dHz res=%dbit duty=%u(raw=%u) sigout=%d gptimer=%s stage=%d busy=%d gpio=%d task_prio=%d task_state=%d\n",
+           m, om, buzzer_speaker_profile_code(sp), buzzer_speaker_profile_name(sp),
+           ii.carrier_hz, ii.res_bits, (unsigned)ii.duty, (unsigned)ii.duty_raw,
            ii.sig_out_en ? 1 : 0, ii.timer_running ? "run" : "stop", ii.stage,
            ii.busy ? 1 : 0, ii.gpio_level, ii.task_prio, ii.task_state);
 }
@@ -1890,9 +1988,39 @@ static void dispatch(char *cmd) {
         printf("theme %d\n", g.theme_light);
         return;
     }
+    if (!strcmp(cmd, "spkprof")) {
+        char *a = strtok(NULL, " \t");
+        if (a) {
+            int p = -1;
+            if (!strcasecmp(a, "a") || !strcmp(a, "0")) p = 0;
+            else if (!strcasecmp(a, "b") || !strcmp(a, "1")) p = 1;
+            else if (!strcasecmp(a, "c") || !strcmp(a, "2")) p = 2;
+            else if (!strcasecmp(a, "d") || !strcmp(a, "3")) p = 3;
+            if (p < 0) { printf("usage: spkprof [a|b|c|d]\n"); return; }
+            g.spk_profile = p;
+            buzzer_set_speaker_profile(p);
+            app_save_settings();
+            printf("SPKPROF set=%s(%s) saved=%d\n",
+                   buzzer_speaker_profile_code(p), buzzer_speaker_profile_name(p),
+                   g.spk_profile);
+        }
+        int cp = buzzer_speaker_profile();
+        printf("SPKPROF %s %s idx=%d\n",
+               buzzer_speaker_profile_code(cp), buzzer_speaker_profile_name(cp), cp);
+        return;
+    }
+    if (!strcmp(cmd, "tracklen")) {
+        char *a = strtok(NULL, " \t");
+        cmd_tracklen(a ? a : "all");
+        return;
+    }
+    if (!strcmp(cmd, "tracklentest")) {
+        cmd_tracklentest();
+        return;
+    }
     if (!strcmp(cmd, "cloud")) {
         char *sub = strtok(NULL, " \t");
-        char out[360];
+        char out[480];
         if (!sub || !strcmp(sub, "status")) {
             cloud_sync_dbg_status(out, sizeof out);
             printf("CLOUD %s\n", out);

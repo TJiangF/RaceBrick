@@ -532,6 +532,8 @@ lat/lon ──geo_meters()──▶ 局部米制 (x=东, y=北)
 
 ### SPEAKER 响度提升（speaker-volume 任务，2026-12-28）
 
+> 后续 `speaker-account-track` 任务将 SPEAKER 改为 A/B/C/D 四档可选方案（默认 B CLEAN）；本节旧的固定 `2.00×/0.92/压缩0.50` 配置等价于 C RMS，完整四档参数与对比见下文“SPEAKER 多方案调音”。
+
 - **目的**：用户反馈 SPEAKER 清晰但 100% 仍偏小；仅调 SPEAKER 专用数字路径（预增益 1.30→2.00、压缩阈值/比例、ceiling 0.82→0.92、tone/MAX DUDUDU 0.78→0.85 FS），HEADPHONE 分支数值/行为完全不变，未改硬件/引脚/EQ/MIC 门逻辑/Settings UI。
 - **实测对比（`-st7796-dbg`，稳定可复现脚本；所有项 `clip=0 late=0 underrun=0`，`max_update≤6us max_late≤195us`）**：
 
@@ -553,6 +555,42 @@ lat/lon ──geo_meters()──▶ 局部米制 (x=东, y=北)
 - **HEADPHONE 回归（与改动前逐项对比）**：`vol 100 tone` peak=27851（一致）、`vol 100 voice 0.5` peak=20261 / rms=3956.6（一致）、`vol 30 voice 1.0` peak=12698 / rms=2374.2（一致）、`vol 30 PLAY SONG 20s` peak=8522 / rms=1134.9（与旧 20.2s 记录 7982/1127.5 的差异来自截取时长/停止点；耳机 DSP 分支未改）；耳机路径 `clip=0`。
 - **编译/设备回归**：5 env 全部 SUCCESS、无 warning：`esp32-s3-devkitm-1` RAM 42.5% / Flash 64.0% (2,685,811 B)、`-st7796` RAM 42.6% / Flash 64.0% (2,685,243 B)、`-st7796-selftest` RAM 4.8% / Flash 27.8% (1,165,687 B)、`-debug` RAM 46.2% / Flash 72.6% (3,044,511 B，debug log=3)、`-st7796-dbg` RAM 46.2% / Flash 72.6% (3,046,199 B，debug log=3)；烧录 `-st7796-dbg` 到 `/dev/cu.usbmodem1101`，等 `IMU CALIBRATED`。`music verify ok=1 bytes=2112000 readback_crc=3ed7d72a`；`storinfo` tracks 11/1008、race 16、logs 22；`heapcheck ok=1 int_free=15823 psram_free=5387544`；无 WDT/panic/BLE malloc failed；最终 HOME（screen=1）、`out=SPEAKER saved_outmode=1 carrier=156250Hz res=9bit`、`vol=100`、`POWER save=0 brightness=50(saved=50) led=20(saved=20)`、UISTYLE1/LANG0/theme1 与测试前实际 NVS 一致并已恢复（注：任务卡“最后已知 HEADPHONE/vol30/LED10”已过时，设备实际起始为 SPEAKER/vol100/LED20，按实际保留）。
 - **需用户耳听确认/限制**：数字路径已把 100% 下平均响度提升约 +3～4 dB、峰值提升至 ceiling 0.92（约 +1 dB 上限），并保持 4 ms 淡入淡出/压缩平滑，无削顶；若耳听仍嫌小或某类音乐/语音偏刺耳，可微调 `buzzer.c` 的 `SPK_PREGAIN`（建议 1.8–2.1）/`SPK_CEILING`（建议 ≤0.93）/`SPK_STREAM_THR`，但绝对响度仍受 NS8002 功放增益、8Ω 喇叭效率、供电与接线（必须跨接 VO1-VO2，不是 H_L/H_R 或对地）限制；硬件问题无法靠固件补偿。HEADPHONE 调音未变，若听感不满意请确认 Settings `AUDIO OUT` 为相应模式。
+
+### SPEAKER 多方案调音（speaker-account-track 任务，2026-12-28）
+
+- **四档 profile（`buzzer.c` `SPK_PROFILES[4]`，仅作用于 SPEAKER；HEADPHONE 路径/参数完全不变）**：
+
+| 档 | 名称 | 预增益 | PCM thr/ratio | stream thr/ratio | ceiling | tone | osc cap |
+|---|---|---|---|---|---|---|---|
+| A | ORIG（旧原版基线） | 1.30 | 0.58 / 2.2 | 0.60 / 2.0 | 0.82 | 0.78 FS | 28000 |
+| B | CLEAN（**默认**） | 1.70 | 0.68 / 1.6 | 0.68 / 1.5 | 0.94 | 0.85 FS | 28000 |
+| C | RMS（上一版 2.00/0.92） | 2.00 | 0.50 / 2.6 | 0.50 / 2.5 | 0.92 | 0.85 FS | 28000 |
+| D | MAX（最响） | 2.40 | 0.45 / 3.0 | 0.45 / 3.0 | 0.96 | 0.90 FS | 30000 |
+
+- **接口/持久化/UI**：`buzzer_speaker_profile()` / `buzzer_set_speaker_profile(0..3)`（在下一播放 job 生效，当前播放不爆音/不断音）；NVS `spkprof`（默认 1=B）；`app_init` 加载并应用；`sys` 显示 `out=SPEAKER profile=B(CLEAN)`，`audio idle` 显示 `out=SPEAKER prof=B(CLEAN)`；`dbgcon spkprof [a|b|c|d]` 查询/切换并保存。Settings → AUDIO 子页项顺序保持 `AUDIO OUT`、`SOUND`，新 item `SET_SPKTUNE`（`SPEAKER TUNE` / `喇叭调音`）追加在末尾，值显示 `A/B/C/D`，PUSH 循环并 Toast `SPK B CLEAN`；旧 21 个 `SET_*` ID/NVS 不变。
+- **实测对比（稳定台架，`clip_out=0 late=0 underrun=0`，`max_update≤6us max_late≤258us`）**：
+
+vol 100：
+
+| 项目 | A ORIG | B CLEAN | C RMS | D MAX |
+|---|---|---|---|---|
+| `voice 1.0` peak / rms | 26869 / 8269.0 | 30801 / 9174.0 | 30146 / 10118.2 | 31456 / 10744.5 |
+| `voice 0.5` peak / rms | 23559 / 4967.6 | 30801 / 6476.7 | 27256 / 7008.5 | 27691 / 7672.8 |
+| `PLAY SONG 20s` peak / rms | 26628 / 4547.1 | 30801 / 5923.7 | 30146 / 6695.2 | 30505 / 7571.2 |
+| `tone 1000Hz 500ms` peak | 25558 | 27851 | 27851 | 29490 |
+| `MAX DUDUDU` peak | 21169 | 23068 | 23068 | 24426 |
+| `micloop 2` peak / rms | 22965 / 1671.1 | 29656 / 2772.6 | 28609 / 3354.7 | 28145 / 3607.1 |
+
+vol 30：
+
+| 项目 | A ORIG | B CLEAN | C RMS | D MAX |
+|---|---|---|---|---|
+| `voice 1.0` peak / rms | 22239 / 4494.0 | 29704 / 5861.7 | 25538 / 6456.5 | 25905 / 7136.2 |
+| `PLAY SONG 20s` peak / rms | 15118 / 2051.2 | 19770 / 2682.2 | 19134 / 3153.4 | 19134 / 3764.2 |
+| `tone 1000Hz 500ms` peak | 11501 | 12533 | 12533 | 13270 |
+
+  说明：micloop 输入增益随环境/AGC 变化（A–D 实测 gain 7.3–12.3），仅同场对比；各档峰值均不超过对应 `ceiling×32767`（A 26869 / B 30801 / C 30146 / D 31456），全部 `clip=0`。D 的 oscillator cap 放宽至 30000（tone 29490）。音乐/语音 RMS 排序 A < B < C < D；B 采用轻压缩+高 ceiling 保留动态，峰值最高，适合默认试听。HEADPHONE 回归：`vol100 tone=27851`、`vol100 voice0.5=20261/rms3956.6`、`vol30 voice1.0=12698/rms2374.2`，与改动前一致。
+- **默认/最终设备**：NVS `spkprof=1`（B CLEAN）、`outmode=SPEAKER`、`vol=100`，方便用户直接试听并切换 A/C/D；截图/验证见文末回归记录。
 
 ## 空闲静音与 MIC 回放降噪（audio-noise 任务）
 
@@ -594,9 +632,63 @@ lat/lon ──geo_meters()──▶ 局部米制 (x=东, y=北)
 
 ## NEW TRACK 多圈融合
 
-- 自动记录每圈的 360 点轨迹；多圈完成后 FINISH 进入圈选择。
+- 自动记录每圈的 480 点（`TRK_N=480`，旧版 360 点 v5 track 加载时插值到 480）轨迹；多圈完成后 FINISH 进入圈选择。
 - 圈选择默认全选，每个圈有复选框；最后一项 `BUILD TRACK`。
-- 建图前有二次确认；用选中的一圈或多圈做 360 点平均值融合。
+- 建图前有二次确认；用选中的一圈或多圈做 480 点平均值融合。
 - 融合后进入 `FUSED TRACK` 预览，再二次确认后命名保存。
 - 保存后询问是否保留 Race Log；选择 YES 时，只把参与建图的圈写入历史记录。
 - 赛道默认宽度 `TRACK_WIDTH_M = 5m`。
+
+## Settings ACCOUNT 与 SPEAKER TUNE（speaker-account-track 任务，2026-12-28）
+
+- **根列表结构**：根 `SETTINGS_ROOT_COUNT` 7→8：`BRIGHTNESS`、`POWER SAVE`、**`ACCOUNT`**、`DISPLAY`、`CONNECTIVITY`、`AUDIO`、`DRIVE & SENSORS`、`DEBUG`（ACCOUNT 在 POWER SAVE 后、分类前，4.5 行视口第一屏可见；根 3..7 映射分类 1..5；`g.settings_sel`/`settings_cat_sel[5]`/返回选中/缓存 key 同步更新）。AUDIO 子页 2→3 项：`AUDIO OUT`、`SOUND`、`SPEAKER TUNE`（`喇叭调音`）；总项 `SETTINGS_COUNT 21→23`，旧 `SET_*` 0..20 不变，新 `SET_SPKTUNE=21`、`SET_ACCOUNT=22` 追加到枚举尾；`ledfx` 编辑行映射（根 BRIGHTNESS / DISPLAY LED BRIGHT / DRIVE LAUNCH G）不变。
+- **ACCOUNT 页面（`SC_ACCOUNT`）**：显示
+  - `ACCOUNT`：`BOUND (admin)`（账号用户名来自服务端 `account`；无用户名显示 `BOUND`）/ `UNBOUND` / `UNKNOWN`（中文 `已绑定 (admin)` / `未绑定` / `未知`）；
+  - `DEVICE ID`：完整 UID `esp32s3-774ED0`（UI 字体统一大写显示 `ESP32S3-774ED0`，480/320 不截断）；
+  - `LAST SYNC`：`YYYY-MM-DD HH:MM`（UTC+8，标注 `UTC+8`；epoch<2023 显示 `--`）；
+  - `CLOUD`：`WIFI Q<n>` / `4G Q<n>` / `OFFLINE` / `POWER SAVE`；
+  - 底部 `PUSH: REFRESH  BACK: EXIT`；PUSH 调 `cloud_sync_request_register()` + `cloud_sync_request_state()` 并 Toast `REFRESHING...`。
+- **cloud_sync 实现**：register/state 响应解析 `"account"`（字符串/null/字段缺失兼容旧服务端）；`bound=false` 清空账号；NVS `cloud/account`（最多 39 字符）+ `cloud/sync_time`（int64）+ 既有 `bound` 缓存，离线/重启可显示上次状态；`NVS_DIRTY_META` 仅在主任务 `cloud_sync_poll()` flush。`cloud_sync_account()` / `cloud_sync_last_sync_time()` 只读接口；成功 register/state 200 与 upload 200/`object_exists` 均调用 `mark_sync_time()/save_last_sync()` 更新时间。`cloud status` 输出 `account='admin' sync=<epoch>`；`cloud_sync_dbg_register/state` 同时输出 account。
+- **验证**：服务端已返回 `account='admin'`；`cloud register`/`cloud state` 200 → `bound=1 account='admin' sync=1798390599`；重启后 NVS 保留 account/sync；ACCOUNT 页显示 `BOUND (ADMIN)`、`ESP32S3-774ED0`、`2026-12-28 01:05`、`WIFI Q0`；PUSH 刷新后时间更新（16:52 UTC→00:52 UTC+8 验证 +8h 换算）。截图（`/tmp/rb-song-shots/`）：
+  - 480×320：`account_light_f1_en.png`、`account_via_root_light_f1_en.png`、`account_dark_pixel_zh.png`、`account_dark_f1_zh.png`、`account_light_pixel_en.png`、`settings_root_light_f1_en.png`、`settings_root_dark_pixel_zh.png`、`settings_audio_spktune_light_f1_en.png`、`settings_audio_dark_pixel_zh.png`；
+  - 320×240（`esp32-s3-devkitm-1-debug`）：`account_320_light_f1_en.png`、`account_320_dark_pixel_zh.png`、`settings_root_320_light_f1_en.png`、`settings_audio_320_light_f1_en.png`；均无重叠/截断；截图后已烧回 `-st7796-dbg`。
+
+## 起始线 0.2% 步进与赛道轨迹/长度审计（speaker-account-track 任务，2026-12-28）
+
+- **起始线步进**：`SC_TRACK_START` field0 `START` 每次旋转/按键 `dir * 0.01f` → **`dir * 0.002f`**（0.2%），fmodf 环绕、CANCEL 恢复 `s_edit_old_f`、SAVE 提交逻辑保持；显示精度 `START %.1f%%`、Track detail `START %.1f%%`、状态栏 `START LINE %.1f%% PUSH SAVE` 均为 0.1% 分辨率。验证（临时测试 track，保存后删除，未改动现有 11 条赛道）：1.000→0.002/0.004（0.2%/0.4%，截图 `track_start_0p2.png`、`track_start_0p4.png`）、反向 0.004→0.002、环绕 0.002→1.000→0.998（99.8%，`track_start_wrap.png`）、CANCEL 恢复 1.000（`track_start_before.png`）；SAVE 后 `/api/tracks` 新 revision `start_f=0.002`、API/重启后持久化；Kangqiao detail 显示 `START 98.5% CW`（`track_detail_start.png`）。
+- **轨迹点机制审计**：
+  - 记录：`g.rec_pts` 仅在距上一有效点 **≥2.0 m** 时追加（非每个 GNSS fix；原始 race_store 仍每个有效 fix 采样）；新增跳过单步 **>300 m** 的明显 GPS 跳点（不改变正常 ≥2m 采样/几何）。
+  - 建图：每圈过线 `track_build_geo` 将闭合点列重采样为 **`TRK_N=480` 等弧长点**并归一化存入 tstore v5（`s_rec.N=TRK_N`）；旧 360 点 v5 track 在 `tstore_load` 插值到 480（设备内存始终 480 点；服务器离线快照中 A/Jinxianglu/H/Y 4 条为旧 360 点，其余 7 条为 480 点）。
+  - 多圈融合：已记录圈融合 `rec_build_fusion` 将所选各圈 480 个米制点按索引平均后再 `track_build_geo`（480 点、按几何周长）；另一路 `SC_LAP_SELECT` 120 点平均后走 `track_build_from_points`（已修复，见下）。
+  - 显示：Track 列表缩略图 `build_thumb` `step = w>=100 ? 2 : 4`（Track 卡片宽 168/144 均 `step=2` → 画 240/480 点）；Track 详情/起始线 `map_centerline(...,6)` → 每 6 点画 1 个（80/480 点）；比赛 ribbon `map_track_ribbon` 使用全部 480 点；RACE LOG 预览 `hist_draw96` 固定最多 96 点；融合预览/分段预览/已记录比赛中心线 `step=3`（160 点）。
+- **长度公式**：几何周长 = `Σ|P(i+1)-Pi| / nscale`（米）；`track_build_geo` 以最终 480 点几何 `t->total / t->nscale` 为权威（raw 闭合点周长仅作异常兜底），与 `track_geometry_perimeter()` 一致。
+- **修复点**：
+  1. `track_build_from_points()` 去掉硬编码 `lengthM=180`，签名改为传入源 `const track_t *src`：`lengthM = src->lengthM * (new.total / src->total)`；保留/合成源 `geo` 变换（`nscale=src.nscale*sx`, `nox=src.nox*sx+ox`, `noy=src.noy*sx+oy`, `glat0/glon0/line_lat/line_lon/line_hdg/start_hdg/reverse/width/start_width/start_offset`）；调用方 `SC_LAP_SELECT` 传 `e->track`（该 UI 路径当前未从主菜单触发，但函数已修复防回归）。
+  2. `track_build_geo()` 最终长度改用几何周长（见上），避免原始跳点/异常段与实际存储几何不一致。
+  3. `tstore_load()` 对 geo track 校验：若 `|lengthM - geom| > 1% * geom` 或 `lengthM<1` 仅在内存重算（不改写 flash/revision）；现有 11 条偏差 ≤0.14%，无变化。
+  4. `/api/track/import`（geo 点位）：忽略/不再信任 query `length_m`，以导入几何周长 `track_geometry_perimeter(t)` 写 lengthM。实测 60×40 m 矩形（480 点）传 `length_m=1234.5` → 导入/加载 `lengthM=200.0m`、`geom=200.0m`、`diff=0.00%`（临时 track 测试后删除）。
+  5. 新增调试命令 `tracklen [all|slot]`（打印 slot/name/lengthM/geometry_perimeter/diff/points/geo）与 `tracklentest`。
+- **现有 11 条赛道审计（`tracklen all`，加载后 480 点）**：
+
+| slot | name | lengthM | geometry_perimeter | diff | points |
+|---|---|---|---|---|---|
+| 11 | A | 327.1 | 326.9 | +0.07% | 480 |
+| 1 | Jinxianglu | 894.8 | 894.6 | +0.03% | 480 |
+| 2 | H | 1508.1 | 1507.6 | +0.04% | 480 |
+| 3 | Y | 317.0 | 316.9 | +0.04% | 480 |
+| 4 | DS Karting | 628.5 | 628.0 | +0.09% | 480 |
+| 16 | B | 900.4 | 900.1 | +0.03% | 480 |
+| 6 | Lisu | 443.2 | 442.6 | +0.13% | 480 |
+| 7 | C | 893.2 | 893.1 | +0.02% | 480 |
+| 8 | R | 1677.8 | 1676.1 | +0.10% | 480 |
+| 9 | T | 1209.7 | 1208.9 | +0.07% | 480 |
+| 12 | Kangqiao | 753.1 | 752.7 | +0.05% | 480 |
+
+  离线快照（`/tmp/admin_snapshot_32D0A8.json`，360/480 原始存储点）复核：11 条 `length_m` 与几何换算差 -0.02%～-0.13%，均在 0.5% 内；与实测圈距一致（Kangqiao 753m vs 748–772m、C 893m vs 893–899m、B 900m vs 893–904m）。未改写现有 track revision/数据。
+- **自检（`tracklentest`）**：`square100 len=400.00 geom=400.00 err=0.000%`；`rect120x60 len=360.00 geom=360.00 err=0.001%`；`from_points len=400.00 err=0.000% bug180=0 geo=1`；`fuse len=397.12 geom=399.49 err=0.719%`；`TRACKLENTEST ok=1`（已知边长闭环与融合误差均 <1%）。
+
+## 本次（speaker-account-track）编译/烧录/回归与截图
+
+- **5 env 构建（2026-12-28，无 warning）**：`esp32-s3-devkitm-1` RAM 42.6% / Flash 64.1% (2,690,275 B)；`-st7796` RAM 42.6% / Flash 64.1% (2,689,531 B)；`-st7796-selftest` RAM 4.8% / Flash 27.8% (1,166,007 B)；`-debug`（`SDKCONFIG_DEFAULTS=sdkconfig.debug.defaults`, log=3）RAM 46.2% / Flash 72.8% (3,051,591 B)；`-st7796-dbg`（debug log=3）RAM 46.2% / Flash 72.8% (3,053,411 B)。已烧录 `-st7796-dbg` 到 `/dev/cu.usbmodem1101`（320 env 截图后已烧回）。
+- **最终设备（重启后验证）**：`screen=1` HOME、`IMU CALIBRATED`；`POWER save=0 brightness=50(saved=50) led=20(saved=20)`；`out=SPEAKER profile=B(CLEAN) saved_outmode=1`、`vol=100`、UISTYLE1/LANG0/theme1；`cloud uid=esp32s3-774ED0 bound=1 account='admin' sync=1798391310 net=wifi queue=0 uploaded=1`；`music verify ok=1 bytes=2112000 readback_crc=3ed7d72a`；`storinfo` tracks 11/1008、race 16、logs 22、perf 0/1452；`heapcheck ok=1 int_free=15727 psram_free=5387320`；`audio idle quiet busy=0`；无 panic/assert/WDT/BLE malloc failed；`tracklen all` 11 条见上表；已清理 sdkconfig 副本与 `tools/__pycache__`；`git diff --check` 通过。
+- **备注**：接手设备时实测 `POWER brightness=10(saved=10)`（与任务卡写的 `brightness=50` 不符）；最终按任务卡基线恢复为 `brightness=50(saved=50)`，其余（SPEAKER/vol100/LED20/浅色/F1/EN/歌曲/数据/cloud bound uploaded1）按实际保留。测试用临时 track 已删除，现有 11 条 track 修订/数据未改写。

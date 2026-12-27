@@ -34,15 +34,28 @@ static const char *TAG = "buzzer";
 #define BEE_DUTY_MID    512
 #define BEE_DUTY_RANGE  500       /* full-scale sample -> +-500 (12..1012) */
 
-/* SPEAKER loudness tuning (2026-12-28-speaker-volume): speaker-only digital
- * drive / compressor / ceiling; headphone branches keep legacy values. */
-#define SPK_PREGAIN        2.00f   /* was 1.30 (+3.7 dB digital drive) */
-#define SPK_PCM_THR        0.50f   /* was 0.58 */
-#define SPK_PCM_RATIO      2.6f    /* was 2.2 */
-#define SPK_STREAM_THR     0.50f   /* was 0.60 */
-#define SPK_STREAM_RATIO   2.5f    /* was 2.0 */
-#define SPK_CEILING        0.92f   /* was 0.82: ~30.1k int16 peak, 8% headroom */
-#define SPK_TONE_FS        85      /* was 78: 0.85 FS (capped 28000), same as HP */
+/* SPEAKER tuning profiles (2026-12-28-speaker-account-track). Headphone
+ * branches keep legacy values and are unaffected by the selected profile.
+ * A ORIG = pre-2026-12-28 baseline; B CLEAN = default light compression +
+ * high ceiling; C RMS = previous loudness build; D MAX = hottest profile. */
+typedef struct {
+    const char *code;
+    const char *name;
+    float pre_gain;
+    float pcm_thr, pcm_ratio;
+    float stream_thr, stream_ratio;
+    float ceiling;
+    int   tone_fs;       /* oscillator amplitude percent of full scale */
+    int   osc_cap;       /* hard cap for speaker oscillator Q15 amplitude */
+} spk_profile_t;
+#define SPK_PROFILE_COUNT 4
+static const spk_profile_t SPK_PROFILES[SPK_PROFILE_COUNT] = {
+    { "A", "ORIG",  1.30f, 0.58f, 2.2f, 0.60f, 2.0f, 0.82f, 78, 28000 },
+    { "B", "CLEAN", 1.70f, 0.68f, 1.6f, 0.68f, 1.5f, 0.94f, 85, 28000 },
+    { "C", "RMS",   2.00f, 0.50f, 2.6f, 0.50f, 2.5f, 0.92f, 85, 28000 },
+    { "D", "MAX",   2.40f, 0.45f, 3.0f, 0.45f, 3.0f, 0.96f, 90, 30000 },
+};
+static volatile int s_spk_profile = 1;   /* B CLEAN default */
 
 #define OUT_RATE        16000
 #define PB_CAP          (OUT_RATE * 10)        /* 160k samples = 10 s = 320 KB PSRAM */
@@ -130,7 +143,29 @@ static inline bool out_is_speaker(void) {
     return s_out_mode == BUZZER_OUT_SPEAKER;
 }
 /* Speaker volume mapping: 0 stays mute; mid volumes get ~1.5x (max 100),
- * then SPK_PREGAIN digital drive into the speaker limiter. */
+ * then the active profile's digital drive into the speaker limiter. */
+static const spk_profile_t *spk_profile(void) {
+    int i = s_spk_profile;
+    if (i < 0 || i >= SPK_PROFILE_COUNT) i = 1;
+    return &SPK_PROFILES[i];
+}
+int buzzer_speaker_profile(void) {
+    int i = s_spk_profile;
+    return (i < 0 || i >= SPK_PROFILE_COUNT) ? 1 : i;
+}
+bool buzzer_set_speaker_profile(int profile) {
+    if (profile < 0 || profile >= SPK_PROFILE_COUNT) return false;
+    s_spk_profile = profile;   /* takes effect on the next playback job */
+    return true;
+}
+const char *buzzer_speaker_profile_code(int profile) {
+    if (profile < 0 || profile >= SPK_PROFILE_COUNT) profile = 1;
+    return SPK_PROFILES[profile].code;
+}
+const char *buzzer_speaker_profile_name(int profile) {
+    if (profile < 0 || profile >= SPK_PROFILE_COUNT) profile = 1;
+    return SPK_PROFILES[profile].name;
+}
 static int speaker_vol_pct(int v) {
     if (v <= 0) return 0;
     int x = (v * 3 + 1) / 2;
@@ -139,7 +174,7 @@ static int speaker_vol_pct(int v) {
 }
 static float out_vol_gain(int v) {
     if (v <= 0) return 0.0f;
-    if (out_is_speaker()) return ((float)speaker_vol_pct(v) / 100.0f) * SPK_PREGAIN;
+    if (out_is_speaker()) return ((float)speaker_vol_pct(v) / 100.0f) * spk_profile()->pre_gain;
     return (float)v / 100.0f;
 }
 
@@ -660,9 +695,10 @@ static int render_pcm(const playjob_t *job, int eff_vol) {
     if (speaker) bq_lp(&lp, (float)OUT_RATE, 6000.0f, 0.7071f);
     else memset(&lp, 0, sizeof lp);
 
-    const float comp_thr = speaker ? SPK_PCM_THR : 0.60f;
-    const float comp_ratio = speaker ? SPK_PCM_RATIO : 2.5f;
-    const float ceiling = speaker ? SPK_CEILING : 0.88f;
+    const spk_profile_t *sp = speaker ? spk_profile() : NULL;
+    const float comp_thr = speaker ? sp->pcm_thr : 0.60f;
+    const float comp_ratio = speaker ? sp->pcm_ratio : 2.5f;
+    const float ceiling = speaker ? sp->ceiling : 0.88f;
     const float rel = expf(-1.0f / (float)(OUT_RATE * (speaker ? 0.08f : 0.06f)));
     float env = 0.0f;
     double sumsq = 0.0;
@@ -911,9 +947,10 @@ static void stream_dsp_init(stream_dsp_t *d, int vol, int total) {
         bq_hp(&d->hp, (float)OUT_RATE, 140.0f, 0.7071f);
         bq_peak(&d->pk, (float)OUT_RATE, 2300.0f, 0.8f, 1.5f);
         bq_lp(&d->lp, (float)OUT_RATE, 6000.0f, 0.7071f);
-        d->comp_thr = SPK_STREAM_THR;
-        d->comp_ratio = SPK_STREAM_RATIO;
-        d->ceiling = SPK_CEILING;
+        const spk_profile_t *sp = spk_profile();
+        d->comp_thr = sp->stream_thr;
+        d->comp_ratio = sp->stream_ratio;
+        d->ceiling = sp->ceiling;
         d->rel = expf(-1.0f / (float)(OUT_RATE * 0.08f));
     } else {
         bq_hp(&d->hp, (float)OUT_RATE, 100.0f, 0.7071f);
@@ -1096,13 +1133,16 @@ static void run_job(const playjob_t *job, uint32_t token) {
         s_osc_i = 0;
         s_osc_freq = job->freq;
         s_osc_timbre = job->timbre;
+        int osc_cap = 28000;
         if (out_is_speaker()) {
+            const spk_profile_t *sp = spk_profile();
             int sv = speaker_vol_pct(vol);
-            s_osc_amp = (int)(((int64_t)sv * 32767 * SPK_TONE_FS / 100) / 100); /* 0.85 FS */
+            s_osc_amp = (int)(((int64_t)sv * 32767 * sp->tone_fs / 100) / 100);
+            osc_cap = sp->osc_cap;
         } else {
             s_osc_amp = (int)(((int64_t)vol * 32767 * 85 / 100) / 100); /* 0.85 FS */
         }
-        if (s_osc_amp > 28000) s_osc_amp = 28000;
+        if (s_osc_amp > osc_cap) s_osc_amp = osc_cap;
         s_osc_valid = false;
         s_osc_total = (s_osc_kind == OSC_TONE_FIXED) ? (int32_t)job->ms * OUT_RATE / 1000 : 0;
         if (s_osc_kind == OSC_TONE_FIXED && s_osc_total < 1) s_osc_total = 1;

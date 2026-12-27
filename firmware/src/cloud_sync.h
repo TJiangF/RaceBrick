@@ -6,6 +6,8 @@
 #pragma once
 #include <stdbool.h>
 #include <stdint.h>
+#define CLOUD_SYNC_ACCOUNT_MAX 40
+#include <stdint.h>
 #include "rb_uuid.h"
 
 enum {
@@ -38,6 +40,8 @@ int  cloud_sync_uploaded_count(void);
 int  cloud_sync_failed_count(void);
 bool cloud_sync_bound_known(void);
 bool cloud_sync_bound(void);
+const char *cloud_sync_account(void);       /* owner username or "" when none */
+int64_t cloud_sync_last_sync_time(void);    /* epoch seconds, 0 = never */
 bool cloud_sync_network_available(void);
 int  cloud_sync_last_error(void);
 const char *cloud_sync_last_error_name(int err);

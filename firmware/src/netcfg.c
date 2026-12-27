@@ -1933,6 +1933,12 @@ static esp_err_t h_api_track_import(httpd_req_t *req) {
             t->start_hdg = hdg;
             t->hasBest = false;
             track_finalize(t);
+            /* Geo imports take perimeter from the geometry itself instead of
+             * trusting a possibly stale/wrong length_m query parameter. */
+            if (t->geo && t->nscale > 1e-9f) {
+                float geom = track_geometry_perimeter(t);
+                if (geom > 1.0f) t->lengthM = geom;
+            }
             if (!exists) {
                 bool same_track = false;
                 track_t *prior = (track_t *)heap_caps_malloc(sizeof(track_t),

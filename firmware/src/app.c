@@ -1090,6 +1090,7 @@ static uint32_t static_screen_key(scid_t id, bool *cacheable) {
         for (int si = 0; si < 5; si++) KH(g.settings_cat_sel[si]);
         KH(g.power_save);
         KH(g.audio_out);
+        KH(g.spk_profile);
         KH(g.set_brightness); KH(g.set_ledbright);
         KH(g.set_bt); KH(g.gps_rate_hz); KH(g.perf_trig_g100);
         KH(g.theme_light); KH(g.ui_style); KH(g.set_lang);
@@ -1109,6 +1110,21 @@ static uint32_t static_screen_key(scid_t id, bool *cacheable) {
         KH(row_store_count()); KH(row_store_used_bytes());
         KH(storage_layout_ready()); KH(storage_layout_ext_size());
         KH(storage_layout_moto_bytes());
+        return h;
+    }
+    if (id == SC_ACCOUNT) {
+        *cacheable = true;
+        KH(app_chrome_key());
+        KH(g.theme_light); KH(g.ui_style); KH(g.set_lang);
+        KH(g.power_save);
+        KH(cloud_sync_bound_known() ? 1 : 0);
+        KH(cloud_sync_bound() ? 1 : 0);
+        const char *acct = cloud_sync_account();
+        for (const char *p = acct; p && *p; p++) KH((uint8_t)*p);
+        KH((int64_t)cloud_sync_last_sync_time());
+        KH(cloud_sync_pending_count());
+        KH(netcfg_connected() ? 1 : 0);
+        KH(ml307c_online() ? 1 : 0);
         return h;
     }
     if (id == SC_SOUND) {
@@ -1259,6 +1275,9 @@ static void settings_load(void) {
     if (nvs_get_i32(h, "bt2", &v) == ESP_OK) g.set_bt = v ? 1 : 0;
     if (nvs_get_i32(h, "psave", &v) == ESP_OK) g.power_save = v ? 1 : 0;
     if (nvs_get_i32(h, "outmode", &v) == ESP_OK) g.audio_out = v ? 1 : 0;
+    if (nvs_get_i32(h, "spkprof", &v) == ESP_OK)
+        g.spk_profile = (v >= 0 && v < 4) ? v : 1;
+    else g.spk_profile = 1;
     if (nvs_get_i32(h, "rfant", &v) == ESP_OK) g.set_rfant = v ? 1 : 0;
     if (g.set_rfant < 0 || g.set_rfant > 1) g.set_rfant = 0;
     /* Rev.C: default buzzer OFF; old sndvol is migrated only after the user
@@ -1302,6 +1321,7 @@ void app_save_settings(void) {
     nvs_set_i32(h, "bt2", g.set_bt);
     nvs_set_i32(h, "psave", g.power_save ? 1 : 0);
     nvs_set_i32(h, "outmode", g.audio_out ? 1 : 0);
+    nvs_set_i32(h, "spkprof", g.spk_profile);
     nvs_set_i32(h, "rfant", g.set_rfant);
     nvs_set_i32(h, "sndvol", g.set_sound_vol);
     nvs_set_i32(h, "sndv2", g.set_sound_vol);
@@ -1448,6 +1468,7 @@ void app_init(void) {
     g.set_ledbright = START_LED_BRIGHT;
     g.set_sound_vol = START_SOUND_VOL;
     g.audio_out = 0;   /* default HEADPHONE (preserves previous tuned output) */
+    g.spk_profile = 1; /* default B CLEAN */
     g.set_bt = 1;
     g.power_save = false;
     g.set_rfant = 0;   /* internal antenna by default (GPIO8 low) */
@@ -1485,6 +1506,7 @@ void app_init(void) {
     app_apply_lighting();
     buzzer_set_volume(g.set_sound_vol);
     buzzer_set_output_mode(g.audio_out ? BUZZER_OUT_SPEAKER : BUZZER_OUT_HEADPHONE);
+    buzzer_set_speaker_profile(g.spk_profile);
     mpu_init(&g.imu);
     g.imu_ok = mpu6050_init();
     if (g.imu_ok) {

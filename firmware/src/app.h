@@ -15,6 +15,7 @@ typedef enum {
     SC_VEHICLE_SELECT, SC_TRACK_NAMING, SC_TRACK_LIST, SC_HISTORY, SC_HISTORY_DETAIL,
     SC_GPS_DEBUG, SC_LOCATION, SC_SOUND, SC_IMU_DEBUG, SC_BTN_DEBUG, SC_FLASH, SC_TRACK_START, SC_TRACK_DETAIL, SC_PERF, SC_PERF_RECORDS, SC_PERF_RECORD_DETAIL, SC_WIFI_SETUP, SC_NAV, SC_PHONE, SC_MEDIA, SC_CONFIRM, SC_COVER_TEST, SC_COLOR_TUNE,
     SC_SPORTS_MENU, SC_ROWING_MENU, SC_ROWING_TRAIN, SC_ROWING_RECORDS, SC_ROWING_RECORD_DETAIL,
+    SC_ACCOUNT,
     SC_COUNT
 } scid_t;
 
@@ -123,6 +124,7 @@ typedef struct {
     bool set_edit; int set_edit_old;   /* Settings value editing (left/right) */
     int set_sound_vol; bool set_snd_confirm, set_snd_calib, set_snd_fix;
     int audio_out;             /* 0 = HEADPHONE (default), 1 = SPEAKER (NVS outmode) */
+    int spk_profile;           /* SPEAKER tune A..D (0..3, NVS spkprof, default B=1) */
     int gps_rate_hz;           /* GPS output rate: 1 / 5 / 10 / 25 Hz */
     int media_black_pct;       /* black-majority threshold, 0..100 */
     int media_near_black;      /* near-black luma cutoff, 0..100 */

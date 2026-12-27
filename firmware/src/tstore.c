@@ -5,6 +5,7 @@
 #include "race_store.h"
 #include "track_img.h"
 #include <string.h>
+#include <math.h>
 #include <stddef.h>
 #include "esp_log.h"
 #include "esp_partition.h"
@@ -655,6 +656,18 @@ bool tstore_load(int slot, track_t *t) {
     if (t->start_width <= 0) t->start_width = TRACK_WIDTH_M;
     if (t->widthM <= 0) t->widthM = TRACK_WIDTH_M;
     track_finalize(t);
+    /* Validate geo track length against stored geometry; repair only when it
+     * is grossly wrong (e.g. old 180 m bug). Existing tracks differ <0.2%,
+     * so their load values stay untouched and no flash/revision is rewritten. */
+    if (t->geo && t->nscale > 1e-9f && t->total > 0.0f) {
+        float geom = t->total / t->nscale;
+        if (geom > 1.0f &&
+            (t->lengthM < 1.0f || fabsf(t->lengthM - geom) > 0.01f * geom)) {
+            ESP_LOGW(TAG, "track '%s' length %.1f m != geometry %.1f m; using geometry",
+                     t->name, (double)t->lengthM, (double)geom);
+            t->lengthM = geom;
+        }
+    }
     tstore_unlock();
     return true;
 }

@@ -43,6 +43,7 @@
 #include "freertos/task.h"
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include <math.h>
 
 #define CW UI_W
@@ -1107,7 +1108,7 @@ enum {
     SET_PS = 0, SET_AUDIOOUT, SET_BRIGHT, SET_LEDBR, SET_THEME, SET_WIFI, SET_BT,
     SET_SOUND, SET_GPS, SET_LAUNCHG, SET_IMUDBG, SET_GPSDBG, SET_CHINAMAP,
     SET_UISTYLE, SET_BTNDBG, SET_FLASH, SET_COVER, SET_MEDIACOL, SET_LANG,
-    SET_RFANT, SET_4GTEST, SETTINGS_COUNT
+    SET_RFANT, SET_4GTEST, SET_SPKTUNE, SET_ACCOUNT, SETTINGS_COUNT
 };
 enum {
     SET_CAT_ROOT = 0, SET_CAT_DISPLAY = 1, SET_CAT_CONNECTIVITY = 2,
@@ -1119,7 +1120,7 @@ static const char *settings_key(int i) {
         "WIFI SETUP", "BLUETOOTH", "SOUND", "GPS RATE", "LAUNCH G",
         "IMU DEBUG", "GPS DEBUG", "CHINA MAP", "UI STYLE", "BTN DEBUG",
         "FLASH MAP", "COVER TEST", "MEDIA COLOR", "LANGUAGE", "RF ANTENNA",
-        "4G SPEED TEST"
+        "4G SPEED TEST", "SPEAKER TUNE", "ACCOUNT"
     };
     if (i < 0 || i >= SETTINGS_COUNT) return "?";
     return k[i];
@@ -1141,6 +1142,10 @@ static void settings_val(int i, char *out) {
     case SET_UISTYLE: strcpy(out, g.ui_style ? "FORMULA 1" : "PIXEL"); break;
     case SET_LANG: strcpy(out, g.set_lang ? "中文" : "ENGLISH"); break;
     case SET_RFANT: strcpy(out, g.set_rfant ? "EXT ANT" : "INT ANT"); break;
+    case SET_SPKTUNE:
+        snprintf(out, 16, "%s", buzzer_speaker_profile_code(g.spk_profile));
+        break;
+    case SET_ACCOUNT: strcpy(out, ">"); break;
     case SET_4GTEST:
         if (g.power_save) strcpy(out, "OFF");
         else if (g.fourg_testing || g.fourg_test_state == 1)
@@ -1165,8 +1170,8 @@ static const int settings_display_ids[5] = {
 static const int settings_conn_ids[4] = {
     SET_WIFI, SET_BT, SET_RFANT, SET_4GTEST
 };
-static const int settings_audio_ids[2] = {
-    SET_AUDIOOUT, SET_SOUND
+static const int settings_audio_ids[3] = {
+    SET_AUDIOOUT, SET_SOUND, SET_SPKTUNE
 };
 static const int settings_drive_ids[2] = {
     SET_GPS, SET_LAUNCHG
@@ -1177,7 +1182,7 @@ static const int settings_debug_ids[6] = {
 static const char *settings_cat_names[5] = {
     "DISPLAY", "CONNECTIVITY", "AUDIO", "DRIVE & SENSORS", "DEBUG"
 };
-#define SETTINGS_ROOT_COUNT 7
+#define SETTINGS_ROOT_COUNT 8
 #define SETTINGS_ROW_H 40
 #define SETTINGS_VIEW_Y0 22
 #define SETTINGS_VIEW_H 180   /* 4.5 rows: 4 full (160) + half (20) */
@@ -1187,7 +1192,7 @@ static int settings_page_len(void) {
     case SET_CAT_ROOT: return SETTINGS_ROOT_COUNT;
     case SET_CAT_DISPLAY: return 5;
     case SET_CAT_CONNECTIVITY: return 4;
-    case SET_CAT_AUDIO: return 2;
+    case SET_CAT_AUDIO: return 3;
     case SET_CAT_DRIVE: return 2;
     case SET_CAT_DEBUG: return 6;
     default: return SETTINGS_ROOT_COUNT;
@@ -1197,6 +1202,7 @@ static int settings_item_id_at(int idx) {
     if (g.settings_cat == SET_CAT_ROOT) {
         if (idx == 0) return SET_BRIGHT;
         if (idx == 1) return SET_PS;
+        if (idx == 2) return SET_ACCOUNT;
         return -1;   /* category row */
     }
     int len = settings_page_len();
@@ -1220,14 +1226,14 @@ static void settings_save_sel(void) {
     }
 }
 static void settings_entry_key(int idx, char *out, int cap) {
-    if (g.settings_cat == SET_CAT_ROOT && idx >= 2) {
-        snprintf(out, (size_t)cap, "%s", settings_cat_names[idx - 2]);
+    if (g.settings_cat == SET_CAT_ROOT && idx >= 3) {
+        snprintf(out, (size_t)cap, "%s", settings_cat_names[idx - 3]);
         return;
     }
     snprintf(out, (size_t)cap, "%s", settings_key(settings_item_id_at(idx)));
 }
 static void settings_entry_val(int idx, char *out) {
-    if (g.settings_cat == SET_CAT_ROOT && idx >= 2) {
+    if (g.settings_cat == SET_CAT_ROOT && idx >= 3) {
         strcpy(out, ">");
         return;
     }
@@ -1279,6 +1285,77 @@ static void render_settings(void) {
 
     hint_c(g.set_edit ? "ROTATE ADJUST - PUSH SAVE - BACK CANCEL"
                       : "ROTATE SELECT - PUSH OPEN - BACK", HINT_Y);
+}
+
+/* ================= ACCOUNT ================= */
+static void fmt_sync_time_utc8(int64_t epoch, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    if (epoch < 1672531200LL) {   /* before 2023-01-01 UTC: not synced/valid */
+        snprintf(out, cap, "--");
+        return;
+    }
+    time_t t = (time_t)(epoch + 8 * 3600);   /* China local time UTC+8 */
+    struct tm tm;
+    gmtime_r(&t, &tm);
+    strftime(out, cap, "%Y-%m-%d %H:%M", &tm);
+}
+
+static void render_account(void) {
+    gfx_fill(0, 0, CW, CH, PAL.stage);
+    title_c("ACCOUNT", 2);
+
+    char acct[CLOUD_SYNC_ACCOUNT_MAX];
+    snprintf(acct, sizeof acct, "%s", cloud_sync_account());
+    bool known = cloud_sync_bound_known();
+    bool bound = cloud_sync_bound();
+    char status[80];
+    uint16_t scol = PAL.yellow;
+    if (!known) {
+        snprintf(status, sizeof status, "%s", i18n_tr("UNKNOWN"));
+    } else if (!bound) {
+        snprintf(status, sizeof status, "%s", i18n_tr("UNBOUND"));
+        scol = PAL.orange;
+    } else if (acct[0]) {
+        snprintf(status, sizeof status, "%s (%s)", i18n_tr("BOUND"), acct);
+        scol = PAL.green;
+    } else {
+        snprintf(status, sizeof status, "%s", i18n_tr("BOUND"));
+        scol = PAL.green;
+    }
+    char syncbuf[24];
+    fmt_sync_time_utc8(cloud_sync_last_sync_time(), syncbuf, sizeof syncbuf);
+    char cl[40];
+    int q = cloud_sync_pending_count();
+    uint16_t ccol = PAL.dim;
+    if (g.power_save) {
+        snprintf(cl, sizeof cl, "%s", i18n_tr("POWER SAVE"));
+    } else if (netcfg_connected()) {
+        snprintf(cl, sizeof cl, "WIFI  Q%d", q);
+        ccol = PAL.green;
+    } else if (ml307c_online()) {
+        snprintf(cl, sizeof cl, "4G  Q%d", q);
+        ccol = PAL.green;
+    } else {
+        snprintf(cl, sizeof cl, "%s", i18n_tr("OFFLINE"));
+        ccol = PAL.orange;
+    }
+
+    const char *keys[4] = { "ACCOUNT", "DEVICE ID", "LAST SYNC", "CLOUD" };
+    const char *vals[4] = { status, cloud_sync_uid(), syncbuf, cl };
+    uint16_t vcols[4] = { scol, PAL.white, PAL.white, ccol };
+    const int y0 = (UI_W > 320) ? 34 : 30;
+    const int row_h = (UI_W > 320) ? 40 : 38;
+    for (int i = 0; i < 4; i++) {
+        int y = y0 + i * row_h;
+        int ph = row_h - 4;
+        panel_box(10, y, CW - 20, ph, false, false);
+        gfx_text(20, y + 4, keys[i], PAL.dim, 0);
+        if (i == 2) gfx_text_right(CW - 18, y + 4, "UTC+8", PAL.dim, 0);
+        char vbuf[80];
+        fit_text_width(vbuf, sizeof vbuf, vals[i], CW - 40, 1);
+        gfx_text(20, y + 17, vbuf, vcols[i], 1);
+    }
+    hint_c("PUSH: REFRESH  BACK: EXIT", HINT_Y);
 }
 
 /* ================= FLASH MAP ================= */
@@ -3859,6 +3936,7 @@ void screens_render(void) {
     case SC_WIFI_SETUP: render_wifi_setup(); break;
     case SC_TRACK_EDIT: render_track_edit(); break;
     case SC_SETTINGS: render_settings(); break;
+    case SC_ACCOUNT: render_account(); break;
     case SC_MODE_SELECT: render_mode_select(); break;
     case SC_NEW_TRACK_MARK_START: render_record_track(); break;
     case SC_REC_LAP_SELECT: render_rec_lap_select(); break;
@@ -4057,6 +4135,7 @@ void screens_enter(scid_t id) {
         break;
     }
     case SC_SOUND: g.sel = 0; s_sound_edit = false; break;
+    case SC_ACCOUNT: g.sel = 0; g.entered = 0; break;
     case SC_IMU_DEBUG: g.i_gmax = 0; break;   /* keep the boot-pose zero offsets */
     case SC_GPS_DEBUG: gps_begin(); g.dbg_page = 0; break;
     case SC_BTN_DEBUG: break;
@@ -4202,7 +4281,10 @@ void screens_update(float dt) {
             g.rec_warm_pos_n++;
         }
         float d = hypotf(mx - g.rec_last.x, my - g.rec_last.y);
-        if (d >= 2.0f) {
+        /* Skip impossible single-fix jumps (bad GNSS fix) so a spike cannot
+         * distort the new-track geometry/perimeter; normal >=2 m sampling is
+         * unchanged. */
+        if (d >= 2.0f && d <= 300.0f) {
             g.rec_dist += d;
             if (app_rec_reserve(g.rec_n + 1)) g.rec_pts[g.rec_n++] = (pt_t){mx, my};
             g.rec_last = (pt_t){mx, my};
@@ -5117,9 +5199,9 @@ void screens_handle(const event_t *ev) {
             }
             if (ev->type != EV_PRESS) return;
             if (ev->button == BTN_PUSH) {
-                if (g.settings_cat == SET_CAT_ROOT && g.sel >= 2) {
+                if (g.settings_cat == SET_CAT_ROOT && g.sel >= 3) {
                     settings_save_sel();
-                    int cat = g.sel - 1;   /* root 2..6 -> category 1..5 */
+                    int cat = g.sel - 2;   /* root 3..7 -> category 1..5 */
                     g.settings_cat = cat;
                     int clen = settings_page_len();
                     int cs = g.settings_cat_sel[cat - 1];
@@ -5129,6 +5211,10 @@ void screens_handle(const event_t *ev) {
                     return;
                 }
                 settings_save_sel();
+                if (id == SET_ACCOUNT) {
+                    app_go(SC_ACCOUNT, 1);
+                    return;
+                }
                 if (id == SET_PS) {
                     app_set_power_save(!g.power_save, true);
                     app_toast(g.power_save ? "POWER SAVE ON" : "POWER SAVE OFF");
@@ -5150,6 +5236,16 @@ void screens_handle(const event_t *ev) {
                     g.audio_out = g.audio_out ? 0 : 1;
                     buzzer_set_output_mode(g.audio_out ? BUZZER_OUT_SPEAKER : BUZZER_OUT_HEADPHONE);
                     app_toast(g.audio_out ? "SPEAKER" : "HEADPHONE");
+                }
+                else if (id == SET_SPKTUNE) {
+                    g.spk_profile = (g.spk_profile + 1) % 4;
+                    buzzer_set_speaker_profile(g.spk_profile);
+                    char spm[24];
+                    snprintf(spm, sizeof spm, "SPK %s %s",
+                             buzzer_speaker_profile_code(g.spk_profile),
+                             buzzer_speaker_profile_name(g.spk_profile));
+                    app_toast(spm);
+                    app_save_settings();
                 }
                 else if (id == SET_THEME) { g.theme_light = !g.theme_light; theme_set(g.theme_light); }
                 else if (id == SET_WIFI) {
@@ -5213,7 +5309,7 @@ void screens_handle(const event_t *ev) {
                 }
                 if (id == SET_AUDIOOUT || id == SET_THEME ||
                     id == SET_BT || id == SET_GPS || id == SET_UISTYLE ||
-                    id == SET_LANG || id == SET_RFANT)
+                    id == SET_LANG || id == SET_RFANT || id == SET_SPKTUNE)
                     app_save_settings();
             } else if (ev->button == BTN_BACK) {
                 if (g.settings_cat != SET_CAT_ROOT) {
@@ -5337,7 +5433,7 @@ void screens_handle(const event_t *ev) {
             }
             if (used) {
                 for (int i = 0; i < M; i++) { acc[i].x /= used; acc[i].y /= used; }
-                track_build_from_points(&g.sessionTrack, acc, M, "NEW", g.sessionVehicle);
+                track_build_from_points(&g.sessionTrack, acc, M, e->track, "NEW", g.sessionVehicle);
             }
             g.sessionTrack_valid = true;
             app_push_confirm("MARK SECTOR\nSPLITS?", "YES", "NO", cb_lapseg_yes, cb_lapseg_no);
@@ -5531,7 +5627,7 @@ void screens_handle(const event_t *ev) {
                 else if (ev->button == BTN_UP || ev->button == BTN_LEFT) dir = -1;
                 if (dir) {
                     if (s_edit_field == 0) {
-                        g.start_f = fmodf(g.start_f + dir * 0.01f + 1.0f, 1.0f);
+                        g.start_f = fmodf(g.start_f + dir * 0.002f + 1.0f, 1.0f);
                     } else if (s_edit_field == 1) {
                         s_edit_width += dir * 0.5f;
                         if (s_edit_width < 1.0f) s_edit_width = 1.0f;
@@ -5745,6 +5841,17 @@ void screens_handle(const event_t *ev) {
             g.i_gmax = 0;
             app_toast("IMU TARE");
         } else if (ev->button == BTN_BACK) app_back();
+        break;
+
+    case SC_ACCOUNT:
+        if (ev->type != EV_PRESS) return;
+        if (ev->button == BTN_PUSH || ev->button == BTN_OK) {
+            cloud_sync_request_register();
+            cloud_sync_request_state();
+            app_toast("REFRESHING...");
+        } else if (ev->button == BTN_BACK) {
+            app_back();
+        }
         break;
 
     case SC_SOUND:
@@ -6022,6 +6129,10 @@ void screens_chrome(void) {
         g.statusColor = gp->fix_type >= 1 ? PAL.green : PAL.orange;
         break;
     }
+    case SC_ACCOUNT:
+        snprintf(g.status, sizeof g.status, "%s", i18n_is_zh() ? "账户" : "ACCOUNT");
+        g.statusColor = PAL.cyan;
+        break;
     case SC_SOUND:
         if (music_is_playing()) {
             uint32_t sec = music_position_ms() / 1000u;
