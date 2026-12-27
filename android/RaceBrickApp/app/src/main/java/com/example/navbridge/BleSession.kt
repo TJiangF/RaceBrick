@@ -33,6 +33,7 @@ object BleSession {
         if (existing != null) return existing
         val app = context.applicationContext
         appContext = app
+        MediaBridge.ensureContext(app)
         val created = BleClient(
             app,
             onStatus = { msg ->
@@ -42,15 +43,29 @@ object BleSession {
             onReady = {
                 main.post {
                     val ctx = appContext
-                    if (ctx != null) MediaKeepAliveService.start(ctx)
+                    if (ctx != null) {
+                        MediaKeepAliveService.start(ctx)
+                        MediaBridge.onBleReady(ctx)
+                    }
                     listeners.toList().forEach { it.onReady() }
                 }
             },
             onLine = { line ->
-                main.post { listeners.toList().forEach { it.onLine(line) } }
+                main.post {
+                    val ctx = appContext
+                    // Media protocol lines are handled once, process-wide, even
+                    // when MainActivity is gone. Activities only display logs.
+                    if (ctx != null && MediaBridge.handlesLine(line)) {
+                        MediaBridge.handleLine(ctx, line)
+                    }
+                    listeners.toList().forEach { it.onLine(line) }
+                }
             },
             onSessionChanged = { active ->
-                main.post { listeners.toList().forEach { it.onSessionChanged(active) } }
+                main.post {
+                    if (!active) MediaBridge.onDisconnected()
+                    listeners.toList().forEach { it.onSessionChanged(active) }
+                }
             },
         )
         client = created
@@ -68,12 +83,16 @@ object BleSession {
     }
 
     fun connect() {
+        // Start the foreground keep-alive while the app is in the foreground;
+        // onReady() starts it again for background/launcher flows.
+        appContext?.let { MediaKeepAliveService.start(it) }
         client?.connect()
     }
 
     fun disconnect() {
         client?.disconnect()
         lastStatus = "未连接 RaceBrick"
+        MediaBridge.onDisconnected()
         listeners.toList().forEach { it.onStatus(lastStatus) }
         appContext?.let { MediaKeepAliveService.stop(it) }
     }
@@ -84,6 +103,13 @@ object BleSession {
 
     fun sendBulk(type: Int, id: Int, data: ByteArray): Boolean =
         client?.sendBulk(type, id, data) ?: false
+
+    fun sendAlbumBulk(id: Int, data: ByteArray): Boolean =
+        client?.sendAlbumBulk(id, data) ?: false
+
+    fun clearAlbumBulk() {
+        client?.clearAlbumBulk()
+    }
 
     fun bulkIdle(): Boolean = client?.bulkIdle() ?: false
 }

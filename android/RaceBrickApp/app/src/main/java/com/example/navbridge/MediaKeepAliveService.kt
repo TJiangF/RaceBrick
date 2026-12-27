@@ -15,20 +15,12 @@ import android.os.Looper
 import androidx.core.content.ContextCompat
 
 /** Keeps the process and BLE bridge alive while the UI is in the background,
- *  so hardware volume/media commands still run. */
+ *  and drives the complete process-level media sync pump ([MediaBridge]). */
 class MediaKeepAliveService : Service() {
     private val main = Handler(Looper.getMainLooper())
-    private val mediaListener = object : BleSession.Listener {
-        override fun onStatus(message: String) = Unit
-        override fun onSessionChanged(active: Boolean) = Unit
-        override fun onReady() = Unit
-        override fun onLine(line: String) {
-            MediaBridge.handleLine(this@MediaKeepAliveService, line)
-        }
-    }
     private val pump = object : Runnable {
         override fun run() {
-            MediaBridge.sendState(this@MediaKeepAliveService)
+            MediaBridge.tick(this@MediaKeepAliveService)
             main.postDelayed(this, 500L)
         }
     }
@@ -55,19 +47,18 @@ class MediaKeepAliveService : Service() {
         if (Build.VERSION.SDK_INT >= 26) {
             getSystemService(NotificationManager::class.java).createNotificationChannel(
                 NotificationChannel(CHANNEL, "RaceBrick 蓝牙后台", NotificationManager.IMPORTANCE_LOW).apply {
-                    description = "保持蓝牙媒体控制和音量同步"
+                    description = "保持蓝牙媒体控制、封面和音量同步"
                     setShowBadge(false)
                 }
             )
         }
-        BleSession.bind(mediaListener)
+        MediaBridge.ensureContext(this)
         main.removeCallbacks(pump)
         main.post(pump)
     }
 
     override fun onDestroy() {
         main.removeCallbacks(pump)
-        BleSession.unbind(mediaListener)
         super.onDestroy()
     }
 
@@ -82,7 +73,7 @@ class MediaKeepAliveService : Service() {
         val n: Notification = Notification.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.ic_menu_mylocation)
             .setContentTitle("RaceBrick 媒体控制")
-            .setContentText("蓝牙媒体按键和音量在后台保持可用")
+            .setContentText("蓝牙媒体按键、封面和音量在后台保持可用")
             .setContentIntent(pi)
             .setOngoing(true)
             .setCategory(Notification.CATEGORY_SERVICE)

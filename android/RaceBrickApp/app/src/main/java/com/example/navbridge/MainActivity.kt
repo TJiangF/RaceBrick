@@ -6,11 +6,9 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.location.Location
-import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
-import android.os.SystemClock
 import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
@@ -81,69 +79,14 @@ class MainActivity : LocalizedActivity() {
     private var lastSentGen = -1L
     private var lastEncodeAt = 0L
     private var lastFrameLogAt = 0L
-    private var lastMediaState: Boolean? = null
-    private var lastMediaMeta: String? = null
-    private var mediaIdentity: String = ""
-    private var stableTitle: String = ""
-    private var lastRawTitle: String = ""
-    private var lastMediaPositionMs: Long = -1L
-    private var lastAlbumKey: String? = null
-    private var lastArtIdentity: String = ""
-    private var lastArtSentIdentity: String = ""
-    private var lastArtSrcSig: String = ""
-    private var lastArtSkipSig: String = ""
-    private var artTxSeq: Int = 0
-    private var artHoldUntil: Long = 0L
-    private var artAckSeen: Boolean = true
-    private var artAckToken: Int = 0
-    private var artRetryCount: Int = 0
-    private var artWatchdog: Runnable? = null
-    private var lastNotifLyric: String = ""
-    private var coverRefreshToken: Int = 0
-    private var coverRefreshAttempts: Int = 0
-    private var coverRefreshPendingToken: Int = -1
-    private val coverRefreshTimeout = Runnable {
-        val token = coverRefreshPendingToken
-        if (token < 0) return@Runnable
-        if (coverRefreshAttempts < 5) {
-            log("封面刷新超时，重试")
-            startCoverRefreshAttempt()
-        } else {
-            coverRefreshPendingToken = -1
-            log("封面刷新失败：设备未确认")
-        }
-    }
-    // System/player title channel is the default lyric source. Set this to
-    // true only when you deliberately want LRCLIB/NetEase network lookup.
-    private val onlineLyricsEnabled = true
-    private var lyricLines: List<LyricsRepository.Line> = emptyList()
-    private var systemLyric: String = ""
-    private var systemLyricSent: String = ""
-    private var lyricKey: String = ""
-    private var lyricMode: Int = 0
-    private var lyricOffsetMs: Int = 0
-    private var forceFirstLyric: Boolean = false
-    private var preferNotificationLyric: Boolean = false
-    private val lyricModeNames = arrayOf("AUTO", "LRCLIB", "NETEASE", "NOTIF", "TITLE")
-    private var lyricSource: String = "NONE"
-    private var lastLyricSourceSent: String = ""
-    private var lyricWindowKey: String = ""
-    private var lyricCleared = true
-    private val lyricCache = HashMap<String, LyricsRepository.Result>()
     private var mediaPrompted = false
     private var deviceKmh = -1
     private var deviceGpsAt = 0L
 
-    // Keep the device's media button state in sync with the phone's active session.
-    private val mediaStatePump = object : Runnable {
-        override fun run() {
-            sendMediaState()
-            sendMediaProgress()
-            sendMediaVolume()
-            sendMediaMetadata()
-            sendLyricWindow()
-            main.postDelayed(this, 500)
-        }
+    // MainActivity only mirrors coordinator logs/status into the on-screen log.
+    private val mediaUiListener = object : MediaBridge.UiListener {
+        override fun onLog(message: String) { log(message) }
+        override fun onStatus(message: String) { status(message) }
     }
 
     private var deviceGpsSeen = false
@@ -245,7 +188,6 @@ class MainActivity : LocalizedActivity() {
     }
     private val tdtWorker = Executors.newSingleThreadExecutor()
     private val routeWorker = Executors.newSingleThreadExecutor()
-    private val lyricWorker = Executors.newSingleThreadExecutor()
 
     // Keep the BLE pipe busy with the newest frame: stale frames are dropped.
     private val framePump = object : Runnable {
@@ -287,8 +229,6 @@ class MainActivity : LocalizedActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        lyricOffsetMs = getSharedPreferences("navbridge", MODE_PRIVATE)
-            .getInt("lyric_offset2", 0).coerceIn(-2000, 2000)
 
         mainScroll = findViewById(R.id.mainScroll)
         connectGate = findViewById(R.id.connectGate)
@@ -469,18 +409,15 @@ class MainActivity : LocalizedActivity() {
 
     override fun onStart() {
         super.onStart()
-        MediaBridge.setUiActive(true)
         BleSession.bind(bleListener)
-        main.removeCallbacks(mediaStatePump)
-        main.post(mediaStatePump)
+        MediaBridge.addUiListener(mediaUiListener)
+        MediaBridge.updateUiVisible(true)
         if (BleSession.verified) handleBleReady()
     }
 
     override fun onStop() {
-        // Keep the rich media/lyrics/cover pump alive in the background.
-        // MediaKeepAliveService keeps the process/BLE link alive; stopping
-        // here leaves only the limited MediaBridge fallback.
-        MediaBridge.setUiActive(true)
+        MediaBridge.removeUiListener(mediaUiListener)
+        MediaBridge.updateUiVisible(false)
         super.onStop()
     }
 
@@ -492,12 +429,11 @@ class MainActivity : LocalizedActivity() {
 
     private fun handleBleLine(line: String) {
         when {
-            line.startsWith("M,") -> handleMediaCommand(line)
+            // Media/cover lines are handled process-wide by MediaBridge.
+            MediaBridge.handlesLine(line) -> Unit
             line.startsWith("#G,") -> handleDeviceGps(line)
             line.startsWith("#Z,") -> handleDeviceZoom(line)
             line.startsWith("#W,") -> wifiSetup?.onLine(line)
-            line.startsWith("#R,COVER,") -> handleCoverRefreshAck(line)
-            line == "#R,ART,OK" -> handleArtAck()
             else -> log("← $line")
         }
     }
@@ -514,47 +450,8 @@ class MainActivity : LocalizedActivity() {
         MediaKeepAliveService.start(this)
         log("RaceBrick 通过验证，开始同步")
         lastSentGen = -1L
-        lastMediaState = null
-        lastMediaMeta = null
-        mediaIdentity = ""
-        stableTitle = ""
-        lastRawTitle = ""
-        lastMediaPositionMs = -1L
-        lastAlbumKey = null
-        lastArtIdentity = ""
-        lastArtSentIdentity = ""
-        lastArtSrcSig = ""
-        lastArtSkipSig = ""
-        cancelArtWatchdog()
-        lyricKey = ""
-        lyricSource = "NONE"
-        lastLyricSourceSent = ""
-        lyricLines = emptyList()
-        systemLyric = ""
-        systemLyricSent = ""
-        lyricWindowKey = ""
-        lyricCleared = true
-        ble.send("M,LYRMODE,$lyricMode")
-        ble.send("M,LYROFF,$lyricOffsetMs")
-        sendMediaState()
-        sendMediaProgress()
-        sendMediaVolume()
-        sendMediaMetadata()
-        sendLyricWindow()
         sendPosition()
         sendLedProgress()
-        // If the player had not published its MediaSession yet at
-        // the instant BLE verified, retry once after it settles.
-        main.postDelayed({
-            if (ble.verified && stableTitle.isBlank()) {
-                mediaIdentity = ""
-                sendMediaMetadata()
-                sendLyricWindow()
-            }
-        }, 1200)
-        main.postDelayed({
-            if (ble.verified) forceCoverRefresh()
-        }, 900)
         if (!sendFrames) {
             lastRaster?.let { sendRasterBytes(it) }
             lastRoute?.let { sendRouteBytes(it) }
@@ -565,7 +462,7 @@ class MainActivity : LocalizedActivity() {
     private fun handleDebugIntent(intent: Intent?) {
         if (!BuildConfig.DEBUG || intent == null) return
         intent.getStringExtra("media_cmd")?.let { cmd ->
-            main.postDelayed({ handleMediaCommand("M,${cmd.uppercase()}") }, 1500)
+            main.postDelayed({ MediaBridge.handleMediaCommand(this, cmd.uppercase()) }, 1500)
         }
         intent.getStringExtra("gps_line")?.let { line ->
             main.postDelayed({ handleDeviceGps(line) }, 800)
@@ -597,7 +494,6 @@ class MainActivity : LocalizedActivity() {
         if (active) {
             tvStatus.text = "设备已连接"
         } else {
-            cancelArtWatchdog()
             tvStatus.text = if (BleSession.connected) "设备已连接" else "设备未连接 · 本地预览"
         }
     }
@@ -642,75 +538,6 @@ class MainActivity : LocalizedActivity() {
             }
             .setNegativeButton("关闭", null)
             .show()
-    }
-
-    private fun forceCoverRefresh() {
-        if (!ble.verified) return
-        coverRefreshAttempts = 0
-        startCoverRefreshAttempt()
-    }
-
-    private fun startCoverRefreshAttempt() {
-        if (!ble.verified) return
-        coverRefreshAttempts++
-        val token = ++coverRefreshToken
-        coverRefreshPendingToken = token
-        log("封面刷新请求 #$coverRefreshAttempts token=$token")
-        ble.send("#CR,$token")
-        // Force the normal metadata path to resend the current bitmap.
-        lastArtSentIdentity = ""
-        artHoldUntil = 0L
-        sendMediaMetadata()
-        main.removeCallbacks(coverRefreshTimeout)
-        main.postDelayed(coverRefreshTimeout, 2000)
-    }
-
-    private fun cancelArtWatchdog() {
-        artWatchdog?.let { main.removeCallbacks(it) }
-        artWatchdog = null
-        artAckSeen = true
-        artAckToken++
-        artRetryCount = 0
-    }
-
-    private fun armArtWatchdog() {
-        artAckSeen = false
-        artAckToken++
-        val token = artAckToken
-        artWatchdog?.let { main.removeCallbacks(it) }
-        val r = Runnable {
-            if (artAckSeen || token != artAckToken || !ble.verified) return@Runnable
-            if (artRetryCount >= 3) {
-                log("封面确认超时：停止重试")
-                return@Runnable
-            }
-            artRetryCount++
-            log("封面5秒未确认，重发 #$artRetryCount")
-            lastArtSentIdentity = ""
-            artHoldUntil = 0L
-            sendMediaMetadata()
-        }
-        artWatchdog = r
-        main.postDelayed(r, 5000)
-    }
-
-    private fun handleArtAck() {
-        artAckSeen = true
-        artRetryCount = 0
-        artWatchdog?.let { main.removeCallbacks(it) }
-        artWatchdog = null
-        coverRefreshPendingToken = -1
-        main.removeCallbacks(coverRefreshTimeout)
-    }
-
-    private fun handleCoverRefreshAck(line: String) {
-        val p = line.split(',')
-        if (p.size < 4 || p[0] != "#R" || p[1] != "COVER") return
-        val token = p[2].toIntOrNull() ?: return
-        if (token != coverRefreshPendingToken) return
-        coverRefreshPendingToken = -1
-        main.removeCallbacks(coverRefreshTimeout)
-        log("封面刷新完成：设备已确认 token=$token")
     }
 
     private fun requestPermissions() {
@@ -1441,8 +1268,6 @@ class MainActivity : LocalizedActivity() {
         super.onResume()
         main.postDelayed({ maybeBackupReminder() }, 1200L)
         if (MediaControl.hasAccess(this)) mediaPrompted = false
-        lastMediaState = null
-        sendMediaState()
         // Cloud backup is manual in the new local-first model.
         syncWatchOn = false
         syncWatchHandler.removeCallbacks(syncWatchTick)
@@ -1678,506 +1503,6 @@ class MainActivity : LocalizedActivity() {
         }
     }
 
-    private fun sendMediaProgress() {
-        if (!BleSession.initialized || !ble.verified) return
-        val p = MediaControl.progress(this) ?: return
-        ble.send("M,POS,${p.positionMs},${p.durationMs}")
-    }
-
-    private fun sendMediaState() {
-        if (!BleSession.initialized || !ble.verified) return
-        // Send a heartbeat even when unchanged. If the phone pauses while an
-        // older device still shows PLAYING, the next second corrects it.
-        val playing = MediaControl.isPlaying(this) ?: false
-        lastMediaState = playing
-        ble.send("M,STATE,${if (playing) 1 else 0}")
-    }
-
-    private fun normalizeMediaMeta(m: MediaControl.Meta): MediaControl.Meta {
-        var title = m.title.trim()
-        var artist = m.artist.trim()
-        // Some players expose artist as "Title - Artist" (and sometimes repeat
-        // the title), which breaks both the display and lyrics lookup.
-        if (title.isNotEmpty() && artist.startsWith(title)) {
-            artist = artist.substring(title.length).trim()
-                .trimStart('-', '–', '—', ':', '：').trim()
-            if (artist.contains(" - ")) artist = artist.substringAfterLast(" - ").trim()
-        }
-        if (artist.isNotEmpty() && title.endsWith(" - $artist")) {
-            title = title.removeSuffix(" - $artist").trim()
-        }
-        return m.copy(title = title, artist = artist)
-    }
-
-    private fun sendMediaMetadata() {
-        if (!BleSession.initialized || !ble.verified) return
-        val raw = MediaControl.metadata(this)
-        val m = raw?.let { normalizeMediaMeta(it) }
-        if (m == null) {
-            if (lastMediaMeta != "") {
-                lastMediaMeta = ""
-                mediaIdentity = ""
-                stableTitle = ""
-                systemLyric = ""
-                systemLyricSent = ""
-                ble.send("M,TITLE,")
-                ble.send("M,ARTIST,")
-                ble.send("M,ALBUM,")
-                loadLyrics(null)
-            }
-            return
-        }
-        val progress = MediaControl.progress(this)
-        val duration = if (m.durationMs > 0) m.durationMs
-                       else progress?.durationMs ?: 0L
-        val pos = progress?.positionMs ?: 0L
-        // Identity normally changes on a track change. If a player omits
-        // artist/album/duration, a position reset is the reliable fallback.
-        val positionReset = lastMediaPositionMs > 8000L && pos < 4000L
-        // Do not use the title as a lyric update trigger. Some music apps put
-        // the current lyric line into the title field; identity uses the
-        // stable artist/album/duration tuple instead.
-        // Duration disambiguates different tracks by the same artist/album.
-        // The raw title can be replaced by a lyric line by some players, so it
-        // is not used as the primary track identity here.
-        val identity = "${m.artist}\u0001${m.album}\u0001${m.durationMs}"
-        val trackChanged = identity != mediaIdentity ||
-            (positionReset && m.title.isNotBlank() && m.title != stableTitle)
-        if (trackChanged) {
-            // A manually selected lyric source is only for the current song.
-            // Every new track returns to the automatic matching rules.
-            if (lyricMode != 0) {
-                lyricMode = 0
-                preferNotificationLyric = false
-                ble.send("M,LYRMODE,0")
-                log("歌词模式恢复：AUTO")
-            }
-            mediaIdentity = identity
-            stableTitle = m.title
-            lastRawTitle = m.title
-            lastMediaMeta = identity
-            systemLyric = ""
-            systemLyricSent = ""
-            forceFirstLyric = false
-            lastNotifLyric = MediaNotificationArt.lyric
-            preferNotificationLyric = false
-            cancelArtWatchdog()
-            artHoldUntil = SystemClock.elapsedRealtime() + 450L
-            log("曲目变化：$stableTitle / ${m.artist} / ${m.album}")
-            val title = stableTitle.ifBlank { m.artist }
-            ble.send("M,TITLE,${Uri.encode(clipUtf8(title, 96))}")
-            ble.send("M,ARTIST,${Uri.encode(clipUtf8(m.artist, 64))}")
-            ble.send("M,ALBUM,${Uri.encode(clipUtf8(m.album, 64))}")
-            loadLyrics(m.copy(title = stableTitle))
-        } else if (m.title != lastRawTitle) {
-            // Some players write the current lyric line into the title/display
-            // title. Keep the first title as the song name and use later title
-            // changes as a lyric fallback when no LRC is available.
-            lastRawTitle = m.title
-            if ((lyricMode == 0 || lyricMode == 4) &&
-                lyricLines.isEmpty() && m.title.isNotBlank() && m.title != stableTitle) {
-                systemLyric = m.title
-                lyricSource = "TITL"
-                sendLyricSource(true)
-                log("歌词回退：标题通道")
-            }
-        }
-        val notifLine = MediaNotificationArt.lyric.trim()
-        if (notifLine.isNotEmpty() && notifLine != lastNotifLyric) {
-            lastNotifLyric = notifLine
-            log("通知歌词候选：$notifLine")
-            val cjkTrack = containsCjk(m.title + m.artist + m.album)
-            val autoNe = lyricMode == 0 && isAllChineseTitle(m.title)
-            val validLine = notifLine.length > 1 &&
-                !notifLine.equals(m.title, true) &&
-                !notifLine.equals(m.artist, true) &&
-                !notifLine.equals(m.album, true)
-            // For fully-Chinese titles AUTO selects NETEASE directly. Other
-            // Chinese-content tracks may use the status-bar notification line.
-            if (validLine && ((lyricMode == 0 && cjkTrack && !autoNe) ||
-                              ((lyricMode == 3 || (lyricMode == 0 && !autoNe)) && lyricLines.isEmpty()))) {
-                systemLyric = notifLine
-                lyricSource = "NOTI"
-                if (lyricMode == 0 && cjkTrack) {
-                    preferNotificationLyric = true
-                    log("歌词优先级：中文通知歌词")
-                }
-                sendLyricSource(true)
-            }
-        }
-        sendLyricSource()
-        lastMediaPositionMs = pos
-        val art = MediaControl.albumArt(this)
-        val artSig = if (art == null) "null"
-                     else "${art.width}x${art.height}#${bitmapSampleHash(art)}"
-        if (artSig != lastArtSrcSig) {
-            lastArtSrcSig = artSig
-            log("封面源：$artSig")
-        }
-        val trackArtIdentity = "$mediaIdentity|$stableTitle"
-        if (trackChanged) {
-            // Old notification/metadata can survive a skip for a moment.
-            // Clear the old cover immediately and give the player a short
-            // settle window before latching the new bitmap.
-            lastArtIdentity = trackArtIdentity
-            ble.send("M,ART,0")
-            log("封面清除：切歌")
-        }
-        val nowMs = SystemClock.elapsedRealtime()
-        if (art != null) {
-            // Some players expose the cover through two sources (metadata and
-            // the MediaStyle notification) that can alternate with slightly
-            // different bytes. Send at most one cover per track so the device
-            // does not blink between variants. A reconnect resets this below.
-            if (nowMs >= artHoldUntil && trackArtIdentity != lastArtSentIdentity) {
-                if (sendAlbumArt(art)) {
-                    lastAlbumKey = "${art.width}x${art.height}:$trackArtIdentity"
-                    lastArtIdentity = trackArtIdentity
-                    lastArtSentIdentity = trackArtIdentity
-                    artTxSeq++
-                    log("封面发送 #$artTxSeq：$artSig")
-                } else {
-                    log("封面发送失败：等待 MTU/连接，稍后重试")
-                }
-            } else if (nowMs >= artHoldUntil && artSig != lastArtSkipSig) {
-                lastArtSkipSig = artSig
-                log("封面保持：同曲已有封面，跳过 $artSig")
-            }
-        } else if (trackArtIdentity != lastArtIdentity) {
-            // Only clear when the track changed. A transient null from the
-            // MediaSession must not erase a cover that was already shown.
-            lastArtIdentity = trackArtIdentity
-            lastAlbumKey = "none"
-            log("封面清除：当前曲目没有封面")
-            ble.send("M,ART,0")
-        }
-    }
-
-    private fun loadLyrics(m: MediaControl.Meta?) {
-        val key = if (m == null) "" else "${m.title}|${m.artist}|${m.album}"
-        if (key == lyricKey) return
-        lyricKey = key
-        lyricLines = emptyList()
-        lyricSource = "WAIT"
-        lyricWindowKey = ""
-        if (!lyricCleared) { ble.send("M,LYRIC,CLR"); lyricCleared = true }
-        if (m == null || m.title.isBlank()) {
-            lyricSource = "NONE"
-            sendLyricSource()
-            return
-        }
-        if (!onlineLyricsEnabled) {
-            lyricSource = "OFF"
-            log("歌词：系统标题通道（不联网）")
-            return
-        }
-        val cached = lyricCache[key]
-        if (cached != null) {
-            lyricLines = cached.lines
-            lyricSource = cached.source
-            if (cached.lines.isNotEmpty()) forceFirstLyric = true
-            return
-        }
-        val effectiveMode = effectiveLyricMode(m.title)
-        if (effectiveMode == 3) {
-            lyricSource = "NOTI"
-            lastNotifLyric = ""
-            sendLyricSource(true)
-            return
-        }
-        if (effectiveMode == 4) {
-            lyricSource = "TITL"
-            lastRawTitle = stableTitle
-            sendLyricSource(true)
-            return
-        }
-        val title = m.title
-        val artist = m.artist
-        val album = m.album
-        val duration = if (m.durationMs > 0) m.durationMs
-                       else MediaControl.progress(this)?.durationMs ?: 0L
-        log("歌词请求：$title / $artist")
-        lyricWorker.execute {
-            val result = LyricsRepository.fetch(title, artist, album, duration, effectiveMode)
-            runOnUiThread {
-                if (lyricKey == key) {
-                    lyricCache[key] = result
-                    lyricLines = result.lines
-                    lyricWindowKey = ""
-                    if (result.lines.isNotEmpty()) {
-                        forceFirstLyric = true
-                        if (preferNotificationLyric && systemLyric.isNotEmpty()) {
-                            // Keep the NotificationListenerService line as the
-                            // priority source for Chinese tracks; network LRC
-                            // remains available as fallback data.
-                            lyricSource = "NOTI"
-                        } else {
-                            systemLyric = ""
-                            systemLyricSent = ""
-                            lyricSource = result.source
-                        }
-                    } else if (systemLyric.isEmpty()) {
-                        lyricSource = "NONE"
-                    }
-                    sendLyricSource(true)
-                    if (result.lines.isNotEmpty()) {
-                        log("歌词首句：${result.lines.first().text}")
-                    }
-                    log(if (result.lines.isEmpty()) "歌词：LRCLIB/网易云均未找到 / ${result.source}" else "歌词：${result.lines.size} 行 / ${result.source}")
-                }
-            }
-        }
-    }
-
-    private fun setLyricOffset(ms: Int) {
-        lyricOffsetMs = ms.coerceIn(-2000, 2000)
-        getSharedPreferences("navbridge", MODE_PRIVATE).edit()
-            .putInt("lyric_offset2", lyricOffsetMs).apply()
-        lyricWindowKey = ""
-        ble.send("M,LYROFF,$lyricOffsetMs")
-        log("歌词偏移：${lyricOffsetMs}ms")
-        sendLyricWindow()
-    }
-
-    private fun setLyricMode(index: Int) {
-        lyricMode = index.coerceIn(0, lyricModeNames.size - 1)
-        lyricCache.clear()
-        lyricKey = ""
-        lyricLines = emptyList()
-        lyricWindowKey = ""
-        systemLyric = ""
-        systemLyricSent = ""
-        lastNotifLyric = ""
-        lastRawTitle = stableTitle
-        preferNotificationLyric = false
-        lyricSource = "WAIT"
-        if (!lyricCleared) { ble.send("M,LYRIC,CLR"); lyricCleared = true }
-        ble.send("M,LYRMODE,$lyricMode")
-        sendLyricSource(true)
-        log("歌词模式：${lyricModeNames[lyricMode]}")
-        val raw = MediaControl.metadata(this)
-        val m = raw?.let { normalizeMediaMeta(it) }
-        if (m == null) {
-            lyricSource = "NONE"
-            sendLyricSource(true)
-            return
-        }
-        loadLyrics(m.copy(title = stableTitle.ifBlank { m.title }))
-        sendLyricWindow()
-    }
-
-    private fun cycleLyricMode() {
-        setLyricMode((lyricMode + 1) % lyricModeNames.size)
-    }
-
-    private fun clipUtf8(s: String, maxBytes: Int): String {
-        if (s.toByteArray(Charsets.UTF_8).size <= maxBytes) return s
-        val out = StringBuilder()
-        var bytes = 0
-        var i = 0
-        while (i < s.length) {
-            val cp = s.codePointAt(i)
-            val n = when {
-                cp < 0x80 -> 1
-                cp < 0x800 -> 2
-                cp < 0x10000 -> 3
-                else -> 4
-            }
-            if (bytes + n > maxBytes) break
-            out.appendCodePoint(cp)
-            bytes += n
-            i += Character.charCount(cp)
-        }
-        return out.toString()
-    }
-
-    private fun containsCjk(s: String): Boolean =
-        s.any { it.code in 0x3400..0x9FFF }
-
-    private fun isAllChineseTitle(title: String): Boolean {
-        val t = title.trim()
-        if (t.isEmpty()) return false
-        val punct = "，。！？；：、（）【】《》“”‘’…—～·"
-        return t.all { ch ->
-            ch.code in 0x3400..0x9FFF || ch.isWhitespace() || punct.indexOf(ch) >= 0
-        }
-    }
-
-    private fun effectiveLyricMode(title: String): Int =
-        if (lyricMode == 0 && isAllChineseTitle(title)) 2 else lyricMode
-
-    private fun sendLyricSource(force: Boolean = false) {
-        if (!BleSession.initialized || !ble.verified) return
-        val code = lyricSource.ifBlank { "NONE" }
-        if (force || code != lastLyricSourceSent) {
-            lastLyricSourceSent = code
-            ble.send("M,LYRICSRC,$code")
-        }
-    }
-
-    private fun sendLyricWindow() {
-        if (!BleSession.initialized || !ble.verified) return
-        sendLyricSource(true)
-        if (preferNotificationLyric && systemLyric.isNotEmpty()) {
-            if (systemLyric != systemLyricSent) {
-                ble.send("M,LYRIC,CLR")
-                ble.send("M,LYRIC,0,${Uri.encode(clipUtf8(systemLyric, 120))}")
-                ble.send("M,LYRICPOS,0")
-                systemLyricSent = systemLyric
-                lyricCleared = false
-            }
-            return
-        }
-        if (lyricLines.isEmpty()) {
-            if (systemLyric.isNotEmpty()) {
-                if (systemLyric != systemLyricSent) {
-                    ble.send("M,LYRIC,CLR")
-                    ble.send("M,LYRIC,0,${Uri.encode(clipUtf8(systemLyric, 120))}")
-                    ble.send("M,LYRICPOS,0")
-                    systemLyricSent = systemLyric
-                    lyricCleared = false
-                }
-                return
-            }
-            systemLyricSent = ""
-            if (!lyricCleared) {
-                ble.send("M,LYRIC,CLR")
-                lyricCleared = true
-            }
-            return
-        }
-        val pos = MediaControl.progress(this)?.positionMs ?: 0L
-        val effectivePos = if (lyricSource == "NE") (pos - lyricOffsetMs).coerceAtLeast(0) else pos
-        var active = -1
-        for (i in lyricLines.indices) {
-            if (lyricLines[i].timeMs <= effectivePos) active = i else break
-        }
-        // Show the first available lyric during the intro instead of leaving
-        // the screen blank until its timestamp. For NetEase the first real
-        // lyric is the 5th raw LRC line because the first four are metadata.
-        if (active < 0) active = 0
-        // Guarantee the first available line is shown once when a fresh lyric
-        // list arrives, even if network loading finished several seconds in.
-        if (forceFirstLyric) {
-            active = 0
-            forceFirstLyric = false
-            log("歌词定位：显示第一句")
-        }
-        var start = (active - 2).coerceAtLeast(0)
-        if (start + 5 > lyricLines.size) start = (lyricLines.size - 5).coerceAtLeast(0)
-        val window = ArrayList<String>(5)
-        for (i in 0 until 5) {
-            val idx = start + i
-            window.add(if (idx in lyricLines.indices) lyricLines[idx].text else "")
-        }
-        val key = "$start|$active|${window.joinToString("\u0001")}"
-        if (key == lyricWindowKey) return
-        lyricWindowKey = key
-        ble.send("M,LYRIC,CLR")
-        for (i in 0 until 5) {
-            ble.send("M,LYRIC,$i,${Uri.encode(clipUtf8(window[i], 120))}")
-        }
-        ble.send("M,LYRICPOS,${active - start}")
-        lyricCleared = false
-    }
-
-    private fun bitmapSampleHash(bitmap: Bitmap): String {
-        var h = 17L
-        val stepX = (bitmap.width / 8).coerceAtLeast(1)
-        val stepY = (bitmap.height / 8).coerceAtLeast(1)
-        var y = 0
-        while (y < bitmap.height) {
-            var x = 0
-            while (x < bitmap.width) {
-                h = (h * 31 + bitmap.getPixel(x, y)) and 0xffffffffL
-                x += stepX
-            }
-            y += stepY
-        }
-        return java.lang.Long.toHexString(h)
-    }
-
-    private fun sendAlbumArt(bitmap: Bitmap): Boolean {
-        if (!BleSession.initialized || !ble.verified) return false
-        val w = 96
-        val h = 96
-        val scaled = Bitmap.createScaledBitmap(bitmap, w, h, true)
-        val px = IntArray(w * h)
-        scaled.getPixels(px, 0, w, 0, 0, w, h)
-        val out = ByteArray(w * h * 2)
-        for (i in px.indices) {
-            val c = px[i]
-            val r = (c shr 16) and 0xFF
-            val g = (c shr 8) and 0xFF
-            val b = c and 0xFF
-            val v = ((r and 0xF8) shl 8) or ((g and 0xFC) shl 3) or (b shr 3)
-            out[i * 2] = (v and 0xFF).toByte()
-            out[i * 2 + 1] = ((v shr 8) and 0xFF).toByte()
-        }
-        if (scaled !== bitmap) scaled.recycle()
-        var txHash = 2166136261L
-        for (v in out) {
-            txHash = (txHash xor (v.toLong() and 0xff)) * 16777619L
-            txHash = txHash and 0xffffffffL
-        }
-        log("封面TX：96x96 ${out.size}B hash=${java.lang.Long.toHexString(txHash)}")
-        val ok = ble.sendBulk(BleClient.TYPE_ALBUM, 1, out)
-        if (ok) armArtWatchdog()
-        return ok
-    }
-
-    private fun handleMediaCommand(line: String) {
-        val cmd = line.removePrefix("M,").trim()
-        if (cmd == "LYRICSRC") {
-            cycleLyricMode()
-            return
-        }
-        if (cmd.startsWith("VOLSTEP,")) {
-            val delta = cmd.substringAfter(',').toIntOrNull()?.coerceIn(-50, 50) ?: return
-            val ok = MediaControl.volumeStep(this, delta)
-            log(if (ok) "媒体音量：${delta}%" else "媒体音量调整失败")
-            status(if (ok) "音乐音量 $delta%" else "音量调整失败")
-            main.postDelayed({ sendMediaVolume() }, 200)
-            return
-        }
-        if (cmd.startsWith("LYRSET,")) {
-            cmd.substringAfter(',').toIntOrNull()?.let { setLyricMode(it) }
-            return
-        }
-        if (cmd.startsWith("LYROFFSET,")) {
-            cmd.substringAfter(',').toIntOrNull()?.let { setLyricOffset(it) }
-            return
-        }
-        val ok = when (cmd) {
-            "TOGGLE" -> MediaControl.toggle(this)
-            "NEXT" -> MediaControl.next(this)
-            "PREV" -> MediaControl.prev(this)
-            "VOLUP" -> MediaControl.volumeUp(this)
-            "VOLDOWN" -> MediaControl.volumeDown(this)
-            else -> return
-        }
-        log(if (ok) "媒体控制：$cmd" else "媒体控制失败：$cmd")
-        status(if (ok) "音乐：$cmd" else "音乐控制失败，请开启通知使用权")
-        if (!MediaControl.hasAccess(this) && !mediaPrompted) {
-            mediaPrompted = true
-            log("请开启通知使用权，ESP 才能控制其他音乐 App")
-            MediaControl.openSettings(this)
-        }
-        main.postDelayed({
-            sendMediaState()
-            sendMediaProgress()
-            sendMediaVolume()
-            sendMediaMetadata()
-            sendLyricWindow()
-        }, 450)
-    }
-
-    private fun sendMediaVolume() {
-        if (!ble.verified) return
-        val v = MediaControl.volume(this) ?: return
-        ble.send("M,VOL,${v.first},${v.second}")
-    }
-
     private fun maybePromptMediaAccess() {
         if (MediaControl.hasAccess(this)) return
         val prefs = getSharedPreferences("navbridge", MODE_PRIVATE)
@@ -2190,12 +1515,12 @@ class MainActivity : LocalizedActivity() {
     }
 
     override fun onDestroy() {
-        MediaBridge.setUiActive(false)
+        MediaBridge.removeUiListener(mediaUiListener)
+        MediaBridge.updateUiVisible(false)
         BleSession.unbind(bleListener)
         NavKeepAliveService.stop(this)
         searchHandler.removeCallbacksAndMessages(null)
         main.removeCallbacks(framePump)
-        main.removeCallbacks(mediaStatePump)
         runCatching { tianditu.close() }
         runCatching { tiandituEffect?.recycle() }
         tiandituEffect = null
@@ -2212,7 +1537,6 @@ class MainActivity : LocalizedActivity() {
         worker.shutdownNow()
         tdtWorker.shutdownNow()
         routeWorker.shutdownNow()
-        lyricWorker.shutdownNow()
         frameWorker.shutdownNow()
         syncWatchHandler.removeCallbacks(syncWatchTick)
         syncWatchWorker.shutdownNow()

@@ -57,7 +57,7 @@ class BleClient(
 
     // 控制指令优先于大块数据，避免传底图时定位/转向被堵在队列里。
     private val control = ArrayDeque<ByteArray>()
-    private val bulk = ArrayDeque<ByteArray>()
+    private val bulk = BulkPacketQueue()
 
     private var gatt: BluetoothGatt? = null
     private var rxChar: BluetoothGattCharacteristic? = null
@@ -278,14 +278,32 @@ class BleClient(
     }
 
     fun send(text: String) {
-        enqueue(control, text.toByteArray(Charsets.UTF_8))
+        synchronized(lock) {
+            // 队列挤满时丢掉最早的，防止内存爆掉
+            if (control.size > 4000) control.removeFirst()
+            control.addLast(text.toByteArray(Charsets.UTF_8))
+        }
         handler.post { pump() }
     }
 
     /** 大块通道是否空闲（没有排队、也没有正在写）。整帧发送用它丢帧，避免越积越多。 */
-    fun bulkIdle(): Boolean = !writing && synchronized(lock) { bulk.isEmpty() }
+    fun bulkIdle(): Boolean = !writing && synchronized(lock) { bulk.isEmpty }
 
-    fun sendBulk(type: Int, id: Int, data: ByteArray): Boolean {
+    fun sendBulk(type: Int, id: Int, data: ByteArray): Boolean =
+        enqueueBulk(type, id and 0xFF, data, clearType = -1)
+
+    /**
+     * Album cover transfer: atomically drops any still-queued chunks of the
+     * previous cover (type 6 only) and enqueues the new cover with [id].
+     * Type 5 navigation frames and control lines are untouched.
+     */
+    fun sendAlbumBulk(id: Int, data: ByteArray): Boolean =
+        enqueueBulk(TYPE_ALBUM, id and 0xFF, data, clearType = TYPE_ALBUM)
+
+    /** Drop queued (not yet written) album cover chunks. */
+    fun clearAlbumBulk(): Int = synchronized(lock) { bulk.removeBulkType(TYPE_ALBUM) }
+
+    private fun enqueueBulk(type: Int, id: Int, data: ByteArray, clearType: Int): Boolean {
         if (data.isEmpty()) return false
         // 没连设备/没验证时不发，数据由 MainActivity 缓存，连上后自动补发
         if (!verified) return false
@@ -293,6 +311,7 @@ class BleClient(
         if (cap < 40) return false
         val parts = (data.size + cap - 1) / cap
         if (parts > 4000) return false
+        val packets = ArrayList<ByteArray>(parts)
         for (p in 0 until parts) {
             val off = p * cap
             val len = min(cap, data.size - off)
@@ -314,18 +333,14 @@ class BleClient(
             pkt[13] = ((off shr 16) and 0xFF).toByte()
             pkt[14] = ((off shr 24) and 0xFF).toByte()
             System.arraycopy(data, off, pkt, BULK_HEADER, len)
-            enqueue(bulk, pkt)
+            packets.add(pkt)
+        }
+        synchronized(lock) {
+            if (clearType >= 0) bulk.removeBulkType(clearType)
+            for (pkt in packets) bulk.addLast(pkt)
         }
         handler.post { pump() }
         return true
-    }
-
-    private fun enqueue(q: ArrayDeque<ByteArray>, bytes: ByteArray) {
-        synchronized(lock) {
-            // 队列挤满时丢掉最早的，防止内存爆掉
-            if (q.size > 4000) q.removeFirst()
-            q.addLast(bytes)
-        }
     }
 
     @SuppressLint("MissingPermission")
