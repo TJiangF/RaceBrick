@@ -105,6 +105,13 @@
 #define EXT_MOTO_SIZE       0x04000000u
 #define EXT_MOTO_SB_SIZE    0x00001000u
 
+/* Song/music blob inside the moto reserved area, after its 4 KiB marker.
+ * 1 MiB offset keeps room for future moto metadata; 16 MiB cap is enough for
+ * the 16 kHz mono IMA ADPCM song (~2.1 MB) or 16-bit PCM (~8.4 MB). */
+#define EXT_MUSIC_OFFSET    0x00100000u
+#define EXT_MUSIC_BASE      (EXT_MOTO_BASE + EXT_MUSIC_OFFSET)
+#define EXT_MUSIC_MAX       0x01000000u
+
 /* racing summary / raw-index / perf region superblock */
 #define SUMMARY_SB_MAGIC 0x5242534Du /* 'RBSM' */
 

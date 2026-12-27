@@ -6,6 +6,7 @@
 #include "gps.h"
 #include "buzzer.h"
 #include "audio.h"
+#include "music.h"
 #include "speech_pcm.h"
 #include "i18n.h"
 #include "font_extra.h"
@@ -157,6 +158,7 @@ void app_sort_tracks(void) {
 }
 
 void app_go(scid_t id, int dir) {
+    if (g.cur == SC_SOUND && id != SC_SOUND) music_stop();
     if (id != g.cur && g.cur != SC_CONFIRM) {
         /* Navigating to a screen already in the history must trim the
          * history instead of pushing a second copy. Otherwise "return to
@@ -190,6 +192,7 @@ void app_back(void) {
             app_go_home_to(0);
             return;
         }
+        if (g.cur == SC_SOUND && dest != SC_SOUND) music_stop();
         g.prev_cur = g.cur;
         g.cur = dest;
         g.dir = -1;
@@ -878,6 +881,12 @@ static uint32_t static_screen_key(scid_t id, bool *cacheable) {
         KH(g.set_snd_calib); KH(g.set_snd_fix);
         KH(g.theme_light); KH(g.ui_style); KH(g.set_lang);
         KH(g.mic_test_phase); KH(g.mic_test_pct);
+        KH(music_available() ? 1 : 0);
+        const music_hdr_t *mh = music_header();
+        KH(mh ? mh->data_crc32 : 0);
+        KH(music_is_playing() ? 1 : 0);
+        KH(music_progress_pct());
+        KH(music_position_ms() / 1000u);   /* 1 Hz elapsed-time refresh, not per-frame */
         return h;
     }
     if (id == SC_TRACK_LIST || id == SC_TRACK_EDIT) {
@@ -1223,6 +1232,7 @@ void app_init(void) {
     rf_switch_set(g.set_rfant ? 1 : 0);   /* apply persisted antenna choice */
     storage_layout_init();
     storage_layout_summary_init();
+    music_init();
     staging_init();
     font_extra_load();
     perf_store_init();

@@ -19,6 +19,7 @@
 #include "ws2812.h"
 #include "buzzer.h"
 #include "audio.h"
+#include "music.h"
 #include "rf_switch.h"
 #include "mpu6050.h"
 #include "geo.h"
@@ -1323,13 +1324,30 @@ static void render_flash(void) {
 /* ================= SOUND ================= */
 bool screens_sound_edit_active(void) { return s_sound_edit; }
 
+static void sound_song_value(char *v, int cap, bool *compact) {
+    *compact = false;
+    if (!music_available()) {
+        snprintf(v, (size_t)cap, "NO SONG");
+        return;
+    }
+    if (!music_is_playing()) {
+        snprintf(v, (size_t)cap, "PLAY");
+        return;
+    }
+    uint32_t sec = music_position_ms() / 1000u;
+    snprintf(v, (size_t)cap, "STOP %lu%% %u:%02u",
+             (unsigned long)music_progress_pct(), (unsigned)(sec / 60u),
+             (unsigned)(sec % 60u));
+    *compact = true;
+}
+
 static void render_sound(void) {
     gfx_fill(0, 0, CW, CH, PAL.stage);
     title_c("SOUND", 2);
-    static const char *keys[6] = {"VOLUME", "CONFIRM", "CALIB", "3D FIX",
-                                  "MAX DUDUDU", "MIC TEST"};
+    static const char *keys[7] = {"VOLUME", "CONFIRM", "CALIB", "3D FIX",
+                                  "MAX DUDUDU", "MIC TEST", "PLAY SONG"};
     const int y0 = 26;
-    const int K = 6;
+    const int K = 7;
     const int h = (HINT_Y - 4 - y0) / K;
     int y = y0;
     for (int i = 0; i < K; i++) {
@@ -1339,7 +1357,8 @@ static void render_sound(void) {
         panel_box(10, y, CW - 20, ph, on, false);
         if (ed) gfx_rect(9, y - 1, CW - 18, ph + 2, PAL.cyan);
         gfx_text(20, y + (ph - 14) / 2, keys[i], PAL.text, 2);
-        char v[20];
+        char v[24];
+        bool compact = false;
         if (i == 0) snprintf(v, sizeof v, "%d%%", g.set_sound_vol);
         else if (i == 4) strcpy(v, "PLAY");
         else if (i == 5) {
@@ -1353,11 +1372,15 @@ static void render_sound(void) {
             case AUDIO_TEST_FAIL: strcpy(v, "MIC FAIL"); break;
             default: strcpy(v, "MIC READY"); break;
             }
+        } else if (i == 6) {
+            sound_song_value(v, sizeof v, &compact);
         } else {
             bool b = i == 1 ? g.set_snd_confirm : (i == 2 ? g.set_snd_calib : g.set_snd_fix);
             strcpy(v, b ? "ON" : "OFF");
         }
-        gfx_text_right(CW - 18, y + (ph - 14) / 2, v, ed ? PAL.yellow : PAL.cyan, 2);
+        int vscale = compact ? 1 : 2;
+        int vh = compact ? 11 : 14;
+        gfx_text_right(CW - 18, y + (ph - vh) / 2, v, ed ? PAL.yellow : PAL.cyan, vscale);
         y += h;
     }
     hint_c(s_sound_edit ? "ROTATE VOLUME - PUSH SAVE - BACK CANCEL"
@@ -5543,7 +5566,8 @@ void screens_handle(const event_t *ev) {
                     if (g.set_sound_vol < 0) g.set_sound_vol = 0;
                     if (g.set_sound_vol > 100) g.set_sound_vol = 100;
                     buzzer_set_volume(g.set_sound_vol);
-                    if (g.set_sound_vol > 0) buzzer_play_id(SND_CONFIRM);
+                    if (g.set_sound_vol > 0 && !music_is_playing())
+                        buzzer_play_id(SND_CONFIRM);
                     return;
                 }
                 if (ev->type == EV_PRESS && ev->button == BTN_PUSH) {
@@ -5568,14 +5592,30 @@ void screens_handle(const event_t *ev) {
                 if (g.set_sound_vol < 0) g.set_sound_vol = 0;
                 if (g.set_sound_vol > 100) g.set_sound_vol = 100;
                 buzzer_set_volume(g.set_sound_vol);
-                if (g.set_sound_vol > 0) buzzer_play_id(SND_CONFIRM);
+                if (g.set_sound_vol > 0 && !music_is_playing())
+                    buzzer_play_id(SND_CONFIRM);
                 app_save_settings();
             }
             return;
         }
-        if (d) { g.sel = (g.sel + d + 6) % 6; return; }
+        if (d) { g.sel = (g.sel + d + 7) % 7; return; }
         if (ev->type != EV_PRESS) return;
         if (ev->button == BTN_PUSH) {
+            if (g.sel == 6) {
+                if (music_is_playing()) {
+                    music_stop();
+                } else if (!music_available()) {
+                    app_toast("NO SONG");
+                } else if (g.set_sound_vol <= 0) {
+                    app_toast("VOLUME 0");
+                } else if (!music_play()) {
+                    const char *e = music_error();
+                    if (e && !strcmp(e, "mic test busy")) app_toast("MIC TEST BUSY");
+                    else if (e && !strcmp(e, "volume 0")) app_toast("VOLUME 0");
+                    else app_toast("PLAY FAIL");
+                }
+                return;
+            }
             if (g.sel == 5) {
                 if (!audio_mic_test_start(AUDIO_MIC_TEST_SEC))
                     app_toast("MIC TEST BUSY");
@@ -5783,6 +5823,19 @@ void screens_chrome(void) {
         break;
     }
     case SC_SOUND:
+        if (music_is_playing()) {
+            uint32_t sec = music_position_ms() / 1000u;
+            if (i18n_is_zh())
+                snprintf(g.status, sizeof g.status, "声音 歌曲 %lu%% %u:%02u",
+                         (unsigned long)music_progress_pct(),
+                         (unsigned)(sec / 60u), (unsigned)(sec % 60u));
+            else
+                snprintf(g.status, sizeof g.status, "SOUND SONG %lu%% %u:%02u",
+                         (unsigned long)music_progress_pct(),
+                         (unsigned)(sec / 60u), (unsigned)(sec % 60u));
+            g.statusColor = PAL.yellow;
+            break;
+        }
         if (i18n_is_zh()) {
             if (g.mic_test_phase == AUDIO_TEST_REC)
                 snprintf(g.status, sizeof g.status, "声音 录音测试 录音中 %d%%", g.mic_test_pct);

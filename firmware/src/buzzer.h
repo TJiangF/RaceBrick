@@ -2,29 +2,30 @@
  *
  * Single PWM pin via LEDC low-speed timer1 / channel1 (backlight uses timer0).
  * Carrier: 10-bit @ 78.125 kHz (80 MHz / 1024) -> RC ~7.2 kHz filters carrier;
- * samples are updated at 8 kHz from an esp_timer callback (non-blocking task +
- * queue; main loop never busy-waits). Supports 20 kHz 8-bit speech_pcm,
- * 8/16 kHz 16-bit recordings (resampled), synthesized sine tones/melodies,
- * real 0..100 volume, EQ/limiter and soft fades. */
+ * samples are updated at 16 kHz from a GPTimer ISR (non-blocking audio_out task
+ * + DRAM ring; main loop never busy-waits). Supports 20 kHz 8-bit speech_pcm,
+ * 8 kHz MIC recordings (upsampled), synthesized tones/melodies, streaming
+ * 16 kHz IMA ADPCM songs from external SD, real 0..100 volume, EQ/limiter and
+ * soft fades. */
 #pragma once
 #include <stdint.h>
 #include <stdbool.h>
 
 typedef struct { uint16_t freq; uint16_t ms; } note_t;   /* freq 0 = rest */
 
-enum { BUZZER_EQ_SPEECH = 0, BUZZER_EQ_MIC = 1 };
+enum { BUZZER_EQ_SPEECH = 0, BUZZER_EQ_MIC = 1, BUZZER_EQ_MUSIC = 2 };
 enum { BUZZER_IDLE_QUIET = 0, BUZZER_IDLE_MID = 1, BUZZER_IDLE_FAST = 2 };
 
 typedef struct {
     bool busy;
-    int type;              /* 1=pcm8 2=pcm16 3=tone 4=melody */
+    int type;              /* 1=pcm8 2=pcm16 3=tone 4=melody 5=music stream */
     int rate;              /* output/source rate */
     int samples;           /* output samples actually produced */
     int source_samples;
     int vol;               /* effective volume 0..100 */
     float gain;            /* combined gain */
     int max_update_us;     /* max ledc_set/update duty time */
-    int max_late_us;       /* max callback lateness vs 125us grid */
+    int max_late_us;       /* max callback lateness vs OUT_RATE (62.5us) grid */
     int late_count;        /* callbacks >1 ms late */
     int underrun;
     int clip_out;
@@ -60,6 +61,11 @@ void buzzer_play(const note_t *seq, int n);              /* start a melody */
 void buzzer_play_pcm8(const int8_t *pcm, int n, int rate_hz, float gain); /* async */
 bool buzzer_play_pcm16(const int16_t *pcm, int n, int rate_hz, float gain,
                        int eq_mode, int min_vol);         /* async; min_vol 0=respect global */
+/* Streaming song playback (decoded chunks from external SD; no full-song RAM). */
+bool buzzer_play_music(void);
+bool buzzer_music_stop(void);
+bool buzzer_music_active(void);
+uint32_t buzzer_music_position_ms(void);
 void buzzer_play_tone_ms(int freq_hz, int ms, int volume_percent); /* async fixed tone */
 void buzzer_set_mute_idle(int level);
 int  buzzer_mute_idle(void);

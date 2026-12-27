@@ -17,6 +17,7 @@ typedef int dbgcon_unused_t;
 #include "mpu6050.h"
 #include "race_store.h"
 #include "esp_timer.h"
+#include "esp_rom_crc.h"
 #include "esp_heap_caps.h"
 #include "esp_system.h"
 #include "esp_err.h"
@@ -40,6 +41,7 @@ typedef int dbgcon_unused_t;
 #include "buzzer.h"
 #include "audio.h"
 #include "mic.h"
+#include "music.h"
 #include "ml307c.h"
 #include "nav.h"
 #include "rf_switch.h"
@@ -102,6 +104,7 @@ static void cmd_help(void) {
            "      fix <0|1|2>\n"
            "      micstat | audio | audio idle [quiet|mid|fast] | micrec [sec] | micplay [gain] | micloop [sec] | micdump [off] [cnt]\n"
            "      tone <hz> <ms> [vol] | vol [0..100]\n"
+           "      music play|stop|status|verify | music upload <bytes> <crc32>\n"
            "      powersave [0|1] | wifi status | 4g status | sys | heapcheck\n");
 }
 
@@ -891,6 +894,193 @@ static void print_audio_idle(void) {
            ii.busy ? 1 : 0, ii.gpio_level, ii.task_prio, ii.task_state);
 }
 
+
+static void cmd_music_status(void) {
+    char buf[192];
+    music_status_text(buf, sizeof buf);
+    printf("MUSIC %s\n", buf);
+    const music_hdr_t *h = music_header();
+    if (h) {
+        printf("MUSIC hdr: magic=%08X ver=%u fmt=%u(IMA16K) rate=%lu ch=%u samples=%lu dur=%lums bytes=%lu data_crc=%08lX hdr_crc=%08lX\n",
+               (unsigned)h->magic, (unsigned)h->version, (unsigned)h->format,
+               (unsigned long)h->sample_rate, (unsigned)h->channels,
+               (unsigned long)h->sample_count, (unsigned long)h->duration_ms,
+               (unsigned long)h->data_bytes, (unsigned long)h->data_crc32,
+               (unsigned long)h->header_crc32);
+    }
+}
+
+static void cmd_music_upload(uint32_t size, uint32_t expected_crc) {
+    if (music_is_playing()) { printf("MUSIC UPLOAD FAILED: playing\n"); return; }
+    int ph = audio_mic_test_phase();
+    if (audio_is_recording() || ph == AUDIO_TEST_REC || ph == AUDIO_TEST_PLAY) {
+        printf("MUSIC UPLOAD FAILED: mic busy\n");
+        return;
+    }
+    const uint32_t card = storage_layout_ext_size();
+    const uint32_t moto = storage_layout_moto_bytes();
+    if (size < MUSIC_HDR_BYTES + 2 || size > EXT_MUSIC_MAX ||
+        EXT_MUSIC_OFFSET + size > moto || EXT_MUSIC_BASE + size > card) {
+        printf("MUSIC UPLOAD FAILED: bad size %u (max=%u moto=%u card=%u)\n",
+               (unsigned)size, (unsigned)EXT_MUSIC_MAX,
+               (unsigned)moto, (unsigned)card);
+        return;
+    }
+    uint8_t *buf = (uint8_t *)heap_caps_malloc(4096, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    uint8_t *wbuf = (uint8_t *)heap_caps_malloc(4096, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    uint8_t *hdr = (uint8_t *)heap_caps_malloc(MUSIC_HDR_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf || !wbuf || !hdr) {
+        printf("MUSIC UPLOAD FAILED: oom\n");
+        if (buf) free(buf);
+        if (wbuf) free(wbuf);
+        if (hdr) free(hdr);
+        return;
+    }
+    /* Invalidate the old header first so an interrupted upload reports no song
+     * instead of old header + new payload. */
+    memset(hdr, 0xFF, MUSIC_HDR_BYTES);
+    bool ok = ext_flash_write(EXT_MUSIC_BASE, hdr, MUSIC_HDR_BYTES) && ext_flash_flush();
+    if (!ok) {
+        printf("MUSIC UPLOAD FAILED: header invalidate write\n");
+        free(buf); free(wbuf); free(hdr);
+        music_reload();
+        return;
+    }
+    printf("MUSIC UPLOAD READY size=%u crc=%08x base=0x%08X data=0x%08X\n",
+           (unsigned)size, (unsigned)expected_crc,
+           (unsigned)EXT_MUSIC_BASE, (unsigned)(EXT_MUSIC_BASE + MUSIC_DATA_OFFSET));
+    fflush(stdout);
+    uint32_t recvd = 0, crc = 0, data_written = 0, wlen = 0;
+    uint32_t next_ack = 1024;
+    bool hdr_acked = false;
+    int last_pct = -1;
+    while (recvd < size && ok) {
+        uint32_t want = size - recvd;
+        if (want > 4096) want = 4096;
+        int r = usb_serial_jtag_read_bytes(buf, want, pdMS_TO_TICKS(10000));
+        if (r <= 0) {
+            printf("MUSIC UPLOAD FAILED: timeout at %u/%u\n", (unsigned)recvd, (unsigned)size);
+            ok = false;
+            break;
+        }
+        crc = esp_rom_crc32_le(crc, buf, (uint32_t)r);
+        uint8_t *p = buf;
+        uint32_t left = (uint32_t)r;
+        if (recvd < MUSIC_HDR_BYTES) {
+            uint32_t need = MUSIC_HDR_BYTES - recvd;
+            uint32_t take = left < need ? left : need;
+            memcpy(hdr + recvd, p, take);
+            recvd += take;
+            p += take;
+            left -= take;
+        }
+        while (left > 0 && ok) {
+            uint32_t room = 4096u - wlen;
+            uint32_t take = left < room ? left : room;
+            memcpy(wbuf + wlen, p, take);
+            wlen += take;
+            p += take;
+            left -= take;
+            recvd += take;
+            if (wlen == 4096u) {
+                if (!ext_flash_write(EXT_MUSIC_BASE + MUSIC_DATA_OFFSET + data_written,
+                                     wbuf, 4096)) {
+                    printf("MUSIC UPLOAD FAILED: flash write at %u\n",
+                           (unsigned)data_written);
+                    ok = false;
+                    break;
+                }
+                data_written += 4096u;
+                wlen = 0;
+            }
+        }
+        if (!hdr_acked && recvd >= MUSIC_HDR_BYTES) {
+            hdr_acked = true;
+            printf("MUSIC HDR_OK\n");
+            fflush(stdout);
+        }
+        uint32_t pay = recvd > MUSIC_HDR_BYTES ? recvd - MUSIC_HDR_BYTES : 0;
+        if (pay >= next_ack) {
+            printf("MUSIC ACK %u\n", (unsigned)next_ack);
+            fflush(stdout);
+            next_ack += 1024u;
+        }
+        int pct = (int)(((uint64_t)recvd * 100u) / size);
+        if (pct / 10 != last_pct) {
+            last_pct = pct / 10;
+            printf("MUSIC UPLOAD %d%% (%u/%u)\n", pct, (unsigned)recvd, (unsigned)size);
+            fflush(stdout);
+        }
+    }
+    if (ok && wlen > 0) {
+        if (!ext_flash_write(EXT_MUSIC_BASE + MUSIC_DATA_OFFSET + data_written,
+                             wbuf, (int)wlen)) {
+            printf("MUSIC UPLOAD FAILED: flash tail write at %u\n",
+                   (unsigned)data_written);
+            ok = false;
+        } else {
+            data_written += wlen;
+            wlen = 0;
+        }
+    }
+    if (ok && (recvd != size || data_written + MUSIC_HDR_BYTES != size)) {
+        printf("MUSIC UPLOAD FAILED: size mismatch recvd=%u written=%u\n",
+               (unsigned)recvd, (unsigned)(data_written + MUSIC_HDR_BYTES));
+        ok = false;
+    }
+    if (!ok) {
+        music_reload();
+        free(buf); free(wbuf); free(hdr);
+        return;
+    }
+    if (!ext_flash_flush()) {
+        printf("MUSIC UPLOAD FAILED: flush\n");
+        music_reload(); free(buf); free(wbuf); free(hdr); return;
+    }
+    if (crc != expected_crc) {
+        printf("MUSIC UPLOAD FAILED: blob crc mismatch got=%08x want=%08x\n",
+               (unsigned)crc, (unsigned)expected_crc);
+        music_reload(); free(buf); free(wbuf); free(hdr); return;
+    }
+    music_hdr_t h;
+    memset(&h, 0, sizeof h);
+    memcpy(&h, hdr, sizeof h);
+    uint32_t hc = music_crc32_update(0, hdr, offsetof(music_hdr_t, header_crc32));
+    bool hdr_ok = (h.magic == MUSIC_MAGIC && h.version == MUSIC_HDR_VER &&
+                   h.format == MUSIC_FMT_IMA16K && h.sample_rate == MUSIC_SAMPLE_RATE &&
+                   h.channels == 1 && h.data_bytes > 0 && h.sample_count > 0 &&
+                   h.duration_ms > 0 && hc == h.header_crc32 &&
+                   h.data_bytes == (h.sample_count + 1u) / 2u &&
+                   h.data_bytes + MUSIC_HDR_BYTES == size);
+    if (!hdr_ok) {
+        printf("MUSIC UPLOAD FAILED: bad header (magic=%08x ver=%u fmt=%u rate=%u ch=%u bytes=%u samples=%u hc=%08x want=%08x size=%u)\n",
+               (unsigned)h.magic, (unsigned)h.version, (unsigned)h.format,
+               (unsigned)h.sample_rate, (unsigned)h.channels,
+               (unsigned)h.data_bytes, (unsigned)h.sample_count,
+               (unsigned)hc, (unsigned)h.header_crc32, (unsigned)size);
+        music_reload(); free(buf); free(wbuf); free(hdr); return;
+    }
+    if (!ext_flash_write(EXT_MUSIC_BASE, hdr, MUSIC_HDR_BYTES) || !ext_flash_flush()) {
+        printf("MUSIC UPLOAD FAILED: header write\n");
+        music_reload(); free(buf); free(wbuf); free(hdr); return;
+    }
+    /* Read back the header bytes and the whole payload CRC. */
+    uint8_t *chk = buf;
+    bool rd_ok = ext_flash_read(EXT_MUSIC_BASE, chk, MUSIC_HDR_BYTES) &&
+                 memcmp(chk, hdr, MUSIC_HDR_BYTES) == 0;
+    bool rel = music_reload();
+    uint32_t pcrc = 0, pbytes = 0;
+    bool vok = rel && music_verify_payload(&pcrc, &pbytes);
+    printf("MUSIC UPLOAD %s size=%u blob_crc=%08x hdr_crc=%08x data_crc=%08x payload_bytes=%u readback_crc=%08x hdr_match=%d reload=%d payload_ok=%d err=%s\n",
+           (rd_ok && vok) ? "OK" : "VERIFY_FAILED",
+           (unsigned)size, (unsigned)crc, (unsigned)h.header_crc32,
+           (unsigned)h.data_crc32, (unsigned)pbytes, (unsigned)pcrc,
+           rd_ok ? 1 : 0, rel ? 1 : 0, vok ? 1 : 0,
+           music_error()[0] ? music_error() : "-");
+    fflush(stdout);
+    free(buf); free(wbuf); free(hdr);
+}
+
 static void dispatch(char *cmd) {
     if (!strcmp(cmd, "help")) { cmd_help(); return; }
     if (!strcmp(cmd, "4g")) {
@@ -1114,6 +1304,47 @@ static void dispatch(char *cmd) {
         printf("VOICE done busy=%d max_update=%dus max_late=%dus late=%d underrun=%d peak=%d mute=%s\n",
                buzzer_busy() ? 1 : 0, bs.max_update_us, bs.max_late_us,
                bs.late_count, bs.underrun, bs.peak, ms);
+        return;
+    }
+    if (!strcmp(cmd, "music")) {
+        char *sub = strtok(NULL, " \t");
+        if (!sub || !strcmp(sub, "status")) {
+            cmd_music_status();
+            return;
+        }
+        if (!strcmp(sub, "play")) {
+            if (music_play()) printf("MUSIC play OK\n");
+            else printf("MUSIC play FAILED: %s\n", music_error());
+            return;
+        }
+        if (!strcmp(sub, "stop")) {
+            music_stop();
+            printf("MUSIC stop OK\n");
+            return;
+        }
+        if (!strcmp(sub, "verify")) {
+            uint32_t crc = 0, bytes = 0;
+            bool ok = music_verify_payload(&crc, &bytes);
+            const music_hdr_t *mh = music_header();
+            printf("MUSIC verify ok=%d bytes=%u readback_crc=%08x header_data_crc=%08x err=%s\n",
+                   ok ? 1 : 0, (unsigned)bytes, (unsigned)crc,
+                   mh ? (unsigned)mh->data_crc32 : 0u,
+                   music_error()[0] ? music_error() : "-");
+            return;
+        }
+        if (!strcmp(sub, "upload")) {
+            char *a = strtok(NULL, " \t");
+            char *b = strtok(NULL, " \t");
+            if (!a || !b) {
+                printf("usage: music upload <bytes> <crc32>\n");
+                return;
+            }
+            uint32_t size = (uint32_t)strtoul(a, NULL, 0);
+            uint32_t crc = (uint32_t)strtoul(b, NULL, 0);
+            cmd_music_upload(size, crc);
+            return;
+        }
+        printf("usage: music play|stop|status|verify|upload <bytes> <crc32>\n");
         return;
     }
     if (!strcmp(cmd, "song")) {
@@ -1769,7 +2000,7 @@ void dbgcon_init(void) {
      * console already installed it, just switch the VFS to driver mode. */
     usb_serial_jtag_driver_config_t cfg = {
         .tx_buffer_size = 1024,
-        .rx_buffer_size = 256,
+        .rx_buffer_size = 2048,   /* room for 1 KiB raw music-upload chunks */
     };
     esp_err_t e = usb_serial_jtag_driver_install(&cfg);
     if (e == ESP_OK || usb_serial_jtag_is_driver_installed()) {

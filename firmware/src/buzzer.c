@@ -1,5 +1,6 @@
 #include "buzzer.h"
 #include "config.h"
+#include "music.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -32,17 +33,18 @@ static const char *TAG = "buzzer";
 #define BEE_DUTY_MID    512
 #define BEE_DUTY_RANGE  500       /* full-scale sample -> +-500 (12..1012) */
 
-#define OUT_RATE        8000
-#define OUT_PERIOD_US   (1000000 / OUT_RATE)   /* 125 us */
-#define PB_CAP          (OUT_RATE * 10)        /* 80k samples = 10 s = 160 KB PSRAM */
+#define OUT_RATE        16000
+#define PB_CAP          (OUT_RATE * 10)        /* 160k samples = 10 s = 320 KB PSRAM */
 #define SRC_CAP         160000                 /* temp resample buffer, 320 KB PSRAM */
-#define OUT_FADE        32                     /* 4 ms audio fade */
-#define TASK_STACK      6144                   /* PSRAM stack */
+#define OUT_FADE        (OUT_RATE * 4 / 1000)  /* 4 ms audio fade (64 samples) */
+#define TASK_STACK      8192                   /* PSRAM stack (stream decoder + flash cache) */
 #define TASK_PRIO       20                     /* high enough to refill 64 ms ring */
 #define TASK_CORE       0                      /* keep off UI/ADC core (CPU1) */
-#define PCM_RING_LEN    512                    /* 64 ms @ 8 kHz, internal DRAM */
+#define PCM_RING_LEN    1024                   /* 64 ms @ 16 kHz, internal DRAM */
 #define PCM_RING_MASK   (PCM_RING_LEN - 1)
+#define PCM_RING_WAKE   128                    /* 8 ms @ 16 kHz */
 #define OSC_MAX_NOTES   96                     /* copied to DRAM for cache-safe ISR */
+#define OSC_ENV_SAMPLES (OUT_RATE * 3 / 1000)  /* 3 ms note attack/release */
 
 /* Silent idle (default) output ramps: S-curve duty 0 <-> mid so the 1uF/2k
  * high-pass sees no step (C24/R29 fc ~80 Hz). 40 ms pre-roll before audio and
@@ -66,8 +68,8 @@ static const char *TAG = "buzzer";
 #define MIC_GATE_REL_MS 180.0f
 #define MIC_GATE_ATT_STEP (1.0f / (OUT_RATE * MIC_GATE_ATT_MS / 1000.0f))
 #define MIC_GATE_REL_STEP (1.0f / (OUT_RATE * MIC_GATE_REL_MS / 1000.0f))
-#define MIC_GATE_BLOCK  32          /* 4 ms gain-update block @ 8 kHz */
-#define MIC_GATE_LOOKAHEAD 256      /* 32 ms RMS look-ahead for noise/speech */
+#define MIC_GATE_BLOCK  (OUT_RATE * 4 / 1000) /* 4 ms gain-update block @ OUT_RATE */
+#define MIC_GATE_LOOKAHEAD 256      /* 32 ms RMS look-ahead (8 kHz source samples) */
 
 static int s_mute_idle_level = 1;
 static int16_t *s_pb_buf;      /* PSRAM rendered output */
@@ -79,8 +81,8 @@ static SemaphoreHandle_t s_feed_sem;
 static TaskHandle_t s_task;
 static gptimer_handle_t s_gptimer;
 
-enum { JOB_NONE = 0, JOB_PCM8 = 1, JOB_PCM16 = 2, JOB_TONE = 3, JOB_MELODY = 4 };
-enum { EQ_FLAT = 0, EQ_SPEECH = 1, EQ_MIC = 2 };
+enum { JOB_NONE = 0, JOB_PCM8 = 1, JOB_PCM16 = 2, JOB_TONE = 3, JOB_MELODY = 4, JOB_MUSIC = 5 };
+enum { EQ_FLAT = 0, EQ_SPEECH = 1, EQ_MIC = 2, EQ_MUSIC = 3 };
 
 typedef struct {
     int type;
@@ -107,6 +109,9 @@ static volatile bool s_stop_req;
 
 static buzzer_stats_t s_stats;
 static uint32_t s_done_count;
+static volatile bool s_music_active;
+static volatile uint32_t s_music_pos;
+static volatile bool s_cb_music;
 
 /* ---------------- biquads ---------------- */
 typedef struct { float b0, b1, b2, a1, a2, x1, x2, y1, y2; } bq_t;
@@ -337,7 +342,7 @@ static bool IRAM_ATTR out_alarm(gptimer_handle_t timer,
     (void)timer; (void)edata; (void)user_ctx;
     if (!s_cb_active) return false;
     int64_t t0 = now_us();
-    int64_t ideal = s_cb_start_us + (int64_t)(s_cb_index + 1) * OUT_PERIOD_US;
+    int64_t ideal = s_cb_start_us + (int64_t)(s_cb_index + 1) * 1000000LL / OUT_RATE;
     int64_t late = t0 - ideal;
     if (late > 0) {
         if ((int)late > s_cb_max_late_us) s_cb_max_late_us = (int)late;
@@ -389,7 +394,7 @@ static bool IRAM_ATTR out_alarm(gptimer_handle_t timer,
                         rd++;
                         __sync_synchronize();
                         s_ring_rd = rd;
-                        if (rd - s_ring_feed_mark >= 128) {
+                        if (rd - s_ring_feed_mark >= PCM_RING_WAKE) {
                             s_ring_feed_mark = rd;
                             if (s_feed_sem) xSemaphoreGiveFromISR(s_feed_sem, &hp);
                         }
@@ -400,6 +405,7 @@ static bool IRAM_ATTR out_alarm(gptimer_handle_t timer,
                         out = 0;
                     }
                     s_cb_pos++;
+                    if (s_cb_music) s_music_pos = s_cb_pos;
                 }
                 if (s_cb_pos >= s_cb_len) done = true;
             } else if (s_cb_mode == CB_OSC) {
@@ -425,14 +431,16 @@ static bool IRAM_ATTR out_alarm(gptimer_handle_t timer,
                         sv = (sv * s_osc_amp) >> 15;
                         int32_t env = 256;
                         if (s_osc_kind != OSC_TONE_CONT) {
-                            if (s_osc_pos < 24) env = (int32_t)(s_osc_pos * 256 / 24);
+                            if (s_osc_pos < OSC_ENV_SAMPLES)
+                                env = (int32_t)(s_osc_pos * 256 / OSC_ENV_SAMPLES);
                             int32_t rem = s_osc_total - s_osc_pos;
-                            if (rem < 24) {
-                                int32_t e2 = rem <= 0 ? 0 : (int32_t)(rem * 256 / 24);
+                            if (rem < OSC_ENV_SAMPLES) {
+                                int32_t e2 = rem <= 0 ? 0
+                                            : (int32_t)(rem * 256 / OSC_ENV_SAMPLES);
                                 if (e2 < env) env = e2;
                             }
-                        } else if (s_osc_pos < 24) {
-                            env = (int32_t)(s_osc_pos * 256 / 24);
+                        } else if (s_osc_pos < OSC_ENV_SAMPLES) {
+                            env = (int32_t)(s_osc_pos * 256 / OSC_ENV_SAMPLES);
                         }
                         out = (int32_t)(((int64_t)sv * env) >> 8);
                     }
@@ -560,7 +568,7 @@ static int render_pcm(const playjob_t *job, int eff_vol) {
     float src_step = (float)rate / (float)OUT_RATE;
     bool need_temp = (rate != OUT_RATE);
     bool mic_gate = (job->eq == EQ_MIC) && (job->type == JOB_PCM16) &&
-                    (src16 != NULL) && !need_temp;
+                    (src16 != NULL);
     s_render_gate_thr_db = mic_gate ? (int)MIC_GATE_THR_DB : 0;
     s_render_gate_min_db = 0.0f;
     s_render_gate_pct = 0.0f;
@@ -591,7 +599,8 @@ static int render_pcm(const playjob_t *job, int eff_vol) {
     bq_t hp, pk;
     bq_hp(&hp, (float)OUT_RATE, 120.0f, 0.7071f);
     float eq_db = (job->eq == EQ_MIC) ? 3.5f
-                : (job->eq == EQ_SPEECH) ? 1.0f : 0.0f;
+                : (job->eq == EQ_SPEECH) ? 1.0f
+                : (job->eq == EQ_MUSIC) ? 2.0f : 0.0f;
     if (eq_db > 0.0f) bq_peak(&pk, (float)OUT_RATE, 2300.0f, 0.9f, eq_db);
     else memset(&pk, 0, sizeof pk);
 
@@ -613,7 +622,8 @@ static int render_pcm(const playjob_t *job, int eff_vol) {
                 gate_next_block = o + MIC_GATE_BLOCK;
                 gate_init = true;
             } else if (o >= gate_next_block) {
-                gate_target = mic_gate_target(src16, n, o);
+                int src_idx = need_temp ? (int)pos : o;
+                gate_target = mic_gate_target(src16, n, src_idx);
                 gate_next_block = o + MIC_GATE_BLOCK;
             }
             if (gate_gain > gate_target) {
@@ -827,6 +837,112 @@ static void refill_pcm_ring(void) {
     s_ring_wr = wr;
 }
 
+/* Streaming music DSP (EQ_MUSIC): gentle low cut + presence lift, mild
+ * compression, ceiling limiter and 4 ms start/end fades. No noise gate. */
+typedef struct {
+    bq_t hp, pk;
+    float env, comp_thr, comp_ratio, ceiling, rel, gain;
+    int total, pos, peak, clips;
+    double sumsq;
+} stream_dsp_t;
+
+static void stream_dsp_init(stream_dsp_t *d, int vol, int total) {
+    memset(d, 0, sizeof *d);
+    bq_hp(&d->hp, (float)OUT_RATE, 100.0f, 0.7071f);
+    bq_peak(&d->pk, (float)OUT_RATE, 2600.0f, 0.8f, 2.5f);
+    d->comp_thr = 0.70f;
+    d->comp_ratio = 1.8f;
+    d->ceiling = 0.88f;
+    d->rel = expf(-1.0f / (float)(OUT_RATE * 0.10f));
+    d->gain = (float)vol / 100.0f;
+    d->total = total;
+}
+
+static int stream_dsp_process(stream_dsp_t *d, const int16_t *in, int n, int16_t *out) {
+    for (int i = 0; i < n; i++) {
+        float x = (float)in[i] / 32768.0f;
+        float y = bq_run(&d->hp, x);
+        y = bq_run(&d->pk, y);
+        y *= d->gain;
+        float ay = fabsf(y);
+        if (ay > d->comp_thr) {
+            float c = d->comp_thr + (ay - d->comp_thr) / d->comp_ratio;
+            y = (y < 0.0f) ? -c : c;
+            ay = c;
+        }
+        if (ay > d->env) d->env = ay;
+        else d->env = d->env * d->rel + ay * (1.0f - d->rel);
+        if (d->env > d->ceiling) y *= d->ceiling / d->env;
+        float fade = 1.0f;
+        if (d->pos < OUT_FADE) fade = (float)d->pos / (float)OUT_FADE;
+        int rem = d->total - 1 - d->pos;
+        if (rem < OUT_FADE) {
+            float f2 = (float)rem / (float)OUT_FADE;
+            if (f2 < fade) fade = f2;
+        }
+        y *= fade;
+        float qf = y * 32767.0f;
+        int32_t q;
+        if (qf > 32767.0f) q = 32767;
+        else if (qf < -32768.0f) q = -32768;
+        else q = (int32_t)(qf >= 0 ? qf + 0.5f : qf - 0.5f);
+        if (y > 0.999f || y < -0.999f) d->clips++;
+        out[i] = (int16_t)q;
+        int aq = q < 0 ? -q : q;
+        if (aq > d->peak) d->peak = aq;
+        d->sumsq += (double)q * (double)q;
+        d->pos++;
+    }
+    return n;
+}
+
+/* Decode/filter more stream samples into the DRAM ring. Returns -1 on error. */
+static int stream_fill_ring(music_stream_t *st, stream_dsp_t *d, bool *eof) {
+    uint32_t wr = s_ring_wr;
+    uint32_t rd = s_ring_rd;
+    int ret = 0;
+    while (!*eof && (wr - rd) < PCM_RING_LEN) {
+        int room = (int)(PCM_RING_LEN - (wr - rd));
+        if (room > 128) room = 128;
+        int16_t pin[128], pout[128];
+        int got = music_stream_read(st, pin, room);
+        if (got < 0) { ret = -1; break; }
+        if (got == 0) {
+            *eof = true;
+            if (st->samples_decoded < st->sample_count) ret = -1;
+            break;
+        }
+        int lv = (int)s_vol;
+        if (lv < 0) lv = 0;
+        if (lv > 100) lv = 100;
+        d->gain = (float)lv / 100.0f;   /* SOUND VOLUME applies live while playing */
+        stream_dsp_process(d, pin, got, pout);
+        for (int i = 0; i < got; i++) {
+            s_pcm_ring[wr & PCM_RING_MASK] = pout[i];
+            wr++;
+        }
+    }
+    __sync_synchronize();
+    s_ring_wr = wr;
+    return ret;
+}
+
+/* Clear music-active/UI state unless a newer music job is already queued.
+ * Called from the audio_out task only. */
+static void music_finish_state(void) {
+    bool keep_new = false;
+    if (s_mtx) {
+        xSemaphoreTake(s_mtx, portMAX_DELAY);
+        keep_new = s_pending_valid && s_pending.type == JOB_MUSIC;
+        xSemaphoreGive(s_mtx);
+    }
+    if (!keep_new) {
+        s_cb_music = false;
+        s_music_pos = 0;
+        s_music_active = false;
+    }
+}
+
 static void run_job(const playjob_t *job, uint32_t token) {
     int vol = job_effective_vol(job);
     float gain = job->gain > 0.0f ? job->gain : 1.0f;
@@ -839,8 +955,44 @@ static void run_job(const playjob_t *job, uint32_t token) {
     s_render_gate_min_db = 0.0f;
     s_render_gate_pct = 0.0f;
     int out_n = 0;
+    bool is_music = (job->type == JOB_MUSIC);
     bool is_pcm = (job->type == JOB_PCM8 || job->type == JOB_PCM16);
-    if (is_pcm) {
+    music_stream_t mst;
+    stream_dsp_t mdsp;
+    bool music_eof = false;
+    int music_total = 0;
+    s_cb_music = false;
+    if (is_music) {
+        if (!music_stream_open(&mst)) {
+            ESP_LOGW(TAG, "music stream open failed");
+            music_finish_state();
+            return;
+        }
+        music_total = (int)mst.sample_count;
+        if (music_total <= 0) { music_finish_state(); return; }
+        if (token != s_control_seq) { music_finish_state(); return; }
+        update_stats_start(job->type, music_total, vol, gain);
+        s_render_peak = 0;
+        s_render_rms = 0.0f;
+        s_render_clip = 0;
+        stream_dsp_init(&mdsp, vol, music_total);
+        s_ring_wr = 0;
+        s_ring_rd = 0;
+        s_ring_feed_mark = 0;
+        s_ring_total = (uint32_t)music_total;
+        __sync_synchronize();
+        s_cb_len = (uint32_t)music_total;
+        s_cb_pos = 0;
+        s_cb_mode = CB_BUF;
+        s_music_pos = 0;
+        s_cb_music = true;
+        if (stream_fill_ring(&mst, &mdsp, &music_eof) < 0) {
+            ESP_LOGW(TAG, "music stream initial read failed");
+            music_finish_state();
+            return;
+        }
+        out_n = music_total;
+    } else if (is_pcm) {
         out_n = render_pcm(job, vol);
         if (out_n <= 0) {
             ESP_LOGW(TAG, "render empty/failed (type=%d)", job->type);
@@ -901,9 +1053,12 @@ static void run_job(const playjob_t *job, uint32_t token) {
 
     if (s_timer_running) {
         /* Preempted/back-to-back job: ISR is in STAGE_HOLD at mid baseline;
-         * source fields are ready, so start audio on the next 8 kHz tick. */
+         * source fields are ready, so start audio on the next OUT_RATE tick. */
         s_stop_req = false;
-        if (token != s_control_seq) return;
+        if (token != s_control_seq) {
+            if (is_music) music_finish_state();
+            return;
+        }
         __sync_synchronize();
         s_stage = STAGE_ACTIVE;
         __sync_synchronize();
@@ -935,6 +1090,7 @@ static void run_job(const playjob_t *job, uint32_t token) {
             s_cb_active = false;
             s_stage = STAGE_IDLE;
             if (s_idle_mode == BUZZER_IDLE_QUIET) output_off();
+            if (is_music) music_finish_state();
             return;
         }
         if (gptimer_start(s_gptimer) != ESP_OK) {
@@ -942,6 +1098,7 @@ static void run_job(const playjob_t *job, uint32_t token) {
             s_cb_active = false;
             s_stage = STAGE_IDLE;
             if (s_idle_mode == BUZZER_IDLE_QUIET) output_off();
+            if (is_music) music_finish_state();
             log_done(job->type, 0, job->n, vol, gain, 0, 0, 0, 1, 0, 0, 0);
             return;
         }
@@ -949,9 +1106,22 @@ static void run_job(const playjob_t *job, uint32_t token) {
     }
 
     /* Wait for the audio part to complete (ISR enters STAGE_HOLD at mid).
-     * For PCM keep the DRAM ring topped up while the ISR drains it. */
+     * For PCM/music keep the DRAM ring topped up while the ISR drains it. */
     while (!s_audio_done_flag) {
-        if (is_pcm) {
+        if (is_music) {
+            if (!music_eof) {
+                if (xSemaphoreTake(s_feed_sem, pdMS_TO_TICKS(10)) == pdTRUE) { }
+                if (stream_fill_ring(&mst, &mdsp, &music_eof) < 0) {
+                    ESP_LOGW(TAG, "music stream read error at %lu/%lu",
+                             (unsigned long)mst.samples_decoded,
+                             (unsigned long)mst.sample_count);
+                    s_stop_req = true;
+                    music_eof = true;
+                }
+            } else {
+                xSemaphoreTake(s_feed_sem, pdMS_TO_TICKS(10));
+            }
+        } else if (is_pcm) {
             if (xSemaphoreTake(s_feed_sem, pdMS_TO_TICKS(10)) == pdTRUE)
                 refill_pcm_ring();
             else
@@ -964,13 +1134,27 @@ static void run_job(const playjob_t *job, uint32_t token) {
     bool more;
     xSemaphoreTake(s_mtx, portMAX_DELAY);
     more = s_pending_valid;
+    bool keep_music = is_music && more && s_pending.type == JOB_MUSIC;
+    if (is_music && !keep_music) {
+        s_cb_music = false;
+        s_music_pos = 0;
+        s_music_active = false;
+    }
     xSemaphoreGive(s_mtx);
     if (!more) buzzer_enter_idle_hw();
-    int peak = is_pcm ? s_render_peak : s_cb_peak;
-    float rms = is_pcm ? s_render_rms : 0.0f;
-    int clips = s_cb_clip_out + (is_pcm ? s_render_clip : 0);
-    log_done(job->type, is_pcm ? out_n : (int)s_cb_audio_count,
-             job->n, vol, gain, s_cb_max_update_us, s_cb_max_late_us,
+    if (is_music) {
+        s_render_peak = mdsp.peak;
+        s_render_rms = mdsp.pos > 0 ? sqrtf((float)(mdsp.sumsq / (double)mdsp.pos)) : 0.0f;
+        s_render_clip = mdsp.clips;
+    }
+    int peak = is_pcm ? s_render_peak
+             : is_music ? (s_render_peak > s_cb_peak ? s_render_peak : s_cb_peak)
+             : s_cb_peak;
+    float rms = is_pcm ? s_render_rms : is_music ? s_render_rms : 0.0f;
+    int clips = s_cb_clip_out + ((is_pcm || is_music) ? s_render_clip : 0);
+    int played = is_music ? (int)s_cb_pos : is_pcm ? out_n : (int)s_cb_audio_count;
+    log_done(job->type, played, is_music ? music_total : job->n, vol, gain,
+             s_cb_max_update_us, s_cb_max_late_us,
              s_cb_late_count, s_cb_underrun, clips, peak, rms);
 }
 
@@ -1022,6 +1206,9 @@ static bool enqueue_job(const playjob_t *job) {
     s_control_seq++;
     s_stop_req = true;    /* interrupt current job (ignored if idle) */
     s_busy = true;
+    s_cb_music = false;
+    s_music_pos = 0;
+    s_music_active = (job->type == JOB_MUSIC);
     xSemaphoreGive(s_mtx);
     __sync_synchronize();
     xTaskNotifyGive(s_task);
@@ -1172,8 +1359,41 @@ void buzzer_off(void) {
     s_pending_valid = false;
     s_control_seq++;
     s_stop_req = true;
+    s_cb_music = false;
+    s_music_pos = 0;
+    s_music_active = false;
     xSemaphoreGive(s_mtx);
     __sync_synchronize();
+}
+
+bool buzzer_play_music(void) {
+    if (!s_task || !s_mtx) return false;
+    if ((int)s_vol <= 0) return false;
+    playjob_t j;
+    memset(&j, 0, sizeof j);
+    j.type = JOB_MUSIC;
+    j.n = 0;
+    j.rate = OUT_RATE;
+    j.gain = 1.0f;
+    j.eq = EQ_MUSIC;
+    j.min_vol = 0;
+    j.vol_override = -1;
+    return enqueue_job(&j);
+}
+
+bool buzzer_music_stop(void) {
+    if (!s_mtx) return false;
+    s_music_active = false;
+    buzzer_off();
+    return true;
+}
+
+bool buzzer_music_active(void) { return s_music_active; }
+
+uint32_t buzzer_music_position_ms(void) {
+    if (!s_music_active) return 0;
+    uint32_t s = s_music_pos;
+    return (uint32_t)(((uint64_t)s * 1000u) / OUT_RATE);
 }
 
 static void play_melody(const note_t *seq, int n, int timbre) {
@@ -1223,7 +1443,9 @@ bool buzzer_play_pcm16(const int16_t *pcm, int n, int rate_hz, float gain,
     j.n = n;
     j.rate = rate_hz;
     j.gain = gain;
-    j.eq = (eq_mode == BUZZER_EQ_MIC) ? EQ_MIC : (eq_mode == BUZZER_EQ_SPEECH ? EQ_SPEECH : EQ_FLAT);
+    j.eq = (eq_mode == BUZZER_EQ_MIC) ? EQ_MIC
+          : (eq_mode == BUZZER_EQ_SPEECH) ? EQ_SPEECH
+          : (eq_mode == BUZZER_EQ_MUSIC) ? EQ_MUSIC : EQ_FLAT;
     j.min_vol = min_vol;
     j.vol_override = -1;
     int eff = job_effective_vol(&j);
@@ -1240,7 +1462,7 @@ void buzzer_play_id(int id) {
     static const note_t fix[]     = {{784, 80}, {988, 80}, {1319, 180}};
     /* Carte Blanq & Maxx Power / Nils van Zandt - "33 Max Verstappen":
      * 128 bpm 4/4, 2-bar phrase = 8 beats = 3750 ms (beat = 468.75 ms),
-     * 3 full phrases = 11250 ms = 90000 samples @ 8 kHz.
+     * 3 full phrases = 11250 ms = 180000 samples @ 16 kHz.
      * Phrase onset grid (ms): A4 @ 0, A4 @ 352, A4 @ 703, E5 @ 938,
      * rest ~1.17 s, E5 @ 2109, E5 @ 2461, C5 @ 2813, B4 @ 3281,
      * next phrase @ 3750. Horn stabs A/E/C 220-260 ms, B 340 ms. */
