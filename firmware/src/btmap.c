@@ -35,8 +35,10 @@ static const char *TAG = "btmap";
 #define BT_MAX_PARTS 4000
 #define BT_TYPE_FRAME 5
 #define BT_TYPE_ALBUM 6
-#define BT_ALBUM_W 96
-#define BT_ALBUM_H 96
+#define BT_ALBUM_MAX 192
+#define BT_ALBUM_LEGACY 96
+#define BT_ALBUM_PIXELS (BT_ALBUM_MAX * BT_ALBUM_MAX)
+#define BT_ALBUM_BYTES (BT_ALBUM_PIXELS * 2)
 #define BT_DEVICE_NAME "RaceBrick"
 
 /* 6e400001-b5a3-f393-e0a9-e50e24dcca9e */
@@ -227,6 +229,13 @@ static bool decode_frame(const uint8_t *d, int n) {
     return true;
 }
 
+/* Accept both the new 192x192 cover and the legacy 96x96 cover. */
+static int album_dim_for_total(uint32_t total) {
+    if (total == (uint32_t)(BT_ALBUM_MAX * BT_ALBUM_MAX * 2)) return BT_ALBUM_MAX;
+    if (total == (uint32_t)(BT_ALBUM_LEGACY * BT_ALBUM_LEGACY * 2)) return BT_ALBUM_LEGACY;
+    return 0;
+}
+
 static uint32_t art_hash(const uint8_t *p, size_t n) {
     uint32_t h = 2166136261u;
     for (size_t i = 0; i < n; i++) h = (h ^ p[i]) * 16777619u;
@@ -280,8 +289,9 @@ static void finalize_album(const uint8_t *wire, uint32_t total) {
             ESP_LOGI(TAG, "album art duplicate hash=%08lx", (unsigned long)h);
         }
     }
-    s_album_w = BT_ALBUM_W;
-    s_album_h = BT_ALBUM_H;
+    int dim = album_dim_for_total(total);
+    s_album_w = dim;
+    s_album_h = dim;
     s_album_ready = true;
     if (s_cover_refresh_pending) {
         char ack[32];
@@ -306,7 +316,7 @@ static void finalize_album(const uint8_t *wire, uint32_t total) {
 static void handle_album_bulk(const uint8_t *b, int id, int parts, int seq,
                               uint32_t total, uint32_t off, int plen) {
     if (!s_album_wire) return;
-    if (total != (uint32_t)(BT_ALBUM_W * BT_ALBUM_H * 2)) {
+    if (!album_dim_for_total(total)) {
         reset_album_rx();
         return;
     }
@@ -919,14 +929,11 @@ void btmap_start(void) {
     s_front = heap_caps_malloc((size_t)BT_W * BT_H * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     s_back = heap_caps_malloc((size_t)BT_W * BT_H * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     s_wire = heap_caps_malloc(BT_FRAME_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    s_album_wire = heap_caps_malloc((size_t)BT_ALBUM_W * BT_ALBUM_H * 2,
+    s_album_wire = heap_caps_malloc(BT_ALBUM_BYTES,
                                     MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    s_album_px = heap_caps_malloc((size_t)BT_ALBUM_W * BT_ALBUM_H * 2,
-                                  MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    s_album_spare = heap_caps_malloc((size_t)BT_ALBUM_W * BT_ALBUM_H * 2,
-                                     MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    s_album_third = heap_caps_malloc((size_t)BT_ALBUM_W * BT_ALBUM_H * 2,
-                                     MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_album_px = heap_caps_malloc(BT_ALBUM_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_album_spare = heap_caps_malloc(BT_ALBUM_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_album_third = heap_caps_malloc(BT_ALBUM_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     s_lock = xSemaphoreCreateMutex();
     if (!s_front || !s_back || !s_wire || !s_album_wire || !s_album_px ||
         !s_album_spare || !s_album_third || !s_lock) {
@@ -1079,10 +1086,12 @@ uint16_t btmap_album_accent565(void) {
     if (s_album_accent_valid && s_album_accent_seq == s_album_seq) return s_album_accent;
 
     uint32_t cnt[C_COUNT] = {0};
-    uint32_t total = (uint32_t)BT_ALBUM_W * BT_ALBUM_H;
-    for (int y = 0; y < BT_ALBUM_H; y++) {
-        for (int x = 0; x < BT_ALBUM_W; x++) {
-            uint16_t c = s_album_px[y * BT_ALBUM_W + x];
+    int aw = s_album_w, ah = s_album_h;
+    if (aw <= 0 || ah <= 0) return 0;
+    uint32_t total = (uint32_t)aw * (uint32_t)ah;
+    for (int y = 0; y < ah; y++) {
+        for (int x = 0; x < aw; x++) {
+            uint16_t c = s_album_px[y * aw + x];
             int r = ((c >> 11) & 31) * 255 / 31;
             int g = ((c >> 5) & 63) * 255 / 63;
             int b = (c & 31) * 255 / 31;
@@ -1169,8 +1178,8 @@ void btmap_poll(void) {
 
 #ifdef ROW_DEBUG
 /* Bench-only synthetic album transfer test (dbgcon `arttest`): exercises
- * partial+ART0, same-id restart, gaps/duplicates, frame interleave and stale
- * duplicate chunks without needing a phone connection. */
+ * partial+ART0, same-id restart, gaps/duplicates, frame interleave, stale
+ * duplicate chunks and both 192x192 (new) / 96x96 (legacy) covers. */
 static void dbg_album_img(uint8_t *img, uint32_t total, uint8_t seed) {
     for (uint32_t i = 0; i < total; i++)
         img[i] = (uint8_t)(seed + i * 17u + (i >> 7) * 5u);
@@ -1197,14 +1206,26 @@ static int dbg_album_chunk(const uint8_t *img, uint32_t total, int id, int capb,
     memcpy(pkt + 15, img + off, (size_t)plen);
     return plen;
 }
+static void dbg_write_line(const char *s) {
+    handle_write((const uint8_t *)s, (int)strlen(s));
+}
+static void dbg_album_send(const uint8_t *img, uint32_t total, int id, int capb,
+                           int parts, uint8_t *pkt) {
+    for (int sq = 0; sq < parts; sq++) {
+        int cn = dbg_album_chunk(img, total, id, capb, sq, parts, pkt);
+        handle_bulk(pkt, 15 + cn);
+    }
+}
 bool btmap_dbg_album_rx_test(char *out, int cap) {
     if (!s_album_wire || !s_album_px || !s_album_spare || !s_album_third) {
         if (out && cap > 0) snprintf(out, (size_t)cap, "no buffers");
         return false;
     }
-    const uint32_t total = (uint32_t)(BT_ALBUM_W * BT_ALBUM_H * 2);
+    const uint32_t total = (uint32_t)BT_ALBUM_MAX * BT_ALBUM_MAX * 2;
+    const uint32_t total96 = (uint32_t)BT_ALBUM_LEGACY * BT_ALBUM_LEGACY * 2;
     const int capb = 200;
     const int parts = (int)((total + capb - 1) / capb);
+    const int parts96 = (int)((total96 + capb - 1) / capb);
     uint8_t *A = heap_caps_malloc(total, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     uint8_t *B = heap_caps_malloc(total, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     uint8_t *C = heap_caps_malloc(total, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -1218,11 +1239,12 @@ bool btmap_dbg_album_rx_test(char *out, int cap) {
     dbg_album_img(B, total, 0x53);
     dbg_album_img(C, total, 0xA6);
     uint32_t hA = art_hash(A, total), hB = art_hash(B, total), hC = art_hash(C, total);
+    uint32_t hD96 = art_hash(A, total96);
     bool ok = true;
     char fail[64] = "";
     const uint8_t clr[7] = {'M', ',', 'A', 'R', 'T', ',', '0'};
 
-    /* 1) old partial id=1 -> M,ART,0 -> new full cover B same id. */
+    /* 1) old partial id=1 -> M,ART,0 -> new full 192 cover B same id. */
     handle_write(clr, 7);
     for (int sq = 0; sq < parts / 2; sq++) {
         int cn = dbg_album_chunk(A, total, 1, capb, sq, parts, pkt);
@@ -1230,11 +1252,9 @@ bool btmap_dbg_album_rx_test(char *out, int cap) {
     }
     if (s_album_ready) { ok = false; snprintf(fail, sizeof fail, "partial displayed"); }
     handle_write(clr, 7);
-    for (int sq = 0; ok && sq < parts; sq++) {
-        int cn = dbg_album_chunk(B, total, 1, capb, sq, parts, pkt);
-        handle_bulk(pkt, 15 + cn);
-    }
-    if (ok && (!s_album_ready || art_hash((const uint8_t *)s_album_px, total) != hB)) {
+    dbg_album_send(B, total, 1, capb, parts, pkt);
+    if (ok && (!s_album_ready || s_album_w != BT_ALBUM_MAX ||
+               art_hash((const uint8_t *)s_album_px, total) != hB)) {
         ok = false; snprintf(fail, sizeof fail, "ART0 same-id mixed");
     }
 
@@ -1244,11 +1264,9 @@ bool btmap_dbg_album_rx_test(char *out, int cap) {
             int cn = dbg_album_chunk(A, total, 1, capb, sq, parts, pkt);
             handle_bulk(pkt, 15 + cn);
         }
-        for (int sq = 0; sq < parts; sq++) {
-            int cn = dbg_album_chunk(C, total, 1, capb, sq, parts, pkt);
-            handle_bulk(pkt, 15 + cn);
-        }
-        if (!s_album_ready || art_hash((const uint8_t *)s_album_px, total) != hC) {
+        dbg_album_send(C, total, 1, capb, parts, pkt);
+        if (!s_album_ready || s_album_w != BT_ALBUM_MAX ||
+            art_hash((const uint8_t *)s_album_px, total) != hC) {
             ok = false; snprintf(fail, sizeof fail, "same-id restart mixed");
         }
     }
@@ -1259,7 +1277,7 @@ bool btmap_dbg_album_rx_test(char *out, int cap) {
         int cn = dbg_album_chunk(A, total, 2, capb, 0, parts, pkt);
         handle_bulk(pkt, 15 + cn);
         for (int sq = 2; sq < parts; sq++) {
-            int cn = dbg_album_chunk(A, total, 2, capb, sq, parts, pkt);
+            cn = dbg_album_chunk(A, total, 2, capb, sq, parts, pkt);
             handle_bulk(pkt, 15 + cn);
         }
         cn = dbg_album_chunk(A, total, 2, capb, 0, parts, pkt);
@@ -1267,11 +1285,9 @@ bool btmap_dbg_album_rx_test(char *out, int cap) {
         if (s_album_ready) { ok = false; snprintf(fail, sizeof fail, "gap displayed"); }
     }
     if (ok) {
-        for (int sq = 0; sq < parts; sq++) {
-            int cn = dbg_album_chunk(A, total, 2, capb, sq, parts, pkt);
-            handle_bulk(pkt, 15 + cn);
-        }
-        if (!s_album_ready || art_hash((const uint8_t *)s_album_px, total) != hA) {
+        dbg_album_send(A, total, 2, capb, parts, pkt);
+        if (!s_album_ready || s_album_w != BT_ALBUM_MAX ||
+            art_hash((const uint8_t *)s_album_px, total) != hA) {
             ok = false; snprintf(fail, sizeof fail, "gap retry mixed");
         }
     }
@@ -1288,10 +1304,11 @@ bool btmap_dbg_album_rx_test(char *out, int cap) {
         handle_bulk(pkt, 15 + cn);
         handle_bulk(fpkt, 15 + 16);   /* frame partial seq0 of 2 */
         for (int sq = 1; sq < parts; sq++) {
-            int cn = dbg_album_chunk(B, total, 3, capb, sq, parts, pkt);
+            cn = dbg_album_chunk(B, total, 3, capb, sq, parts, pkt);
             handle_bulk(pkt, 15 + cn);
         }
-        if (!s_album_ready || art_hash((const uint8_t *)s_album_px, total) != hB) {
+        if (!s_album_ready || s_album_w != BT_ALBUM_MAX ||
+            art_hash((const uint8_t *)s_album_px, total) != hB) {
             ok = false; snprintf(fail, sizeof fail, "frame interleave broke album");
         }
     }
@@ -1300,8 +1317,32 @@ bool btmap_dbg_album_rx_test(char *out, int cap) {
     if (ok) {
         int cn = dbg_album_chunk(A, total, 3, capb, 0, parts, pkt);
         handle_bulk(pkt, 15 + cn);
-        if (!s_album_ready || art_hash((const uint8_t *)s_album_px, total) != hB) {
+        if (!s_album_ready || s_album_w != BT_ALBUM_MAX ||
+            art_hash((const uint8_t *)s_album_px, total) != hB) {
             ok = false; snprintf(fail, sizeof fail, "duplicate polluted");
+        }
+    }
+
+    /* 6) legacy 96x96 cover still accepted and displayed at 96x96. */
+    if (ok) {
+        handle_write(clr, 7);
+        dbg_album_send(A, total96, 4, capb, parts96, pkt);
+        if (!s_album_ready || s_album_w != BT_ALBUM_LEGACY || s_album_h != BT_ALBUM_LEGACY ||
+            art_hash((const uint8_t *)s_album_px, total96) != hD96) {
+            ok = false; snprintf(fail, sizeof fail, "legacy 96 failed");
+        }
+    }
+
+    /* 7) partial 192 then new 96 cover from seq0 (new total) replaces it. */
+    if (ok) {
+        for (int sq = 0; sq < parts / 2; sq++) {
+            int cn = dbg_album_chunk(C, total, 5, capb, sq, parts, pkt);
+            handle_bulk(pkt, 15 + cn);   /* partial 192 */
+        }
+        dbg_album_send(B, total96, 5, capb, parts96, pkt);
+        if (!s_album_ready || s_album_w != BT_ALBUM_LEGACY ||
+            art_hash((const uint8_t *)s_album_px, total96) != art_hash(B, total96)) {
+            ok = false; snprintf(fail, sizeof fail, "192 offset 96 mixed");
         }
     }
 
@@ -1310,10 +1351,80 @@ bool btmap_dbg_album_rx_test(char *out, int cap) {
     free(A); free(B); free(C); free(pkt);
     if (out && cap > 0) {
         snprintf(out, (size_t)cap,
-                 "album_rx_test ok=%d %s A=%08lx B=%08lx C=%08lx",
+                 "album_rx_test ok=%d %s 192[A=%08lx B=%08lx C=%08lx] 96[D=%08lx]",
                  ok ? 1 : 0, ok ? "-" : fail,
-                 (unsigned long)hA, (unsigned long)hB, (unsigned long)hC);
+                 (unsigned long)hA, (unsigned long)hB, (unsigned long)hC,
+                 (unsigned long)hD96);
     }
     return ok;
+}
+
+/* Bench-only visual demo for MEDIA screenshots: `artdemo 192|96` injects a
+ * synthetic cover + metadata/lyrics/progress through the normal handlers
+ * (never persisted); `artdemo off` clears them again. */
+static void dbg_demo_img(uint8_t *img, int dim) {
+    for (int y = 0; y < dim; y++) {
+        for (int x = 0; x < dim; x++) {
+            int r = x * 255 / (dim - 1);
+            int g = y * 255 / (dim - 1);
+            int b = ((x * 2 / dim) ^ (y * 2 / dim)) ? 230 : 50;
+            int dx = x - dim / 2, dy = y - dim / 2;
+            if (dx * dx + dy * dy < (dim / 4) * (dim / 4)) { r = 240; g = 220; b = 40; }
+            if ((x % 16 == 0) || (y % 16 == 0)) { r /= 2; g /= 2; b /= 2; }
+            uint16_t c = (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+            img[(y * dim + x) * 2] = (uint8_t)(c & 0xFF);
+            img[(y * dim + x) * 2 + 1] = (uint8_t)(c >> 8);
+        }
+    }
+}
+bool btmap_dbg_media_demo(int dim) {
+    const uint8_t clr[7] = {'M', ',', 'A', 'R', 'T', ',', '0'};
+    if (dim != BT_ALBUM_MAX && dim != BT_ALBUM_LEGACY) {
+        handle_write(clr, 7);
+        s_media_playing = false;
+        s_media_pos_ms = 0;
+        s_media_dur_ms = 0;
+        s_media_vol = -1;
+        s_media_volmax = 0;
+        s_media_title[0] = 0;
+        s_media_artist[0] = 0;
+        s_media_album[0] = 0;
+        snprintf(s_media_lyric_src, sizeof s_media_lyric_src, "NONE");
+        s_media_lyric_mode = 0;
+        memset(s_media_lyrics, 0, sizeof(s_media_lyrics));
+        s_media_lyric_active = 0;
+        s_media_lyrics_valid = false;
+        s_album_w = s_album_h = 0;
+        s_album_accent_valid = false;
+        reset_rx();
+        return true;
+    }
+    if (!s_album_wire || !s_album_px) return false;
+    const uint32_t total = (uint32_t)dim * dim * 2;
+    const int capb = 240;
+    const int parts = (int)((total + capb - 1) / capb);
+    uint8_t *img = heap_caps_malloc(total, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    uint8_t *pkt = heap_caps_malloc(15 + capb, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!img || !pkt) {
+        if (img) free(img);
+        if (pkt) free(pkt);
+        return false;
+    }
+    dbg_demo_img(img, dim);
+    handle_write(clr, 7);
+    dbg_album_send(img, total, 77, capb, parts, pkt);
+    free(img);
+    free(pkt);
+    dbg_write_line("M,TITLE,Midnight City");
+    dbg_write_line("M,ARTIST,M83");
+    dbg_write_line("M,ALBUM,Hurry Up We're Dreaming");
+    dbg_write_line("M,LYRICSRC,NETEASE");
+    dbg_write_line("M,LYRIC,0,We're driving through the night");
+    dbg_write_line("M,LYRIC,1,穿过霓虹与海风 until the morning light");
+    dbg_write_line("M,LYRICPOS,0");
+    dbg_write_line("M,VOL,18,30");
+    dbg_write_line("M,POS,96000,215000");
+    dbg_write_line("M,STATE,1");
+    return s_album_ready && s_album_w == dim && s_album_h == dim;
 }
 #endif

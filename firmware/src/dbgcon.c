@@ -9,6 +9,7 @@ typedef int dbgcon_unused_t;
 #include "app.h"
 #include "gfx.h"
 #include "theme.h"
+#include "i18n.h"
 #include "rowing.h"
 #include "row_store.h"
 #include "rowsim.h"
@@ -105,7 +106,8 @@ static void cmd_help(void) {
            "      micstat | audio | audio idle [quiet|mid|fast] | micrec [sec] | micplay [gain] | micloop [sec] | micdump [off] [cnt]\n"
            "      tone <hz> <ms> [vol] | vol [0..100]\n"
            "      music play|stop|status|verify | music upload <bytes> <crc32>\n"
-           "      outmode [headphone|speaker] | arttest | powersave [0|1] | wifi status | 4g status | sys | heapcheck\n");
+           "      outmode [headphone|speaker] | arttest | artdemo [96|192|off] | uistyle [0|1] | lang [0|1]\n"
+           "      powersave [0|1] | wifi status | 4g status | sys | heapcheck\n");
 }
 
 static void cmd_row(void) {
@@ -1872,16 +1874,45 @@ static void dispatch(char *cmd) {
     }
     if (!strcmp(cmd, "theme")) {
         char *a = strtok(NULL, " \t");
-        g.theme_light = (a && atoi(a)) ? 1 : 0;
-        theme_set(g.theme_light);
+        if (a) {
+            g.theme_light = atoi(a) ? 1 : 0;
+            theme_set(g.theme_light);
+        }
         printf("theme %d\n", g.theme_light);
         return;
     }
     if (!strcmp(cmd, "arttest")) {
-        char out[160];
+        char out[240];
         bool ok = btmap_dbg_album_rx_test(out, sizeof out);
         printf("ARTTEST %s\n", out);
         (void)ok;
+        return;
+    }
+    if (!strcmp(cmd, "artdemo")) {
+        char *a = strtok(NULL, " \t");
+        int dim = (a && !strcmp(a, "96")) ? 96 :
+                  (a && !strcmp(a, "off")) ? 0 : 192;
+        bool ok = btmap_dbg_media_demo(dim);
+        printf("ARTDEMO dim=%d ok=%d\n", dim, ok ? 1 : 0);
+        return;
+    }
+    if (!strcmp(cmd, "uistyle")) {
+        char *a = strtok(NULL, " \t");
+        if (a) {
+            g.ui_style = atoi(a) ? 1 : 0;
+            theme_set_style(g.ui_style);
+            gfx_set_font(g.ui_style);
+        }
+        printf("UISTYLE %d\n", g.ui_style);
+        return;
+    }
+    if (!strcmp(cmd, "lang")) {
+        char *a = strtok(NULL, " \t");
+        if (a) {
+            g.set_lang = atoi(a) ? 1 : 0;
+            i18n_set_lang(g.set_lang);
+        }
+        printf("LANG %d\n", g.set_lang);
         return;
     }
     if (!strcmp(cmd, "outmode")) {

@@ -3080,86 +3080,6 @@ static void render_phone(void) {
 }
 
 /* ================= MEDIA (phone Bluetooth playback control) ================= */
-static int s_media_hit = -1;
-static int64_t s_media_hit_us = 0;
-
-static bool media_pressed(int idx) {
-    return s_media_hit == idx && (esp_timer_get_time() - s_media_hit_us) < 220000;
-}
-
-static void media_circle(int cx, int cy, int r, bool pressed) {
-    uint16_t fill = pressed ? PAL.seltint : PAL.panel;
-    uint16_t ring = pressed ? PAL.yellow : PAL.cyan;
-    gfx_disc(cx, cy, r, fill);
-    gfx_circle(cx, cy, r, ring);
-    gfx_circle(cx, cy, r - 1, ring);
-}
-
-static void media_prev_icon(int cx, int cy, uint16_t c) {
-    int a1[3] = { cx - 18, cx - 5, cx - 5 };
-    int b1[3] = { cy, cy - 13, cy + 13 };
-    int a2[3] = { cx - 4, cx + 9, cx + 9 };
-    int b2[3] = { cy, cy - 13, cy + 13 };
-    gfx_poly_fill(a1, b1, 3, c);
-    gfx_poly_fill(a2, b2, 3, c);
-}
-
-static void media_next_icon(int cx, int cy, uint16_t c) {
-    int a1[3] = { cx + 18, cx + 5, cx + 5 };
-    int b1[3] = { cy, cy - 13, cy + 13 };
-    int a2[3] = { cx + 4, cx - 9, cx - 9 };
-    int b2[3] = { cy, cy - 13, cy + 13 };
-    gfx_poly_fill(a1, b1, 3, c);
-    gfx_poly_fill(a2, b2, 3, c);
-}
-
-/* Flat wide chevrons for the glass transport bar. */
-static void media_flat_prev(int cx, int cy, uint16_t c) {
-    int height = 6;
-    int a1[3] = {cx - 15, cx - 6, cx - 6};
-    int b1[3] = {cy, cy - height, cy + height};
-    int a2[3] = {cx - 4, cx + 5, cx + 5};
-    int b2[3] = {cy, cy - height, cy + height};
-    gfx_poly_fill(a1, b1, 3, c);
-    gfx_poly_fill(a2, b2, 3, c);
-}
-static void media_flat_next(int cx, int cy, uint16_t c) {
-    int height = 6;
-    int a1[3] = {cx + 15, cx + 6, cx + 6};
-    int b1[3] = {cy, cy - height, cy + height};
-    int a2[3] = {cx + 4, cx - 5, cx - 5};
-    int b2[3] = {cy, cy - height, cy + height};
-    gfx_poly_fill(a1, b1, 3, c);
-    gfx_poly_fill(a2, b2, 3, c);
-}
-
-static void media_flat_play(int cx, int cy, uint16_t c) {
-    int ax[3] = {cx - 6, cx - 6, cx + 8};
-    int ay[3] = {cy - 8, cy + 8, cy};
-    gfx_poly_fill(ax, ay, 3, c);
-}
-static void media_flat_pause(int cx, int cy, uint16_t c) {
-    gfx_fill(cx - 7, cy - 8, 5, 16, c);
-    gfx_fill(cx + 2, cy - 8, 5, 16, c);
-}
-
-static void media_play_icon(int cx, int cy, uint16_t c) {
-    int ax[3] = { cx - 8, cx - 8, cx + 17 };
-    int ay[3] = { cy - 15, cy + 15, cy };
-    gfx_poly_fill(ax, ay, 3, c);
-}
-
-static void media_pause_icon(int cx, int cy, uint16_t c) {
-    gfx_fill(cx - 11, cy - 14, 8, 28, c);
-    gfx_fill(cx + 3, cy - 14, 8, 28, c);
-}
-
-#define MEDIA_COVER_W 240
-#define MEDIA_COVER_H 240
-static uint16_t *s_cover_cache;
-static uint32_t s_cover_seq;
-static uint16_t s_cover_bg;
-
 static inline uint16_t blend565(uint16_t fg, uint16_t bg, int a) { /* a: 0..256 */
     int fr = (fg >> 11) & 31, fgc = (fg >> 5) & 63, fb = fg & 31;
     int br = (bg >> 11) & 31, bgc = (bg >> 5) & 63, bb = bg & 31;
@@ -3167,35 +3087,6 @@ static inline uint16_t blend565(uint16_t fg, uint16_t bg, int a) { /* a: 0..256 
     int g = (fgc * a + bgc * (256 - a)) >> 8;
     int b = (fb * a + bb * (256 - a)) >> 8;
     return (uint16_t)((r << 11) | (g << 5) | b);
-}
-
-static const uint16_t *media_cover_cache(int *w, int *h) {
-    int iw = 0, ih = 0;
-    const uint16_t *art = btmap_album_art(&iw, &ih);
-    if (!art || iw <= 0 || ih <= 0) return NULL;
-    uint32_t seq = btmap_album_art_seq();
-    if (!s_cover_cache) {
-        s_cover_cache = (uint16_t *)heap_caps_malloc(MEDIA_COVER_W * MEDIA_COVER_H * 2,
-                                                     MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        if (!s_cover_cache) return NULL;
-    }
-    if (seq != s_cover_seq || s_cover_bg != PAL.stage) {
-        s_cover_seq = seq;
-        s_cover_bg = PAL.stage;
-        for (int y = 0; y < MEDIA_COVER_H; y++) {
-            int sy = y * ih / MEDIA_COVER_H;
-            const uint16_t *row = art + sy * iw;
-            for (int x = 0; x < MEDIA_COVER_W; x++) {
-                int sx = x * iw / MEDIA_COVER_W;
-                /* left fully opaque, right ~90% transparent */
-                int a = 256 - (x * 230) / (MEDIA_COVER_W - 1);
-                s_cover_cache[y * MEDIA_COVER_W + x] = blend565(row[sx], PAL.stage, a);
-            }
-        }
-    }
-    if (w) *w = MEDIA_COVER_W;
-    if (h) *h = MEDIA_COVER_H;
-    return s_cover_cache;
 }
 
 static int media_char_w(int scale) {
@@ -3289,14 +3180,6 @@ static uint16_t media_bg_color(void) {
     return out;
 }
 
-static void media_glass_box(int x, int y, int w, int h, bool pressed) {
-    /* Simulated liquid glass: dark translucent tint + bright top edge. */
-    gfx_fill(x, y, w, h, pressed ? PAL.seltint : PAL.surface);
-    gfx_fill(x + 1, y + 1, w - 2, h / 2, PAL.surface2);
-    gfx_hline(x + 2, y + 2, w - 4, PAL.line2);
-    gfx_rect(x, y, w, h, pressed ? PAL.cyan : PAL.line);
-}
-
 static void media_clock(char *out, int cap, int ms) {
     if (ms < 0) ms = 0;
     int total = (ms + 500) / 1000;
@@ -3342,11 +3225,10 @@ static void media_lyric_menu(void) {
 }
 
 static void media_exec(const char *cmd, const char *msg, int hit) {
-    ESP_LOGI("media", "exec %s (hit=%d) bt_subscribed=%d", cmd, hit,
+    (void)hit;
+    ESP_LOGI("media", "exec %s bt_subscribed=%d", cmd,
              btmap_subscribed() ? 1 : 0);
     if (!btmap_subscribed()) { app_toast("NO BT LINK"); return; }
-    s_media_hit = hit;
-    s_media_hit_us = esp_timer_get_time();
     btmap_media_cmd(cmd);
     app_toast(msg);
 }
@@ -3372,46 +3254,41 @@ static void render_media(void) {
         return;
     }
     gfx_fill(0, 0, CW, CH, media_bg_color());
-    {
-        const char *hint = i18n_tr("PUSH PLAY 2x NEXT 3x PREV");
-        char hb[64];
-        int avail = app_top_chrome_left() - 8 - 4;
-        if (avail < 80) avail = 80;
-        fit_text_width(hb, sizeof hb, hint, avail, 0);
-        gfx_text(8, 1, hb, PAL.dim, 0);
-    }
-    bool playing = btmap_media_playing();
     uint16_t accent = btmap_album_accent565();
     uint16_t bar_col = accent ? accent :
         (btmap_album_black_dominant() ? PAL.white : PAL.cyan);
 
-    /* Original-size cover, top-left. */
-    int ax = 14, ay = 14, aw = 96, ah = 96;
+    /* 128x128 logical cover, top-left. The source is 192x192 (or legacy
+     * 96x96); gfx_blit_rect scales it straight from the PSRAM cover into the
+     * framebuffer without per-frame allocation. */
+    const int ax = 12, ay = 6, aw = 128, ah = 128;
     int iw = 0, ih = 0;
     const uint16_t *art = btmap_album_art(&iw, &ih);
-    bool art_ok = art && iw == aw && ih == ah;
+    bool art_ok = art && iw > 0 && ih > 0 && iw == ih && (iw == 96 || iw == 192);
     static bool dbg_art_ok;
     static uint32_t dbg_art_seq = 0xFFFFFFFFu;
+    static int dbg_art_dim;
     uint32_t art_seq = btmap_album_art_seq();
-    if (art_ok != dbg_art_ok || (art_ok && art_seq != dbg_art_seq)) {
+    if (art_ok != dbg_art_ok || (art_ok && art_seq != dbg_art_seq) || iw != dbg_art_dim) {
         dbg_art_ok = art_ok;
         dbg_art_seq = art_seq;
-        ESP_LOGI("media", "cover draw ok=%d seq=%lu art=%p %dx%d",
-                 art_ok, (unsigned long)art_seq, (const void *)art, iw, ih);
+        dbg_art_dim = iw;
+        ESP_LOGI("media", "cover draw ok=%d seq=%lu art=%p %dx%d -> %dx%d",
+                 art_ok, (unsigned long)art_seq, (const void *)art, iw, ih, aw, ah);
     }
     if (art_ok) {
-        gfx_blit(ax, ay, art, iw, ih, iw);
+        gfx_blit_rect(ax, ay, art, iw, ih, iw, aw, ah);
     } else {
         gfx_fill(ax, ay, aw, ah, PAL.panel);
         gfx_rect(ax, ay, aw, ah, PAL.line);
-        gfx_disc(ax + aw / 2, ay + ah / 2, 26, PAL.surface2);
-        gfx_circle(ax + aw / 2, ay + ah / 2, 26, PAL.dim);
+        gfx_disc(ax + aw / 2, ay + ah / 2, 30, PAL.surface2);
+        gfx_circle(ax + aw / 2, ay + ah / 2, 30, PAL.dim);
         gfx_disc(ax + aw / 2, ay + ah / 2, 5, PAL.cyan);
-        gfx_text_center(ax + aw / 2, ay + ah - 13, "NO ART", PAL.dim, 0);
+        gfx_text_center(ax + aw / 2, ay + ah - 15, "NO ART", PAL.dim, 0);
     }
     gfx_rect(ax, ay, aw, ah, PAL.line2);
 
-    /* Temporary cover diagnostics: source and actual framebuffer checksums. */
+    /* Cover diagnostics (source and rendered region checksums, 1 Hz). */
     static int64_t cover_dbg_us;
     int64_t cover_now = esp_timer_get_time();
     if (cover_now - cover_dbg_us > 1000000LL) {
@@ -3419,7 +3296,8 @@ static void render_media(void) {
         uint32_t src_h = 2166136261u, scr_h = 2166136261u;
         if (art_ok) {
             const uint8_t *sp = (const uint8_t *)art;
-            for (int i = 0; i < aw * ah * 2; i++) src_h = (src_h ^ sp[i]) * 16777619u;
+            int src_bytes = iw * ih * 2;
+            for (int i = 0; i < src_bytes; i++) src_h = (src_h ^ sp[i]) * 16777619u;
             const uint16_t *fb = gfx_fb();
             int pax = (int)lroundf((float)ax * UI_SCALE);
             int pay = (int)lroundf((float)ay * UI_SCALE);
@@ -3434,26 +3312,28 @@ static void render_media(void) {
                 for (int i = 0; i < paw * 2; i++) scr_h = (scr_h ^ rp[i]) * 16777619u;
             }
         }
-        ESP_LOGI("media", "cover dbg ok=%d seq=%lu src=%08lx scr=%08lx",
-                 art_ok, (unsigned long)art_seq, (unsigned long)src_h, (unsigned long)scr_h);
+        ESP_LOGI("media", "cover dbg ok=%d seq=%lu dim=%d src=%08lx scr=%08lx",
+                 art_ok, (unsigned long)art_seq, iw, (unsigned long)src_h,
+                 (unsigned long)scr_h);
     }
 
-    /* Metadata stays in the current column, enlarged; long values scroll. */
-    int rx = ax + aw + 14, rw = CW - rx - 40;
+    /* Metadata column: title/artist/album/lyric source; starts below the
+     * top-right chrome (4G/WiFi/battery) and leaves room for the volume rail. */
+    int rx = ax + aw + 12, rw = CW - rx - 32;
+    if (rw < 60) rw = 60;
     const char *title = btmap_media_title();
     const char *artist = btmap_media_artist();
     const char *album = btmap_media_album();
     gfx_set_cn_size(20);
     media_scroll_text(title[0] ? title : "NO TRACK", rx, 24, rw, 2, PAL.white);
-    gfx_set_cn_size(16);
-    media_scroll_text(artist[0] ? artist : "UNKNOWN ARTIST", rx, 48, rw, 1, PAL.text2);
-    media_scroll_text(album, rx, 66, rw, 1, PAL.dim);
     gfx_set_cn_size(0);
+    media_scroll_text(artist[0] ? artist : "UNKNOWN ARTIST", rx, 49, rw, 1, PAL.text2);
+    media_scroll_text(album, rx, 65, rw, 1, PAL.dim);
     const char *lyr_src = btmap_media_lyric_src();
     snprintf(b, sizeof b, "LYR:%s", (lyr_src && lyr_src[0]) ? lyr_src : "--");
-    gfx_text(rx, 84, b, PAL.dim, 0);
+    gfx_text(rx, 82, b, PAL.dim, 0);
 
-    /* Volume rail, right, above lyrics. */
+    /* Volume rail, right, above the lyrics area. */
     int vol = -1, vmax = 0;
     if (btmap_media_volume(&vol, &vmax)) {
         int pct = (vol * 100 + vmax / 2) / vmax;
@@ -3467,47 +3347,40 @@ static void render_media(void) {
         gfx_text_right(CW - 14, vy + vh + 4, b, bar_col, 0);
     }
 
-    /* Current and next lyric, full width, wrapped without truncation. The
-     * current line is stable at double size; the next line is single size. */
+    /* Lyrics below the 128 px cover: current line (CN24 / scale-2, up to two
+     * wrapped lines, 24 px line pitch) + next line (single size, ~12-16 px),
+     * ending above the bottom progress time/bar. */
     int ly_active = 0;
     char lyrics[5][192];
+    const int ly0 = ay + ah + 6;              /* 140 */
     if (btmap_media_lyrics(&ly_active, lyrics)) {
         const char *cur = lyrics[ly_active];
         const char *next = (ly_active + 1 < 5) ? lyrics[ly_active + 1] : "";
-        const int ly0 = ay + ah + 12;
         gfx_set_cn_size(24);
-        int lines = media_wrap(cur, 10, ly0, CW - 20, 2, 2, 25, PAL.cyan);
-        int ny = ly0 + lines * 25 + 4;
-        gfx_set_cn_size(20);
-        if (next[0]) media_wrap(next, 10, ny, CW - 20, 1, 1, 20, PAL.dim);
+        int lines = media_wrap(cur, 10, ly0, CW - 20, 2, 2, 24, PAL.cyan);
+        int ny = ly0 + lines * 24 + 3;
         gfx_set_cn_size(0);
+        if (next[0]) media_wrap(next, 10, ny, CW - 20, 1, 1, 18, PAL.dim);
     } else {
-        gfx_text(10, ay + ah + 14, "NO LYRICS", PAL.dim, 0);
+        gfx_text(10, ly0, "NO LYRICS", PAL.dim, 0);
     }
 
-    /* Low, full-width progress immediately above the transport row. */
+    /* Progress only (transport buttons removed): time labels + bar at the
+     * bottom edge, clear of the lyrics above. */
     int pos = 0, dur = 0;
     if (btmap_media_progress(&pos, &dur)) {
         char tb[20];
         media_clock(tb, sizeof tb, pos);
-        gfx_text(10, CH - 66, tb, PAL.dim, 0);
+        gfx_text(10, CH - 32, tb, PAL.dim, 0);
         media_clock(tb, sizeof tb, dur);
-        gfx_text_right(CW - 14, CH - 66, tb, PAL.dim, 0);
-        gfx_fill(10, CH - 54, CW - 20, 5, PAL.surface2);
-        gfx_fill(10, CH - 54, ((CW - 20) * pos) / dur, 5, bar_col);
-        gfx_rect(10, CH - 54, CW - 20, 5, PAL.line);
+        gfx_text_right(CW - 10, CH - 32, tb, PAL.dim, 0);
+        if (pos < 0) pos = 0;
+        if (pos > dur) pos = dur;
+        int pw = CW - 20;
+        gfx_fill(10, CH - 20, pw, 5, PAL.surface2);
+        gfx_fill(10, CH - 20, (pw * pos) / dur, 5, bar_col);
+        gfx_rect(10, CH - 20, pw, 5, PAL.line);
     }
-
-    /* Flat glass transport row, near the bottom edge. */
-    const int by = CH - 40, bh = 28, gap = 16;
-    const int bw = (CW - 24 - gap * 2) / 3;
-    const int bx0 = (CW - (bw * 3 + gap * 2)) / 2;
-    int bx[3] = { bx0, bx0 + bw + gap, bx0 + 2 * (bw + gap) };
-    for (int i = 0; i < 3; i++) media_glass_box(bx[i], by, bw, bh, media_pressed(i));
-    media_flat_prev(bx[0] + bw / 2, by + bh / 2, media_pressed(0) ? PAL.yellow : PAL.white);
-    media_flat_next(bx[2] + bw / 2, by + bh / 2, media_pressed(2) ? PAL.yellow : PAL.white);
-    if (playing) media_flat_pause(bx[1] + bw / 2, by + bh / 2, media_pressed(1) ? PAL.yellow : PAL.white);
-    else media_flat_play(bx[1] + bw / 2, by + bh / 2, media_pressed(1) ? PAL.yellow : PAL.white);
 
     if (s_lyr_menu) media_lyric_menu();
 }
@@ -3804,31 +3677,36 @@ static void render_imu_calib(void) {
 }
 
 /* ================= STATIC COVER TEST ================= */
-#define COVER_TEST_W 96
+#define COVER_TEST_MAX 192
 static uint16_t *s_cover_test_buf;
 static bool s_cover_test_placeholder;
+static int s_cover_test_dim = 96;
 
 static void cover_test_capture(void) {
     if (!s_cover_test_buf) {
         s_cover_test_buf = (uint16_t *)heap_caps_malloc(
-            COVER_TEST_W * COVER_TEST_W * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            COVER_TEST_MAX * COVER_TEST_MAX * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     }
     if (!s_cover_test_buf) return;
     int iw = 0, ih = 0;
     const uint16_t *art = btmap_album_art(&iw, &ih);
-    if (art && iw == COVER_TEST_W && ih == COVER_TEST_W) {
-        memcpy(s_cover_test_buf, art, COVER_TEST_W * COVER_TEST_W * 2);
+    if (art && iw == ih && (iw == 96 || iw == COVER_TEST_MAX)) {
+        s_cover_test_dim = iw;
+        memcpy(s_cover_test_buf, art, (size_t)iw * ih * 2);
         s_cover_test_placeholder = false;
-        ESP_LOGI("media", "cover test captured seq=%lu", (unsigned long)btmap_album_art_seq());
+        ESP_LOGI("media", "cover test captured seq=%lu %dx%d",
+                 (unsigned long)btmap_album_art_seq(), iw, ih);
     } else {
         static const uint16_t cols[8] = {
             RGB565(255,255,255), RGB565(255,255,0), RGB565(0,255,255),
             RGB565(0,255,0), RGB565(255,0,255), RGB565(255,0,0),
             RGB565(0,0,255), RGB565(0,0,0)
         };
-        for (int y = 0; y < COVER_TEST_W; y++)
-            for (int x = 0; x < COVER_TEST_W; x++)
-                s_cover_test_buf[y * COVER_TEST_W + x] = cols[(x * 8) / COVER_TEST_W];
+        s_cover_test_dim = 96;
+        for (int y = 0; y < s_cover_test_dim; y++)
+            for (int x = 0; x < s_cover_test_dim; x++)
+                s_cover_test_buf[y * s_cover_test_dim + x] =
+                    cols[(x * 8) / s_cover_test_dim];
         s_cover_test_placeholder = true;
         ESP_LOGI("media", "cover test captured placeholder");
     }
@@ -3850,10 +3728,11 @@ static void render_cover_test(void) {
     if (px0 + psize > LCD_W) psize = LCD_W - px0;
     if (py0 + psize > LCD_H) psize = LCD_H - py0;
     uint16_t *fb = gfx_fb();
+    int dim = s_cover_test_dim > 0 ? s_cover_test_dim : 96;
     for (int y = 0; y < psize; y++) {
-        const uint16_t *src = s_cover_test_buf + (y * COVER_TEST_W / psize) * COVER_TEST_W;
+        const uint16_t *src = s_cover_test_buf + (y * dim / psize) * dim;
         uint16_t *dst = fb + (size_t)(py0 + y) * LCD_W + px0;
-        for (int x = 0; x < psize; x++) dst[x] = src[x * COVER_TEST_W / psize];
+        for (int x = 0; x < psize; x++) dst[x] = src[x * dim / psize];
     }
     gfx_rect(x0 - 1, y0 - 1, size + 2, size + 2, PAL.white);
     gfx_text(4, 4, "COVER", PAL.cyan, 0);
@@ -3871,8 +3750,8 @@ static void render_color_tune(void) {
     int iw = 0, ih = 0;
     const uint16_t *art = btmap_album_art(&iw, &ih);
     const int ay = 32;
-    if (art && iw == 96 && ih == 96) {
-        gfx_blit(10, ay, art, iw, ih, iw);
+    if (art && iw > 0 && ih > 0 && iw == ih && (iw == 96 || iw == 192)) {
+        gfx_blit_rect(10, ay, art, iw, ih, iw, 96, 96);
     } else {
         gfx_fill(10, ay, 96, 96, PAL.panel);
         gfx_text_center(58, ay + 42, "NO ART", PAL.dim, 0);
@@ -4021,7 +3900,7 @@ void screens_enter(scid_t id) {
     case SC_NAV: g.entered = false; g.nav_menu = 0; g.nav_sel = 0; break;
     case SC_PHONE: g.entered = false; break;
     case SC_MEDIA:
-        g.entered = false; s_media_hit = -1; s_lyr_menu = false; s_lyr_edit = false;
+        g.entered = false; s_lyr_menu = false; s_lyr_edit = false;
         input_reset_encoder();
         break;
     case SC_WIFI_SETUP:

@@ -757,9 +757,19 @@ static bool ledfx_media_progress(void) {
         ag = (uint8_t)(((accent >> 5) & 63) * 255 / 63);
         ab = (uint8_t)((accent & 31) * 255 / 31);
     }
+    /* While playing, breathe smoothly over ~2 s from near 0 to 100% of the
+     * configured LED BRIGHT (the global ws2812_set_brightness() below then
+     * scales that peak to the exact Settings percentage: 30% -> 30% peak).
+     * Paused keeps the static dim level. */
+    uint8_t v = 80;
+    if (playing) {
+        float t = (float)esp_timer_get_time() / 1000000.0f;
+        float breath = 0.5f - 0.5f * cosf(t * 3.14159265f);   /* 2.0 s period */
+        if (breath < 0.02f) breath = 0.02f;
+        v = (uint8_t)(breath * 255.0f + 0.5f);
+    }
     for (int i = 0; i < LED_COUNT; i++) {
         if (i < lit) {
-            uint8_t v = playing ? 255 : 80;
             ws2812_set(i, (uint8_t)((int)ar * v / 255),
                           (uint8_t)((int)ag * v / 255),
                           (uint8_t)((int)ab * v / 255));
@@ -890,11 +900,19 @@ static int battery_pct_from_mv(int mv) {
     return pct;
 }
 
+static void battery_pct_text(char *out, size_t cap) {
+    int pct = battery_pct_from_mv(battery_mv());
+    if (pct < 0) snprintf(out, cap, "--%%");
+    else snprintf(out, cap, "%d%%", pct);
+}
+
 static int battery_pill_width(void) {
-    /* Fixed width sized for "100%" so the pill/logo/4G do not jump when the
-     * percentage crosses 9/10/100. Left pad 4 + battery icon 14 + gap 2 +
-     * percent text + right pad 4. */
-    return 4 + 14 + 2 + gfx_text_w("100%", 0) + 4;
+    /* Fit the current percentage text exactly ("9%" / "96%" / "100%") so the
+     * right padding after '%' is always just 3 px instead of a blank digit.
+     * Left pad 4 + battery icon 14 + gap 2 + percent text + right pad 3. */
+    char s[8];
+    battery_pct_text(s, sizeof s);
+    return 4 + 14 + 2 + gfx_text_w(s, 0) + 3;
 }
 
 static int fourg_pill_width(void) {
@@ -1014,8 +1032,7 @@ static void render_battery(void) {
     gfx_pxbox(bx, y, bw, 16, PAL.line, 1, PAL.panel);
     draw_battery_icon(bx + 4, y + 4, pct, bc);
     char s[8];
-    if (pct < 0) snprintf(s, sizeof s, "--%%");
-    else snprintf(s, sizeof s, "%d%%", pct);
+    battery_pct_text(s, sizeof s);
     gfx_text(bx + 20, y + 2, s, bc, 0);
 
     /* Independent WiFi logo to the left of the battery pill. */

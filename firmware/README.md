@@ -416,6 +416,27 @@ lat/lon ──geo_meters()──▶ 局部米制 (x=东, y=北)
   - `arttest` 结束后自动 `M,ART,0` + `reset_rx()` 清掉合成封面并清空接收状态。
   - 回归：`sys` `POWER save=0 brightness=50(saved=50) led=10(saved=10)`、`out=HEADPHONE saved_outmode=0`、`vol=30`、`bt=ADVERTISING`、HOME/IMU 已校准；`music verify ok=1 bytes=2112000 readback_crc=3ed7d72a`；`storinfo` `tracks 11/1008 (ext)`、`race count=16`、`logs=22`；`heapcheck ok=1`（含新增 album_wire PSRAM，内部 RAM 不增）；无 WDT/panic/BLE malloc failed；未切 Mac WiFi、未插拔屏幕；已清理 sdkconfig 副本与 `__pycache__`。
 
+### MEDIA 精简/192 封面/128 显示/LED 呼吸/电量空白修正（media-ui-cover-led 任务，2026-12-27）
+
+- **高分辨率专辑封面（`btmap.c`）**：
+  - 专辑 bulk（type 6）接受 **192×192 RGB565（73,728 B）** 与旧 **96×96（18,432 B）** 两种方形 `total`；`s_album_w/h` 动态记录尺寸，`btmap_album_accent565()`/黑白判定按实际尺寸遍历。
+  - `s_album_wire`/`s_album_px`/`s_album_spare`/`s_album_third` 按最大 192×192 分配（4×73,728 = 288 KiB PSRAM，比旧 96×96 版本 +216 KiB；内部 RAM 不增）；仍保持独立 album rx 状态、严格 seq/offset/plen 顺序校验、递增 id、同 id seq0 重启、`M,ART,0` 只清 album rx、完整校验后三缓冲原子 swap、`#R,ART,OK`/`#R,COVER` ACK；type5 导航帧路径不变。
+  - `COVER TEST`（`screens.c`）按源尺寸 96/192 捕获并缩放显示；`MEDIA COLOR` 预览用 `gfx_blit_rect` 缩到 96 支持 192/96；`arttest` 覆盖 192 + 旧 96 + 半包/乱序/重复/frame 交错/跨尺寸（192 半包后 96 新开）。
+- **MEDIA 页面（`screens.c`）**：
+  - 删除顶部 `PUSH PLAY 2x NEXT 3x PREV` / 中文提示行与底部 3 个 transport 按钮（含玻璃盒/图标/按压高亮）；删除未用 `media_*` 图标/`s_media_hit` 状态；`media_exec` 日志改为 `media: exec <cmd> bt_subscribed=<0|1>`。
+  - 封面 128×128 逻辑（`ax=12, ay=6`），`gfx_blit_rect(ax,ay,art,iw,ih,iw,128,128)` 从 192/96 源直接最近邻缩放，无需每帧分配/拷贝（移除旧 240×240 alpha 缓存，省 115 KiB PSRAM）；元数据列 `rx=152, rw=CW-rx-32`（标题 y24 / 艺人 y49 / 专辑 y65 / LYR y82，位于右上角 4G/WiFi/电池下方）；音量条右侧 y24..110；歌词区从 y140 起（当前行 CN24/scale2 最多 2 行×24px，下一行单倍高 12–16px，结束约 y203）；底部仅保留时间（y=CH-32）+ 进度条（y=CH-20，高 5），在 320 下也避开右下角 FPS 调试字，不与歌词/元数据重叠。
+  - 手势与旋钮保持：单 PUSH=TOGGLE、双击 NEXT、三击 PREV、长按歌词菜单、LEFT/RIGHT=PREV/NEXT、UP=VOLDOWN、DOWN=VOLUP（上次修正保留）、BACK 退出；BACK/进入页行为不变。
+- **MEDIA 播放 LED 呼吸（`app.c`）**：`ledfx_media_progress()` 在 `btmap_media_playing()` 时用 `0.5-0.5*cos(t*π)`（约 **2.0 s** 周期）得到 0.02..1.0 呼吸系数，仅乘到已点亮进度 LED 的 RGB 上；峰值 255 再由 `ws2812_set_brightness(app_effective_led_brightness())` 缩放到 Settings `LED BRIGHT`（30% → 峰值 30%，10% → 峰值 10%），无双重衰减；暂停时保持静态低亮 80/255（不呼吸）；颜色仍取封面 accent/黑白规则；其他页面/省电亮度规则不变。60Hz 与省电 10Hz 下 `cosf` 使用绝对时间，波形连续。
+- **右上角电池 `%` 空白（`app.c`）**：新增 `battery_pct_text()` 按当前电量生成 `--%`/`9%`/`96%`/`100%`；`battery_pill_width()` 改为 `4 + 14(icon) + 2 + gfx_text_w(当前字符串) + 3`，`%` 后固定 3 px；`render_battery` 使用同一字符串，`app_top_chrome_left()` 自动随实际宽度更新，静态页缓存键含电量百分比（`app_chrome_key()`）会在 9/10/100 边界刷新。
+- **调试命令（仅 `ROW_DEBUG`）**：`arttest`（192/96 分包校验）、`artdemo [96|192|off]`（通过正常 handler 注入合成封面+标题/艺人/专辑/歌词/进度/音量/播放态供截图，不写 NVS）、`uistyle [0|1]`、`lang [0|1]`；`theme [0|1]` 无参数时仅查询（修复旧版无参数误清深色）。
+- **验证记录（`-st7796-dbg` 烧录到 `/dev/cu.usbmodem1101`，烧录后等 IMU CALIB 完成；先 ls 确认端口，未切 Mac WiFi/未连设备 AP/未插拔屏幕）**：
+  - 5 env `pio run` 全部 SUCCESS；`-st7796-dbg` RAM 46.1% / Flash 71.8% / 3,013,215 B；另烧录 `esp32-s3-devkitm-1-debug` 抓 320×240 关键页后重新烧回 `-st7796-dbg`。
+  - `arttest`：`ARTTEST album_rx_test ok=1 - 192[A=ab96eec5 B=1a6289c5 C=0419a4c5] 96[D=a1f342c5]`；日志确认 192（73,728 B，369 包@200）与旧 96（18,432 B，93 包）完整显示、半包/清图/缺包/重复/frame 交错/跨尺寸重启均不混合不半显示。
+  - 截图（`/tmp/rb-song-shots/`）：`media_192_dark_f1_en`、`media_192_light_pixel_zh`、`media_192_dark_pixel_zh`、`media_192_light_f1_zh`、`media_96_dark_f1_en`、`media_480_final_light_f1_en`、`media_noart_idle`（480×320）；`media_320_192_dark_f1_en`（320×240，实际抓帧浅色主题）；`colortune_192`。封面 192 源→128 逻辑（480 物理 171）清晰，96 旧封面兼容放大，无顶部提示/无底部按钮，歌词/时间/进度/音量/状态区互不重叠，右上角电池 96% 紧凑（`battery_pill_width` 对 100%/个位数同样按实际宽度）。
+  - 手势日志：`key up`→`media: exec VOLDOWN bt_subscribed=0`、`key down`→`VOLUP`、`left/right`→`PREV/NEXT`、单 PUSH→`TOGGLE`、2×push→`NEXT`、3×push→`PREV`；长按菜单/编辑代码未改。
+  - `artdemo 192` 下进入 MEDIA 验证 LED 呼吸代码路径（`btmap_media_playing()=1`、`ledfx_media_progress()` 每帧运行，无崩溃/看门狗）；`artdemo off` 清回空白状态。
+  - 回归：`sys` `POWER save=0 brightness=50(saved=50 duty=317/1023) led=10(saved=10) fps=60`、`out=HEADPHONE saved_outmode=0`、`vol=30`、`UISTYLE 1`（F1）、`LANG 0`（English）、`theme 1`（浅色）、`bt=ADVERTISING`、HOME（screen=1，IMU 已校准）；`music verify ok=1 bytes=2112000 readback_crc=3ed7d72a`；`storinfo` `tracks 11/1008 (ext)`、`race count=16`、`logs=22`、`stg raw A/B` 正常；`heapcheck ok=1 int_free=16795 psram_free=5481588`（PSRAM 减少约 216 KiB 用于 192 三缓冲+wire，内部 RAM 基本不变）；无 WDT/panic/BLE `Malloc failed`；已清理 sdkconfig 副本与 `tools/__pycache__`。
+
 ## SOUND / MAX DUDUDU / MIC TEST（耳麦录音回放）
 
 - SOUND 页面共 **7 项**：`VOLUME` / `CONFIRM` / `CALIB` / `3D FIX` / `MAX DUDUDU` / `MIC TEST` / `PLAY SONG`（中文：音量 / 确认 / 校准 / 三维定位 / MAX DUDUDU / 录音测试 / 播放歌曲；7 行布局在 360×240 与 320×240、深/浅、像素/F1、中/英文均已截图核对不溢出，行高 25、面板高 21）。

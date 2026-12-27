@@ -34,6 +34,7 @@ const uint16_t *btmap_album_art(int *w, int *h);
 uint32_t btmap_album_art_seq(void);
 #ifdef ROW_DEBUG
 bool btmap_dbg_album_rx_test(char *out, int cap);
+bool btmap_dbg_media_demo(int dim);
 #endif
 uint16_t btmap_album_accent565(void);
 void btmap_set_color_tuning(int near_black, int black_pct);
