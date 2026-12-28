@@ -485,6 +485,7 @@ static bool home_nav_blocked(void) {
 
 void app_dispatch(const event_t *ev) {
     if (netcfg_transfer_active()) return;
+    if (screens_slate_active()) return;
     if (input_boot_locked()) {
         if (ev->type == EV_PRESS || ev->type == EV_LONG || ev->type == EV_DOUBLE ||
             ev->type == EV_TRIPLE)
@@ -1172,6 +1173,27 @@ void app_render(void) {
     static uint32_t s_static_key;
     static bool s_static_overlay_prev;
     static bool s_static_toast_prev;
+    if (screens_slate_active()) {
+        /* Full-screen clap slate: no chrome, status pill, battery, toast or
+         * overlay; only the slate is drawn. Force a full redraw afterwards. */
+        gfx_reset_view();
+        gfx_set_scale(UI_SCALE);
+        gfx_set_offset(0, CONTENT_Y);
+        gfx_set_clip(0, CONTENT_Y, UI_W, CONTENT_H);
+        gfx_clear(RGB565(0xff, 0xff, 0xff));
+        screens_render();
+        gfx_reset_view();
+        ledfx_update();
+        last_screen = SC_COUNT;
+        s_static_valid = false;
+        s_static_id = SC_COUNT;
+        s_static_overlay_prev = g.overlay_active;
+        s_static_toast_prev = false;
+        app_perf_clear_ms = 0;
+        app_perf_screens_ms = 0;
+        app_perf_chrome_ms = 0;
+        return;
+    }
     bool had_toast = (g.toastT > 0 && g.toastMsg[0]);
     bool home_static = (g.cur == SC_HOME && last_screen == SC_HOME &&
                         screens_home_cache_valid() &&

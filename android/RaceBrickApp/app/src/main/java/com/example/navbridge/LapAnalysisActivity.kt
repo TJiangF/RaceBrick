@@ -64,8 +64,10 @@ class LapAnalysisActivity : LocalizedActivity() {
         btnTime = findViewById(R.id.btnAxisTime)
         findViewById<Button>(R.id.btnAnalysisBack).setOnClickListener { finish() }
         findViewById<TextView>(R.id.tvAnalysisTitle).text = Lang.tr("速度分析")
+        val analysisSync = syncCode(payload.session.uuid)
         findViewById<TextView>(R.id.tvAnalysisMeta).text =
-            "${payload.session.trackName.ifBlank { "RaceBrick" }}  ·  ${payload.session.laps} 圈"
+            "${payload.session.trackName.ifBlank { "RaceBrick" }}  ·  ${payload.session.laps} 圈" +
+                if (analysisSync != null) "  ·  SYNC $analysisSync" else ""
 
         payload.track?.let {
             map.startF = it.startF.toFloat()

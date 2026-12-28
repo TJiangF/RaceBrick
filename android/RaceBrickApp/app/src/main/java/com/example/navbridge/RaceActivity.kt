@@ -1143,6 +1143,13 @@ class RaceActivity : LocalizedActivity() {
         Lang.localizeDialog(dialog)
     }
 
+    private fun sessionMetaLine(s: RaceSession): String {
+        val base = "${formatTime(s.startEpoch)}  ·  ${formatDuration(s.durationMs)}  ·  " +
+            "${s.laps} 圈  ·  ${s.samples} 点"
+        val code = syncCode(s.uuid) ?: return base
+        return "$base  ·  SYNC $code"
+    }
+
     private fun renderSessions() {
         llList.removeAllViews()
         val filter = filterTrack
@@ -1184,12 +1191,7 @@ class RaceActivity : LocalizedActivity() {
             val displayName = tracks.firstOrNull { it.id == s.trackSlot }?.name
                 ?: s.trackName.ifBlank { "赛道 #${s.trackSlot}" }
             card.addView(title(displayName))
-            card.addView(
-                meta(
-                    "${formatTime(s.startEpoch)}  ·  ${formatDuration(s.durationMs)}  ·  " +
-                        "${s.laps} 圈  ·  ${s.samples} 点"
-                )
-            )
+            card.addView(meta(sessionMetaLine(s)))
             val preview = traceCache[s.slot]
             if (preview != null && preview.isNotEmpty()) {
                 card.addView(TrackMapView(this).apply {
@@ -1227,12 +1229,7 @@ class RaceActivity : LocalizedActivity() {
         val displayName = tracks.firstOrNull { it.id == s.trackSlot }?.name
             ?: s.trackName.ifBlank { "赛道 #${s.trackSlot}" }
         card.addView(title(displayName))
-        card.addView(
-            meta(
-                "${formatTime(s.startEpoch)}  ·  ${formatDuration(s.durationMs)}  ·  " +
-                    "${s.laps} 圈  ·  ${s.samples} 点"
-            )
-        )
+        card.addView(meta(sessionMetaLine(s)))
         val preview = traceCache[s.slot]
         if (preview != null && preview.isNotEmpty()) {
             card.addView(TrackMapView(this).apply {
@@ -1372,7 +1369,8 @@ class RaceActivity : LocalizedActivity() {
             setPadding(dp(16), dp(8), dp(16), 0)
         }
         content.addView(vehicleBadgeRow(l.vehicle, "车型 ${vehicleLabel(l.vehicle)}"))
-        content.addView(meta("${l.date}  ·  ${l.laps} 圈"))
+        val sync = sessionForLog(l)?.uuid?.let { syncCode(it) }
+        content.addView(meta("${l.date}  ·  ${l.laps} 圈" + if (sync != null) "  ·  SYNC $sync" else ""))
         if (d.trace.isNotEmpty()) {
             content.addView(TrackMapView(this).apply {
                 layoutParams = LinearLayout.LayoutParams(
@@ -1913,7 +1911,7 @@ class RaceActivity : LocalizedActivity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(8), dp(20), 0)
         }
-        content.addView(meta("${formatTime(s.startEpoch)}  ·  ${formatDuration(s.durationMs)}  ·  ${s.samples} 点"))
+        content.addView(meta(sessionMetaLine(s)))
         val usable = laps.filter { !it.deleted && it.time > 0 }
         val candidates = usable.filter { traces.isEmpty() || traces.containsKey(it.lap) }
         val best = candidates.ifEmpty { usable }.minByOrNull { it.time }?.lap

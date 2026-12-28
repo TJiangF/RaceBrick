@@ -629,3 +629,22 @@ lat/lon ──geo_meters()──▶ 局部米制 (x=东, y=北)
 - **5 env 构建（2026-12-28，无 warning）**：`esp32-s3-devkitm-1` RAM 42.6% / Flash 64.1% (2,690,275 B)；`-st7796` RAM 42.6% / Flash 64.1% (2,689,531 B)；`-st7796-selftest` RAM 4.8% / Flash 27.8% (1,166,007 B)；`-debug`（`SDKCONFIG_DEFAULTS=sdkconfig.debug.defaults`, log=3）RAM 46.2% / Flash 72.8% (3,051,591 B)；`-st7796-dbg`（debug log=3）RAM 46.2% / Flash 72.8% (3,053,411 B)。已烧录 `-st7796-dbg` 到 `/dev/cu.usbmodem1101`（320 env 截图后已烧回）。
 - **最终设备（重启后验证）**：`screen=1` HOME、`IMU CALIBRATED`；`POWER save=0 brightness=50(saved=50) led=20(saved=20)`；`out=SPEAKER saved_outmode=1`（无 profile 字段）、`vol=100`、UISTYLE1/LANG0/theme1；`cloud uid=esp32s3-774ED0 bound=1 account='admin' sync=1798391310 net=wifi queue=0 uploaded=1`；`music verify ok=1 bytes=2112000 readback_crc=3ed7d72a`；`storinfo` tracks 11/1008、race 16、logs 22、perf 0/1452；`heapcheck ok=1 int_free=15727 psram_free=5387320`；`audio idle quiet busy=0`；无 panic/assert/WDT/BLE malloc failed；`tracklen all` 11 条见上表；已清理 sdkconfig 副本与 `tools/__pycache__`；`git diff --check` 通过。
 - **备注**：接手设备时实测 `POWER brightness=10(saved=10)`（与任务卡写的 `brightness=50` 不符）；最终按任务卡基线恢复为 `brightness=50(saved=50)`，其余（SPEAKER/vol100/LED20/浅色/F1/EN/歌曲/数据/cloud bound uploaded1）按实际保留。测试用临时 track 已删除，现有 11 条 track 修订/数据未改写。
+
+## Race 开始 Clap Slate 同步码（clap-slate 任务，2026-12-28）
+
+- **触发时机**：进入 `SC_RACING` / `SC_RACING_RECORDED` 时（`screens_enter` 中 `race_begin_raw_current()` 之后，session UUID 已生成、尚未过起点线/计时=0）自动全屏显示场记板 **约 2000 ms**（`RACE_SLATE_US`）。正常路径取 `race_store_current_session_id()`（新增 API，返回当前 active session UUID）；若 `race_store_begin` 失败无 session id（如存储满），用临时 `rb_uuid_new` 仅作显示。重新进入 race 会重新触发；离开 race 清除，不残留。
+- **同步码规则**：`sync_code = uppercase(hex(session_uuid 去 '-' 后的前 8 位))`，例如 `a1b2c3d4-…` → `A1B2C3D4`；不新增上传 wire 字段（UUID 已在现有 payload 中）。
+- **Slate 视觉（完全主题/语言/UI 风格无关）**：纯白 `RGB565(255,255,255)` 背景 + 粗黑实心边框（360 逻辑宽 8px / 320 逻辑宽 6px）；顶部粗黑 `RACE START`；中央超大黑色同步码（自动选最大整数 scale 适配 `CW`：480×320 为 scale6、320×240 为 scale5，左右留边不截断）；下方赛道名（`g.engine.track->name`，fit/截断）；底部 UTC+8 `YYYY-MM-DD HH:MM`（复用 `fmt_sync_time_utc8`；无有效时间显示 `--`）。强制使用像素 5×7 字体并忽略主题/语言/i18n/`PAL`；仅静态大块粗字，无动画/闪烁/细线/棋盘格/二维码。debug FPS 角标在 slate 期间也不绘制；app_render 在 slate 期间跳过 chrome/状态胶囊/电量/Toast/confirm overlay，仅画 slate。
+- **输入/计时**：slate 激活期间 `app_dispatch`、`screens_handle` 忽略全部输入（含 HOME/长按/confirm），`screens_update` 仍继续运行 race/engine 更新、GNSS/采样逻辑，2s 后自动恢复普通 race 画面；`racing` 的长按退出判定在 slate 期间不触发。
+- **调试预览（ROW_DEBUG）**：`dbgcon slate` / `slate preview` / `slate off` / `slate <8hex>`；强制 slate 覆盖当前页面便于 `shot` 截图，不依赖真实进入 race；`slate off` 清除后下一帧强制全屏重绘恢复原页面。
+- **Race Log 显示**：
+  - `SC_HISTORY_DETAIL` 左下地图区、`CLOUD:` 行上方显示 `SYNC <CODE>`（scale1，cyan），不与圈速/SECTION BEST/CLOUD 状态/HOLD PUSH/底部状态胶囊重叠；legacy 无 UUID 显示 `SYNC --`。
+  - `SC_HISTORY` 列表每行赛道名下方新增小号 `SYNC <CODE>`（scale0，dim），不遮挡车辆徽标/云同步徽标/圈数/标题/计数。
+- **验证（设备 USB 在线，LAN/WiFi 当前离线/失败所以系统 wall-clock 无效，slate 底部时间按规范显示 `--`；设备已烧录 `-st7796-dbg` 并保留 NVS）**：
+  - 5 个环境按最小增量编译：`esp32-s3-devkitm-1-st7796-dbg`、`esp32-s3-devkitm-1-debug` 已构建成功（无 warning）；其余 env 本轮未重建（待补）。`-st7796-dbg` 已烧录回设备 `/dev/cu.usbmodem1101`，等 `IMU CALIBRATED`。
+  - 视觉独立性：`slate preview` 在浅色/F1/EN 与深色/像素/中文下截图像素 **MD5 完全相同**（`acd0fa466fe37c57aab1dc6fc2a7bcad`）。
+  - 实机触发：`goto racing`（调试路径）进入后截到 slate，slate 期间发送 BACK/PUSH 均被忽略且仍停留 `SC_RACING`，约 2s 后自动恢复 race 画面；真实记录赛道流程（Track List PUSH → `goto racingrec`）创建的 session UUID 原文派生 slate code `D649B31D`，随后长按 BACK 放弃并确认 `DISCARD`（`race_store_abort`，race 仍 16/logs 22，未保存/改写数据）。
+  - 截图（`/tmp/rb-song-shots/`）：
+    - 480×320：`slate_480_light_f1_en.png`、`slate_480_dark_pixel_zh.png`、`slate_480_code_A1B2C3D4.png`、`live_slate_t0.png`、`live_race_after_2s.png`、`live_real_slate.png`、`history_detail_sync_light_f1_en.png`、`history_list_sync_light_f1_en.png`、`history_detail_sync_dark_pixel_zh.png`、`history_list_sync_dark_pixel_zh.png`；
+    - 320×240（`-debug`）：`slate_320_light_f1_en.png`、`history_detail_sync_320_light_f1_en.png`、`history_list_sync_320_light_f1_en.png`（均不截断/不重叠）。
+  - 回归：最终 `screen=1` HOME、`IMU CALIBRATED`；`POWER save=0 brightness=50(saved=50) led=20(saved=20)`；`out=SPEAKER saved_outmode=1`；`vol=100`；`UISTYLE=1 / LANG=0 / theme=1`；`cloud bound=1 account='admin' queue=0`；`music verify ok=1 bytes=2112000 crc=3ed7d72a`；`storinfo tracks 11/1008, race 16, logs 22, perf 0/1452`；`heapcheck ok=1 int_free=15851 psram_free=5388828`；`tracklen all done=11`、`tracklentest ok=1`；无 panic/assert/WDT/BLE malloc failed；清理 sdkconfig 副本与 `tools/__pycache__`；`git diff --check` 通过。

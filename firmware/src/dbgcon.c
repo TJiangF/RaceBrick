@@ -108,6 +108,7 @@ static void cmd_help(void) {
            "      tone <hz> <ms> [vol] | vol [0..100]\n"
            "      music play|stop|status|verify | music upload <bytes> <crc32>\n"
            "      outmode [headphone|speaker] | ledbright [0..100] | arttest | artdemo [96|192|off] | uistyle [0|1] | lang [0|1]\n"
+           "      slate [preview|off|<8hex>]\n"
            "      tracklen [all|slot] | tracklentest\n"
            "      cloud status|register|state|upload <slot>|build <slot>|enqueue <slot>|retry|clear [all]|route [auto|wifi|4g]|pause [0|1]|mark <slot> <0-3|uploaded|pending|failed>\n"
            "      powersave [0|1] | wifi status | 4g status | sys | heapcheck\n");
@@ -1982,6 +1983,20 @@ static void dispatch(char *cmd) {
             theme_set(g.theme_light);
         }
         printf("theme %d\n", g.theme_light);
+        return;
+    }
+    if (!strcmp(cmd, "slate")) {
+        char *a = strtok(NULL, " \t");
+        if (a && !strcmp(a, "off")) {
+            screens_dbg_slate(0, NULL);
+            printf("SLATE off\n");
+        } else if (!a || !strcmp(a, "preview") || !strcmp(a, "on")) {
+            screens_dbg_slate(1, NULL);
+            printf("SLATE preview\n");
+        } else {
+            screens_dbg_slate(1, a);
+            printf("SLATE code=%s\n", a);
+        }
         return;
     }
     if (!strcmp(cmd, "tracklen")) {

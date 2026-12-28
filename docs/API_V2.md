@@ -932,3 +932,22 @@ Error codes: `400 invalid_payload`, `401 device_auth_failed`, `403 forbidden`,
   leaderboard and offline cloud cache remain.
 - Android app version increments for the build (current 1.0.39/165 → next patch) and
   produces a debug APK; report its absolute path and SHA-256.
+
+### 11.5 Race Start Clap Slate Sync Code
+
+- At race start the device shows a theme-independent, full-screen high-contrast slate
+  (white background, thick black border, large black text) for ~2.0 seconds so a GoPro /
+  action camera filming the screen can capture multiple clean frames despite rolling
+  shutter and LCD/PWM flicker. Avoid QR codes, checkerboards, thin lines, or animations
+  for this marker.
+- The slate shows `RACE START`, a large **sync code**, the track name, and the local
+  UTC+8 date/time. The sync code is deterministic from the session UUID:
+  `sync_code = uppercase(hex(session_uuid with dashes removed)[0:8])`
+  (example UUID `a1b2c3d4-…` → `A1B2C3D4`). No extra wire field is required.
+- The same `SYNC <code>` is displayed in the device Race Log detail, Android Race Log
+  cards/details, and the account web Race Log cards so a video clip's slate frame can be
+  matched to its Race Log unambiguously.
+- The slate is triggered when entering the RACE screen (after vehicle selection and
+  `race_store_begin`, before the start-line crossing/outlap) so it does not hide the
+  live race timer at the start-line crossing. Input is ignored during the 2-second slate
+  and the normal race screen resumes afterward.

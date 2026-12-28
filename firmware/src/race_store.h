@@ -102,6 +102,9 @@ void race_store_end(const engine_t *e);
 void race_store_end_newtrack(int lap_count, const float *lap_times, float duration_s);
 bool race_store_active(void);
 int  race_store_current_slot(void);
+/* Stable UUID of the currently active (in-progress) session. Returns false
+ * when no session is active. */
+bool race_store_current_session_id(rb_uuid_t *out);
 bool race_store_bind_track(int slot, int track_slot, const char *track_name,
                            const rb_uuid_t *track_id,
                            const rb_uuid_t *track_revision_id,

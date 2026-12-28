@@ -65,6 +65,12 @@ static bool   s_map_ready;
 static bool   s_race_exit_locked;
 static int    s_save_race_mode = 1;
 #define RACE_BACK_HOLD_MS 1000.0f
+#define RACE_SLATE_US 2000000LL
+static bool    s_slate_active;
+static bool    s_slate_preview;
+static int64_t s_slate_until_us;
+static char    s_slate_code[9];
+static char    s_slate_track[48];
 static void race_finish_prompt(void);
 static void race_abandon_prompt(void);
 static bool track_line_norm(const track_t *t, pt_t *p, pt_t *dir);
@@ -1295,6 +1301,167 @@ static void fmt_sync_time_utc8(int64_t epoch, char *out, size_t cap) {
     struct tm tm;
     gmtime_r(&t, &tm);
     strftime(out, cap, "%Y-%m-%d %H:%M", &tm);
+}
+
+/* ================= RACE START CLAP SLATE ================= */
+static void sync_code_from_uuid(const rb_uuid_t *id, char out[9]) {
+    if (!out) return;
+    if (!id || rb_uuid_is_zero(id)) { strcpy(out, "--"); return; }
+    char buf[40];
+    rb_uuid_format(id, buf, sizeof buf);
+    int n = 0;
+    for (const char *p = buf; p && *p && n < 8; p++) {
+        char c = *p;
+        if (c == '-') continue;
+        if (c >= 'a' && c <= 'f') c = (char)(c - 'a' + 'A');
+        out[n++] = c;
+    }
+    out[n] = 0;
+    if (n == 0) strcpy(out, "--");
+}
+
+static void slate_set_code_arg(const char *src) {
+    char clean[9];
+    int n = 0;
+    bool ok = src && *src;
+    for (const char *p = src; p && *p && n < 8; p++) {
+        char c = *p;
+        if (c == '-') continue;
+        if (c >= 'a' && c <= 'f') c = (char)(c - 'a' + 'A');
+        else if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F'))) { ok = false; break; }
+        clean[n++] = c;
+    }
+    clean[n] = 0;
+    if (ok && n == 8) strcpy(s_slate_code, clean);
+    else strcpy(s_slate_code, "A1B2C3D4");
+}
+
+static const char *slate_fallback_track(void) {
+    if (g.engine_valid && g.engine.track && g.engine.track->name[0])
+        return g.engine.track->name;
+    if (g.ntracks > 0 && g.tracks && g.tracks[0].name[0])
+        return g.tracks[0].name;
+    return "TRACK";
+}
+
+static void slate_start_race(void) {
+    rb_uuid_t sid;
+    if (!race_store_current_session_id(&sid)) {
+        /* Storage-full fallback: display-only code; normal path uses real UUID. */
+        rb_uuid_new(&sid);
+    }
+    sync_code_from_uuid(&sid, s_slate_code);
+    snprintf(s_slate_track, sizeof s_slate_track, "%s", slate_fallback_track());
+    s_slate_preview = false;
+    s_slate_active = true;
+    s_slate_until_us = esp_timer_get_time() + RACE_SLATE_US;
+}
+
+bool screens_slate_active(void) {
+    if (s_slate_preview) return true;
+    if (!s_slate_active) return false;
+    if (g.cur != SC_RACING && g.cur != SC_RACING_RECORDED) {
+        s_slate_active = false;
+        return false;
+    }
+    if (esp_timer_get_time() >= s_slate_until_us) {
+        s_slate_active = false;
+        return false;
+    }
+    return true;
+}
+
+#ifdef ROW_DEBUG
+void screens_dbg_slate(int mode, const char *code) {
+    if (!mode) {
+        s_slate_preview = false;
+        s_slate_active = false;
+        return;
+    }
+    s_slate_preview = true;
+    s_slate_active = false;
+    if (code && *code) {
+        slate_set_code_arg(code);
+    } else {
+        rb_uuid_t sid;
+        bool have = race_store_current_session_id(&sid);
+        if (!have) {
+            for (int i = g.nlog - 1; i >= 0; i--)
+                if (g.log && !rb_uuid_is_zero(&g.log[i].session_id)) {
+                    sid = g.log[i].session_id;
+                    have = true;
+                    break;
+                }
+        }
+        if (!have) {
+            static const uint8_t demo[16] = {0xa1, 0xb2, 0xc3, 0xd4, 0x10, 0x20, 0x30, 0x40,
+                                             0x50, 0x60, 0x70, 0x80, 0x90, 0xa0, 0xb0, 0xc0};
+            memcpy(sid.b, demo, 16);
+        }
+        sync_code_from_uuid(&sid, s_slate_code);
+    }
+    snprintf(s_slate_track, sizeof s_slate_track, "%s", slate_fallback_track());
+}
+#endif
+
+/* Full-screen high-contrast clap slate for action-camera sync. Independent of
+ * theme/language/UI style: pure white fill, thick solid black border, large
+ * static black text only (no animations/thin lines/QR/checkerboard). */
+static void render_clap_slate(void) {
+    const uint16_t W = RGB565(0xff, 0xff, 0xff);
+    const uint16_t K = RGB565(0x00, 0x00, 0x00);
+    const int bd = (CW >= 360) ? 8 : 6;
+    gfx_fill(0, 0, CW, CH, W);
+    gfx_fill(0, 0, CW, bd, K);
+    gfx_fill(0, CH - bd, CW, bd, K);
+    gfx_fill(0, 0, bd, CH, K);
+    gfx_fill(CW - bd, 0, bd, CH, K);
+
+    bool prev_f1 = gfx_font_is_f1();
+    if (prev_f1) gfx_set_font(0);   /* pixel 5x7 glyphs: same in F1 and pixel UI */
+    int inner_w = CW - 2 * bd - 28;
+    if (inner_w < 80) inner_w = 80;
+
+    int hs = 5;
+    while (hs > 2 && gfx_text_w("RACE START", hs) > inner_w) hs--;
+    int hh = 7 * hs;
+    int hy = bd + 12;
+    gfx_text_center(CW / 2, hy, "RACE START", K, hs);
+
+    char code[9];
+    snprintf(code, sizeof code, "%s", s_slate_code[0] ? s_slate_code : "--");
+    int cs = 12;
+    while (cs > 2 && gfx_text_w(code, cs) > inner_w) cs--;
+    int chh = 7 * cs;
+
+    char tbuf[24];
+    fmt_sync_time_utc8((int64_t)time(NULL), tbuf, sizeof tbuf);
+    const int ts = 2;
+    int time_y = CH - bd - 12 - 7 * ts;
+
+    char trk[48];
+    trk[0] = 0;
+    int trk_s = 3;
+    while (trk_s >= 0) {
+        fit_text_width(trk, sizeof trk, s_slate_track[0] ? s_slate_track : "TRACK", inner_w, trk_s);
+        if (trk[0]) break;
+        trk_s--;
+    }
+    if (trk_s < 0 || !trk[0]) {
+        trk_s = 1;
+        snprintf(trk, sizeof trk, "%s", s_slate_track[0] ? s_slate_track : "TRACK");
+    }
+    int trk_y = time_y - 10 - 7 * trk_s;
+
+    int code_top = hy + hh + 10;
+    int code_bot = trk_y - 8;
+    int cy = code_top + (code_bot - code_top) / 2 - chh / 2;
+    if (cy < code_top) cy = code_top;
+    gfx_text_center(CW / 2, cy, code, K, cs);
+    gfx_text_center(CW / 2, trk_y, trk, K, trk_s);
+    gfx_text_center(CW / 2, time_y, tbuf, K, ts);
+
+    if (prev_f1) gfx_set_font(1);
 }
 
 static void render_account(void) {
@@ -2750,7 +2917,14 @@ static void render_history(void) {
         int name_w = badge_x - 4 - tx;
         if (name_w < 20) name_w = 20;
         fit_text_width(b, sizeof b, r->trackName, name_w, 1);
-        gfx_text(tx, y + (ph - 11) / 2, b, PAL.white, 1);
+        gfx_text(tx, y + 6, b, PAL.white, 1);
+        {
+            char sc[9], scb[24], scr[24];
+            sync_code_from_uuid(&r->session_id, sc);
+            snprintf(scb, sizeof scb, "SYNC %s", sc);
+            fit_text_width(scr, sizeof scr, scb, name_w, 0);
+            gfx_text(tx, y + 21, scr, PAL.dim, 0);
+        }
         draw_cloud_badge(badge_x, y + (ph - 10) / 2, cloud_sync_session_state(&r->session_id));
         gfx_text_right(CW - 8, y + (ph - 11) / 2, laps, PAL.cyan, 1);
     }
@@ -2979,6 +3153,12 @@ static void render_history_detail(void) {
         } else {
             gfx_text(rx + 26, y, "--", PAL.dim, 1);
         }
+    }
+    {
+        char sc[9], scb[24];
+        sync_code_from_uuid(&r->session_id, sc);
+        snprintf(scb, sizeof scb, "SYNC %s", sc);
+        gfx_text(6, CH - 58, scb, PAL.cyan, 1);
     }
     {
         uint16_t cc = PAL.dim;
@@ -3920,6 +4100,7 @@ static void render_color_tune(void) {
 
 /* ================= dispatch ================= */
 void screens_render(void) {
+    if (screens_slate_active()) { render_clap_slate(); return; }
     switch (g.cur) {
     case SC_HOME: render_home(); break;
     case SC_RACE_MENU: render_race_menu(); break;
@@ -3972,6 +4153,7 @@ void screens_render(void) {
 void screens_enter(scid_t id) {
     s_map_ready = false;
     nav_set_active(false);
+    if (id != SC_RACING && id != SC_RACING_RECORDED) s_slate_active = false;
     switch (id) {
     case SC_HOME:
         if (g.homeIndex < 0 || g.homeIndex >= 4) g.homeIndex = 0;
@@ -4073,6 +4255,7 @@ void screens_enter(scid_t id) {
                                  cb_race_del_oldest_yes, cb_race_del_oldest_no);
             }
         }
+        slate_start_race();
         break;
     case SC_LAP_SELECT:
         g.sel = 0;
@@ -4404,8 +4587,9 @@ void screens_update(float dt) {
     case SC_RACING_RECORDED:
         if (g.overlay_active) break;
         gps_state_t *gp = gps_get();
+        bool racing_slate = screens_slate_active();
         race_gps_alert_update(gp->has_pos && gp->fix_type >= 2, dt);
-        if (!s_race_exit_locked) {
+        if (!racing_slate && !s_race_exit_locked) {
             bool hold_push = input_is_down(BTN_PUSH) &&
                              input_held_ms(BTN_PUSH) >= RACE_BACK_HOLD_MS;
             bool hold_back = input_is_down(BTN_BACK) &&
@@ -4709,6 +4893,7 @@ static void open_nav_item(int i) {
 
 /* ================= handle ================= */
 void screens_handle(const event_t *ev) {
+    if (screens_slate_active()) return;
     int d = nav_dir(ev);
     int lr = lr_dir(ev);
     engine_t *e = &g.engine;

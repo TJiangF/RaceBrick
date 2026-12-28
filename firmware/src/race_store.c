@@ -631,6 +631,16 @@ static bool flush_staging_chunk(void) {
 bool race_store_active(void) { return s_active; }
 int race_store_current_slot(void) { return s_active ? (int)s_sb.count : -1; }
 
+bool race_store_current_session_id(rb_uuid_t *out) {
+    if (!out) return false;
+    lock();
+    bool ok = s_active && !rb_uuid_is_zero(&s_tpl.session_id);
+    if (ok) *out = s_tpl.session_id;
+    else rb_uuid_clear(out);
+    unlock();
+    return ok;
+}
+
 bool race_store_begin(int track_slot, const char *track_name, int mode,
                       const rb_uuid_t *track_id, const rb_uuid_t *track_revision_id,
                       uint32_t track_revision) {

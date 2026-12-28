@@ -248,15 +248,17 @@ void app_main(void) {
             app_render();
             render_us = esp_timer_get_time() - render_start;
             render_ms = (int)(render_us / 1000);
-            char fps_buf[16];
-            snprintf(fps_buf, sizeof fps_buf, "%d", fps_value);
-            int old_font = gfx_font_is_f1();
-            gfx_reset_view();
-            gfx_fill(LCD_W - 44, LCD_H - 14, 40, 12, RGB565(0, 0, 0));
-            gfx_set_font(0);
-            gfx_text_right(LCD_W - 4, LCD_H - 11, fps_buf,
-                           RGB565(0x66, 0xe0, 0xd2), 0);
-            gfx_set_font(old_font);
+            if (!screens_slate_active()) {
+                char fps_buf[16];
+                snprintf(fps_buf, sizeof fps_buf, "%d", fps_value);
+                int old_font = gfx_font_is_f1();
+                gfx_reset_view();
+                gfx_fill(LCD_W - 44, LCD_H - 14, 40, 12, RGB565(0, 0, 0));
+                gfx_set_font(0);
+                gfx_text_right(LCD_W - 4, LCD_H - 11, fps_buf,
+                               RGB565(0x66, 0xe0, 0xd2), 0);
+                gfx_set_font(old_font);
+            }
             static bool cover_hold_flushed;
             static scid_t last_cur = SC_COUNT;
             static uint32_t last_art_seq = 0xFFFFFFFFu;

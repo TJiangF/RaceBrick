@@ -353,12 +353,14 @@ void screens_handle(const event_t *ev);
 void screens_handle_racing_common(const event_t *ev);
 void screens_update(float dt);
 void screens_render(void);
+bool screens_slate_active(void);   /* race-start clap slate or debug preview */
 bool screens_home_cache_valid(void);
 void screens_chrome(void);
 void screens_dbg_map(char *out, int cap);
 void screens_dbg_ui(char *out, int cap);
 #ifdef ROW_DEBUG
 void screens_dbg_upload_prompt(void);
+void screens_dbg_slate(int mode, const char *code);
 #endif
 
 void app_init(void);
