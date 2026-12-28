@@ -63,10 +63,12 @@ static uint32_t s_sample_count;
 static uint32_t s_ext_off;       /* external active record offset (0 none) */
 static uint32_t s_ext_blocks;    /* reserved blocks */
 static uint32_t s_ext_bytes;     /* sample bytes already in external active record */
-static uint32_t s_start_us;
+static uint64_t s_start_us;      /* GNSS fix time base (v4 t_ms) */
 static bool s_start_valid;
 static uint32_t s_last_fix_seq;
 static uint64_t s_last_fix_time_us;
+static int64_t s_begin_us;       /* monotonic race_store_begin time */
+static bool s_t0_marked;
 static bool s_stream_full;
 static bool s_pending;
 static uint32_t s_test_chunk_limit;
@@ -273,13 +275,29 @@ static bool write_hdr_at(uint32_t off, race_hdr_t *h) {
     return true;
 }
 
-static bool read_sample_raw(uint32_t rec_off, uint32_t samples_off, uint32_t index,
-                            race_sample_v2_t *out) {
-    return ext_flash_read(rec_off + samples_off + index * RACE_SAMPLE_V3_SIZE,
-                          out, RACE_SAMPLE_V3_SIZE);
+/* Per-session sample width: 24 (legacy v3) or 28 (v4 with G). */
+static uint32_t hdr_sample_size(const race_hdr_t *h) {
+    return (h && h->sample_size == RACE_SAMPLE_V4_SIZE) ?
+           RACE_SAMPLE_V4_SIZE : RACE_SAMPLE_V3_SIZE;
 }
-static bool read_sample_staging(uint32_t index, race_sample_v2_t *out) {
-    return staging_read(index * RACE_SAMPLE_V3_SIZE, out, RACE_SAMPLE_V3_SIZE);
+static uint32_t active_sample_size(void) { return hdr_sample_size(&s_tpl); }
+
+static bool read_sample_raw_sz(uint32_t rec_off, uint32_t samples_off, uint32_t index,
+                               uint32_t sample_size, race_sample_v4_t *out) {
+    if (!out) return false;
+    uint32_t sz = sample_size == RACE_SAMPLE_V4_SIZE ?
+                  RACE_SAMPLE_V4_SIZE : RACE_SAMPLE_V3_SIZE;
+    memset(out, 0, sizeof(*out));
+    return ext_flash_read(rec_off + samples_off + index * sz,
+                          out, (int)sz);
+}
+static bool read_sample_staging_sz(uint32_t index, uint32_t sample_size,
+                                   race_sample_v4_t *out) {
+    if (!out) return false;
+    uint32_t sz = sample_size == RACE_SAMPLE_V4_SIZE ?
+                  RACE_SAMPLE_V4_SIZE : RACE_SAMPLE_V3_SIZE;
+    memset(out, 0, sizeof(*out));
+    return staging_read(index * sz, out, (int)sz);
 }
 
 /* ---------------- SHA-256 over header template + sample stream ---------------- */
@@ -476,11 +494,19 @@ race_lap_t *race_store_load_laps(int slot, uint32_t *count) {
     return tbl;
 }
 
-bool race_store_read_sample_v2(int slot, int index, race_sample_v2_t *out) {
+bool race_store_read_sample_v4(int slot, int index, race_sample_v4_t *out) {
     if (!out || !raw_init() || slot < 0 || slot >= (int)s_sb.count || index < 0) return false;
     race_hdr_t h;
     if (!hdr_cached(slot, &h) || (uint32_t)index >= h.sample_count) return false;
-    return read_sample_raw(s_idx[slot].off, h.samples_off, (uint32_t)index, out);
+    return read_sample_raw_sz(s_idx[slot].off, h.samples_off, (uint32_t)index,
+                              hdr_sample_size(&h), out);
+}
+
+bool race_store_read_sample_v2(int slot, int index, race_sample_v2_t *out) {
+    race_sample_v4_t v;
+    if (!out || !race_store_read_sample_v4(slot, index, &v)) return false;
+    memcpy(out, &v, RACE_SAMPLE_V3_SIZE);
+    return true;
 }
 
 bool race_store_read_sample(int slot, int index, race_sample_t *out) {
@@ -495,6 +521,38 @@ bool race_store_read_sample(int slot, int index, race_sample_t *out) {
     return true;
 }
 
+uint32_t race_store_read_samples_v4(int slot, uint32_t start, uint32_t count,
+                                    race_sample_v4_t *out) {
+    if (!out || !count || !raw_init() || slot < 0 || slot >= (int)s_sb.count)
+        return 0;
+    lock();
+    race_hdr_t h;
+    if (!hdr_cached(slot, &h) || start >= h.sample_count) { unlock(); return 0; }
+    uint32_t n = h.sample_count - start;
+    if (n > count) n = count;
+    uint32_t sz = hdr_sample_size(&h);
+    bool ok;
+    if (sz == RACE_SAMPLE_V4_SIZE) {
+        ok = ext_flash_read(s_idx[slot].off + h.samples_off + start * RACE_SAMPLE_V4_SIZE,
+                            out, (int)(n * RACE_SAMPLE_V4_SIZE));
+    } else {
+        uint8_t *tmp = (uint8_t *)heap_caps_malloc(RACE_SAMPLE_V3_SIZE * (size_t)n,
+                                                   MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!tmp) { unlock(); return 0; }
+        ok = ext_flash_read(s_idx[slot].off + h.samples_off + start * RACE_SAMPLE_V3_SIZE,
+                            tmp, (int)(n * RACE_SAMPLE_V3_SIZE));
+        if (ok) {
+            for (uint32_t i = 0; i < n; i++) {
+                memset(&out[i], 0, sizeof(out[i]));
+                memcpy(&out[i], tmp + (size_t)i * RACE_SAMPLE_V3_SIZE, RACE_SAMPLE_V3_SIZE);
+            }
+        }
+        free(tmp);
+    }
+    unlock();
+    return ok ? n : 0;
+}
+
 uint32_t race_store_read_samples(int slot, uint32_t start, uint32_t count,
                                  race_sample_v2_t *out) {
     if (!out || !count || !raw_init() || slot < 0 || slot >= (int)s_sb.count)
@@ -504,14 +562,25 @@ uint32_t race_store_read_samples(int slot, uint32_t start, uint32_t count,
     if (!hdr_cached(slot, &h) || start >= h.sample_count) { unlock(); return 0; }
     uint32_t n = h.sample_count - start;
     if (n > count) n = count;
-    if (!ext_flash_read(s_idx[slot].off + h.samples_off +
-                        start * RACE_SAMPLE_V3_SIZE,
-                        out, (int)(n * RACE_SAMPLE_V3_SIZE))) {
-        unlock();
-        return 0;
+    uint32_t sz = hdr_sample_size(&h);
+    bool ok;
+    if (sz == RACE_SAMPLE_V3_SIZE) {
+        ok = ext_flash_read(s_idx[slot].off + h.samples_off + start * RACE_SAMPLE_V3_SIZE,
+                            out, (int)(n * RACE_SAMPLE_V3_SIZE));
+    } else {
+        uint8_t *tmp = (uint8_t *)heap_caps_malloc(RACE_SAMPLE_V4_SIZE * (size_t)n,
+                                                   MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!tmp) { unlock(); return 0; }
+        ok = ext_flash_read(s_idx[slot].off + h.samples_off + start * RACE_SAMPLE_V4_SIZE,
+                            tmp, (int)(n * RACE_SAMPLE_V4_SIZE));
+        if (ok) {
+            for (uint32_t i = 0; i < n; i++)
+                memcpy(&out[i], tmp + (size_t)i * RACE_SAMPLE_V4_SIZE, RACE_SAMPLE_V3_SIZE);
+        }
+        free(tmp);
     }
     unlock();
-    return n;
+    return ok ? n : 0;
 }
 
 /* ---------------- staging chunk/finalize helpers ---------------- */
@@ -548,7 +617,7 @@ static bool ext_active_update(uint32_t ext_bytes) {
     s_sb.active_off = s_ext_off;
     s_sb.active_blocks = s_ext_blocks;
     s_sb.active_bytes = ext_bytes;
-    s_sb.active_samples = ext_bytes / RACE_SAMPLE_V3_SIZE;
+    s_sb.active_samples = ext_bytes / active_sample_size();
     return sb_write();
 }
 
@@ -577,7 +646,7 @@ static bool flush_staging_chunk(void) {
         race_hdr_t h = s_tpl;
         h.valid = 2;
         h.samples_off = RACE_HDR_SIZE;
-        h.sample_size = RACE_SAMPLE_V3_SIZE;
+        h.sample_size = (uint8_t)active_sample_size();
         h.sample_count = 0;
         h.record_span = s_ext_blocks * RAW_BLOCK;
         if (!write_hdr_at(s_ext_off, &h)) {
@@ -612,8 +681,8 @@ static bool flush_staging_chunk(void) {
     race_hdr_t h = s_tpl;
     h.valid = 2;
     h.samples_off = RACE_HDR_SIZE;
-    h.sample_size = RACE_SAMPLE_V3_SIZE;
-    h.sample_count = s_ext_bytes / RACE_SAMPLE_V3_SIZE;
+    h.sample_size = (uint8_t)active_sample_size();
+    h.sample_count = s_ext_bytes / active_sample_size();
     h.record_span = s_ext_blocks * RAW_BLOCK;
     write_hdr_at(s_ext_off, &h);
     /* single atomic staging meta update: record external offset/bytes, clear data */
@@ -660,7 +729,9 @@ bool race_store_begin(int track_slot, const char *track_name, int mode,
     s_tpl.id = (uint32_t)time(NULL);
     s_tpl.track_slot = (uint16_t)track_slot;
     s_tpl.mode = (uint8_t)mode;
-    s_tpl.sample_size = RACE_SAMPLE_V3_SIZE;
+    s_tpl.sample_size = RACE_SAMPLE_V4_SIZE;
+    s_tpl.reserved_v = 0;
+    s_tpl.reserved_w = 0;
     s_tpl.session_type = 1;
     rb_uuid_new(&s_tpl.session_id);
     if (track_id) s_tpl.track_id = *track_id; else rb_uuid_clear(&s_tpl.track_id);
@@ -679,6 +750,8 @@ bool race_store_begin(int track_slot, const char *track_name, int mode,
     s_cur_stage_bytes = 0;
     s_ext_off = 0; s_ext_blocks = 0; s_ext_bytes = 0;
     s_start_us = 0; s_start_valid = false;
+    s_begin_us = esp_timer_get_time();
+    s_t0_marked = false;
     s_last_fix_seq = 0; s_last_fix_time_us = 0;
     s_stream_full = false; s_pending = false;
     s_lap_n = 0;
@@ -688,9 +761,34 @@ bool race_store_begin(int track_slot, const char *track_name, int mode,
     return true;
 }
 
-void race_store_sample(double lat, double lon, float speed_kmh, int lap, bool fix,
-                       uint32_t fix_seq, uint64_t fix_time_us,
-                       float accuracy_m, int satellites, int fix_type) {
+static int64_t rs_gnss_delta_us(uint64_t from, uint64_t to) {
+    int64_t d = (int64_t)to - (int64_t)from;
+    if (d < -43200000000LL) d += 86400000000LL;
+    else if (d > 43200000000LL) d -= 86400000000LL;
+    return d;
+}
+
+void race_store_mark_t0(uint64_t fix_us) {
+    if (!s_active) return;
+    lock();
+    if (!s_t0_marked) {
+        s_t0_marked = true;
+        if (fix_us) { s_start_us = fix_us; s_start_valid = true; }
+        int64_t off_ms = (esp_timer_get_time() - s_begin_us) / 1000;
+        if (off_ms < 0) off_ms = 0;
+        if (off_ms > 0xFFFFFFFFLL) off_ms = 0xFFFFFFFFLL;
+        s_tpl.reserved_v = (uint32_t)off_ms;
+        s_tpl.reserved_w = RACE_T0_MAGIC;
+        ESP_LOGI(TAG, "t0 marked offset=%lums fix_us=%llu",
+                 (unsigned long)off_ms, (unsigned long long)fix_us);
+    }
+    unlock();
+}
+
+void race_store_sample_g(double lat, double lon, float speed_kmh, int lap, bool fix,
+                         uint32_t fix_seq, uint64_t fix_time_us,
+                         float accuracy_m, int satellites, int fix_type,
+                         int16_t g_lat_mg, int16_t g_long_mg) {
     if (!s_active || s_stream_full) return;
     if (!fix || (!fix_time_us && !fix_seq)) return;
     if (fix_seq && fix_seq == s_last_fix_seq) return;
@@ -698,15 +796,15 @@ void race_store_sample(double lat, double lon, float speed_kmh, int lap, bool fi
     if (fix_seq) s_last_fix_seq = fix_seq;
     s_last_fix_time_us = fix_time_us;
     if (!s_start_valid) { s_start_us = fix_time_us; s_start_valid = true; }
+    uint32_t sz = active_sample_size();
 
     /* keep at least 256 KiB headroom in staging; flush chunks externally */
     if ((s_test_chunk_limit && s_cur_stage_bytes >= s_test_chunk_limit) ||
-        staging_free_bytes() < 256u * 1024u || staging_free_bytes() < RACE_SAMPLE_V3_SIZE) {
+        staging_free_bytes() < 256u * 1024u || staging_free_bytes() < sz) {
         if (!flush_staging_chunk()) return;
     }
-    race_sample_v2_t sm;
-    int64_t dt_us = (int64_t)fix_time_us - (int64_t)s_start_us;
-    if (dt_us < -43200000000LL) dt_us += 86400000000LL;
+    race_sample_v4_t sm;
+    int64_t dt_us = rs_gnss_delta_us(s_start_us, fix_time_us);
     if (dt_us < 0) dt_us = 0;
     memset(&sm, 0, sizeof(sm));
     sm.t_ms = (uint32_t)(dt_us / 1000);
@@ -718,15 +816,25 @@ void race_store_sample(double lat, double lon, float speed_kmh, int lap, bool fi
     sm.fix_type = (uint8_t)(fix_type > 255 ? 255 : (fix_type < 0 ? 0 : fix_type));
     sm.lap = (uint16_t)(lap < 0 ? 0 : (lap > 65535 ? 65535 : lap));
     sm.flags = 1;
-    if (!staging_append(&sm, sizeof(sm))) {
-        if (!flush_staging_chunk() || !staging_append(&sm, sizeof(sm))) {
+    sm.g_lat_mg = g_lat_mg;
+    sm.g_long_mg = g_long_mg;
+    size_t wlen = (sz == RACE_SAMPLE_V4_SIZE) ? sizeof(sm) : RACE_SAMPLE_V3_SIZE;
+    if (!staging_append(&sm, wlen)) {
+        if (!flush_staging_chunk() || !staging_append(&sm, wlen)) {
             s_stream_full = true;
             return;
         }
     }
-    s_cur_stage_bytes += sizeof(sm);
+    s_cur_stage_bytes += (uint32_t)wlen;
     uint32_t idx = s_sample_count++;
     if (sm.lap >= 1) lap_ram_note(sm.lap, idx, sm.t_ms);
+}
+
+void race_store_sample(double lat, double lon, float speed_kmh, int lap, bool fix,
+                       uint32_t fix_seq, uint64_t fix_time_us,
+                       float accuracy_m, int satellites, int fix_type) {
+    race_store_sample_g(lat, lon, speed_kmh, lap, fix, fix_seq, fix_time_us,
+                        accuracy_m, satellites, fix_type, 0, 0);
 }
 
 /* Build lap table (dynamic); returns PSRAM array or NULL, sets count/bytes */
@@ -773,20 +881,21 @@ static bool finish_record(const engine_t *e, int lap_count, const float *lap_tim
     if (!staging_get_meta(mp) || !staging_flush() || !staging_get_meta(mp)) { free(mp); return false; }
     uint32_t stg_bytes = mp->data_bytes;
     free(mp);
-    uint32_t total_samples = s_sample_count ? s_sample_count : (s_ext_bytes + stg_bytes) / RACE_SAMPLE_V3_SIZE;
+    uint32_t sample_sz = active_sample_size();
+    uint32_t total_samples = s_sample_count ? s_sample_count : (s_ext_bytes + stg_bytes) / sample_sz;
     if (!total_samples) { staging_clear(); return false; }
 
     uint32_t lap_n = 0;
     race_lap_t *laps = build_lap_table(e, lap_count, lap_times, duration_ms, &lap_n);
     uint32_t lap_bytes = lap_n * sizeof(race_lap_t);
-    uint32_t sample_bytes = total_samples * RACE_SAMPLE_V3_SIZE;
+    uint32_t sample_bytes = total_samples * sample_sz;
     uint32_t span = align4k(RACE_HDR_SIZE + sample_bytes + lap_bytes);
     if (span < RACE_HDR_SIZE + sample_bytes + lap_bytes) { free(laps); return false; }
 
     race_hdr_t h = *tpl_override;
     h.valid = 1;
     h.samples_off = RACE_HDR_SIZE;
-    h.sample_size = RACE_SAMPLE_V3_SIZE;
+    h.sample_size = (uint8_t)sample_sz;
     h.sample_count = total_samples;
     h.lap_count = lap_n;
     h.lap_tbl_bytes = lap_bytes;
@@ -830,8 +939,8 @@ static bool finish_record(const engine_t *e, int lap_count, const float *lap_tim
                     race_hdr_t act = *tpl_override;
                     act.valid = 2;
                     act.samples_off = RACE_HDR_SIZE;
-                    act.sample_size = RACE_SAMPLE_V3_SIZE;
-                    act.sample_count = s_ext_bytes / RACE_SAMPLE_V3_SIZE;
+                    act.sample_size = (uint8_t)active_sample_size();
+                    act.sample_count = s_ext_bytes / active_sample_size();
                     act.record_span = need_blocks * RAW_BLOCK;
                     cok = write_hdr_at(new_off, &act);
                 }
@@ -1135,12 +1244,12 @@ bool race_store_find_session(const rb_uuid_t *session_id, int *out_slot, race_hd
     return found;
 }
 
-race_import_result_t race_store_import_session(const race_hdr_t *tpl,
-                                               const race_sample_v2_t *samples,
-                                               uint32_t sample_count,
-                                               const race_lap_t *laps,
-                                               uint32_t lap_count,
-                                               int *out_slot) {
+race_import_result_t race_store_import_session_v4(const race_hdr_t *tpl,
+                                                  const race_sample_v4_t *samples,
+                                                  uint32_t sample_count,
+                                                  const race_lap_t *laps,
+                                                  uint32_t lap_count,
+                                                  int *out_slot) {
     if (!tpl || !samples || sample_count == 0 || (lap_count && !laps))
         return RACE_IMPORT_INVALID;
     if (!raw_init()) return RACE_IMPORT_IO;
@@ -1180,7 +1289,7 @@ race_import_result_t race_store_import_session(const race_hdr_t *tpl,
         }
     }
     {
-        uint64_t sample_bytes64 = (uint64_t)sample_count * RACE_SAMPLE_V3_SIZE;
+        uint64_t sample_bytes64 = (uint64_t)sample_count * RACE_SAMPLE_V4_SIZE;
         uint64_t lap_bytes64 = (uint64_t)lap_count * sizeof(race_lap_t);
         if (sample_bytes64 > 0x00FFFFFFu || lap_bytes64 > 0x00FFFFFFu) {
             res = RACE_IMPORT_INVALID; goto done;
@@ -1201,7 +1310,7 @@ race_import_result_t race_store_import_session(const race_hdr_t *tpl,
         h.ver = 4;
         h.valid = 2;
         h.samples_off = RACE_HDR_SIZE;
-        h.sample_size = RACE_SAMPLE_V3_SIZE;
+        h.sample_size = RACE_SAMPLE_V4_SIZE;
         h.sample_count = sample_count;
         h.lap_count = lap_count;
         h.lap_tbl_bytes = lap_bytes;
@@ -1277,6 +1386,24 @@ done:
     return res;
 }
 
+race_import_result_t race_store_import_session(const race_hdr_t *tpl,
+                                               const race_sample_v2_t *samples,
+                                               uint32_t sample_count,
+                                               const race_lap_t *laps,
+                                               uint32_t lap_count,
+                                               int *out_slot) {
+    if (!tpl || !samples || sample_count == 0) return RACE_IMPORT_INVALID;
+    race_sample_v4_t *v4 = (race_sample_v4_t *)heap_caps_calloc(
+        sample_count, sizeof(race_sample_v4_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!v4) return RACE_IMPORT_IO;
+    for (uint32_t i = 0; i < sample_count; i++)
+        memcpy(&v4[i], &samples[i], RACE_SAMPLE_V3_SIZE);
+    race_import_result_t r = race_store_import_session_v4(tpl, v4, sample_count,
+                                                           laps, lap_count, out_slot);
+    free(v4);
+    return r;
+}
+
 /* Recover an active session left by power loss (staging meta + external active). */
 bool race_store_recover_pending(void) {
     if (!raw_init() || !staging_available()) return false;
@@ -1293,7 +1420,7 @@ bool race_store_recover_pending(void) {
                 s_ext_off = s_sb.active_off;
                 s_ext_blocks = s_sb.active_blocks;
                 s_ext_bytes = s_sb.active_bytes;
-                s_sample_count = s_ext_bytes / RACE_SAMPLE_V3_SIZE;
+                s_sample_count = s_ext_bytes / hdr_sample_size(&h);
                 s_lap_n = 0;
                 bool ok = finish_record(NULL, 0, NULL, h.duration_ms, &s_tpl);
                 s_ext_off = 0; s_ext_blocks = 0; s_ext_bytes = 0; s_sample_count = 0;
@@ -1319,17 +1446,18 @@ bool race_store_recover_pending(void) {
     mp = (stg_meta_t *)heap_caps_malloc(sizeof(stg_meta_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     uint32_t stg_bytes = 0;
     if (mp) { if (staging_get_meta(mp)) stg_bytes = mp->data_bytes; free(mp); }
-    s_sample_count = (s_ext_bytes + stg_bytes) / RACE_SAMPLE_V3_SIZE;
+    uint32_t rsz = hdr_sample_size(&s_tpl);
+    s_sample_count = (s_ext_bytes + stg_bytes) / rsz;
     /* derive lap table from samples across external + staging */
     s_lap_n = 0;
     for (uint32_t i = 0; i < s_sample_count; i++) {
-        race_sample_v2_t sm;
+        race_sample_v4_t sm;
         bool ok = false;
-        if (i * RACE_SAMPLE_V3_SIZE < s_ext_bytes)
-            ok = read_sample_raw(s_ext_off, RACE_HDR_SIZE, i, &sm);
+        if (i * rsz < s_ext_bytes)
+            ok = read_sample_raw_sz(s_ext_off, RACE_HDR_SIZE, i, rsz, &sm);
         else {
-            uint32_t si = (i * RACE_SAMPLE_V3_SIZE - s_ext_bytes) / RACE_SAMPLE_V3_SIZE;
-            ok = read_sample_staging(si, &sm);
+            uint32_t si = (i * rsz - s_ext_bytes) / rsz;
+            ok = read_sample_staging_sz(si, rsz, &sm);
         }
         if (!ok) break;
         if (sm.lap >= 1) lap_ram_note(sm.lap, i, sm.t_ms);
@@ -1337,13 +1465,13 @@ bool race_store_recover_pending(void) {
     /* duration from last sample */
     uint32_t dur = s_tpl.duration_ms;
     if (!dur && s_sample_count) {
-        race_sample_v2_t last;
+        race_sample_v4_t last;
         bool ok = false;
-        if (stg_bytes >= RACE_SAMPLE_V3_SIZE) {
-            ok = read_sample_staging((stg_bytes / RACE_SAMPLE_V3_SIZE) - 1, &last);
-        } else if (s_ext_bytes >= RACE_SAMPLE_V3_SIZE) {
-            ok = read_sample_raw(s_ext_off, RACE_HDR_SIZE,
-                                 (s_ext_bytes / RACE_SAMPLE_V3_SIZE) - 1, &last);
+        if (stg_bytes >= rsz) {
+            ok = read_sample_staging_sz((stg_bytes / rsz) - 1, rsz, &last);
+        } else if (s_ext_bytes >= rsz) {
+            ok = read_sample_raw_sz(s_ext_off, RACE_HDR_SIZE,
+                                    (s_ext_bytes / rsz) - 1, rsz, &last);
         }
         if (ok) dur = last.t_ms;
     }

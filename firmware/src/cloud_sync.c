@@ -1346,6 +1346,17 @@ static bool build_payload_for_session(const rb_uuid_t *id, dynbuf *body, cloud_b
         for (uint32_t i = 0; i < nlaps && i < 32; i++)
             if (laps[i].flags & 1) del_mask |= (1u << i);
     }
+    bool gcols = h.sample_size >= RACE_SAMPLE_V4_SIZE;
+    char gmeta[128];
+    gmeta[0] = 0;
+    if (gcols) strncat(gmeta, ",\"g_available\":true", sizeof(gmeta) - strlen(gmeta) - 1);
+    if (race_hdr_t0_valid(&h)) {
+        char t0m[72];
+        snprintf(t0m, sizeof t0m,
+                 ",\"t0_anchor\":\"first_lap_flash\",\"t0_offset_ms\":%lu",
+                 (unsigned long)h.reserved_v);
+        strncat(gmeta, t0m, sizeof(gmeta) - strlen(gmeta) - 1);
+    }
     db_printf(body,
         ",\"session\":{\"local_slot\":%d,\"payload\":{\"slot\":%d,\"id\":%lu,"
         "\"session_uuid\":\"%s\",\"track\":%u,\"track_uuid\":\"%s\","
@@ -1355,11 +1366,11 @@ static bool build_payload_for_session(const rb_uuid_t *id, dynbuf *body, cloud_b
     db_json_str(body, h.track_name);
     db_printf(body,
         ",\"start\":%lu,\"end\":%lu,\"duration_ms\":%lu,\"samples\":%lu,"
-        "\"sample_size\":%u,\"laps\":%lu,\"deleted_laps\":%u,\"lap_times\":[",
+        "\"sample_size\":%u%s,\"laps\":%lu,\"deleted_laps\":%u,\"lap_times\":[",
         (unsigned long)h.start_epoch, (unsigned long)h.end_epoch,
         (unsigned long)h.duration_ms, (unsigned long)h.sample_count,
         (unsigned)(h.sample_size ? h.sample_size : RACE_SAMPLE_V3_SIZE),
-        (unsigned long)h.lap_count, (unsigned)del_mask);
+        gmeta, (unsigned long)h.lap_count, (unsigned)del_mask);
     for (uint32_t i = 0; i < nlaps; i++)
         db_printf(body, "%s%.3f", i ? "," : "",
                   (double)((laps[i].flags & 1) ? 0.0f : laps[i].time));
@@ -1392,38 +1403,51 @@ static bool build_payload_for_session(const rb_uuid_t *id, dynbuf *body, cloud_b
     char line[512];
     int n = snprintf(line, sizeof(line),
         "Format,3\nSession title,\"%s\"\nSession type,Lap timing\nTrack name,\"%s\"\n"
-        "timestamp,fragment_id,lap_number,elapsed_time,latitude,longitude,speed,gps_accuracy_m,satellites,fix_type\n"
-        "unix time,,,s,deg,deg,m/s,m,,count\n"
-        ",,,,100: gps,100: gps,100: gps,100: gps,100: gps,100: gps\n",
-        h.track_name, h.track_name);
+        "timestamp,fragment_id,lap_number,elapsed_time,latitude,longitude,speed,gps_accuracy_m,satellites,fix_type%s\n"
+        "unix time,,,s,deg,deg,m/s,m,,count%s\n"
+        ",,,,100: gps,100: gps,100: gps,100: gps,100: gps,100: gps%s\n",
+        h.track_name, h.track_name,
+        gcols ? ",g_lat_g,g_long_g" : "",
+        gcols ? ",g,g" : "",
+        gcols ? ",100: imu,100: imu" : "");
     ok = csv_write(&sink, line, n);
     uint32_t hdr_crc = cloud_crc32(0xFFFFFFFFu, (const uint8_t *)line, (size_t)n) ^ 0xFFFFFFFFu;
     uint32_t row0_crc = 0, rowN_crc = 0, rowc = 0;
     int64_t l1cut = cloud_lap1_cutoff_ms(slot, &h);
     const uint32_t CHUNK = 512;
-    race_sample_v2_t *smp = NULL;
+    race_sample_v4_t *smp = NULL;
     if (ok) {
-        smp = (race_sample_v2_t *)heap_caps_malloc(
-            sizeof(race_sample_v2_t) * CHUNK, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        smp = (race_sample_v4_t *)heap_caps_malloc(
+            sizeof(race_sample_v4_t) * CHUNK, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (!smp) ok = false;
     }
     for (uint32_t off = 0; ok && off < h.sample_count; ) {
         uint32_t want = h.sample_count - off;
         if (want > CHUNK) want = CHUNK;
-        uint32_t got = race_store_read_samples(slot, off, want, smp);
+        uint32_t got = race_store_read_samples_v4(slot, off, want, smp);
         if (!got) break;
         for (uint32_t k = 0; k < got && ok; k++) {
-            race_sample_v2_t *sm = &smp[k];
+            race_sample_v4_t *sm = &smp[k];
             if (sm->lap == 0 || sm->lap > h.lap_count) continue;
             if (sm->lap == 1 && (int64_t)sm->t_ms < l1cut) continue;
             if (laps && sm->lap <= nlaps && (laps[sm->lap - 1].flags & 1)) continue;
-            n = snprintf(line, sizeof(line),
-                "%.3f,0,%u,%.3f,%.7f,%.7f,%.3f,%.2f,%u,%u\n",
-                (double)h.start_epoch + sm->t_ms / 1000.0, sm->lap,
-                sm->t_ms / 1000.0, sm->lat_e7 / 1e7, sm->lon_e7 / 1e7,
-                sm->speed10 / 36.0,
-                sm->accuracy_cm == 0xFFFFu ? -1.0 : sm->accuracy_cm / 100.0,
-                sm->sats, sm->fix_type);
+            if (gcols)
+                n = snprintf(line, sizeof(line),
+                    "%.3f,0,%u,%.3f,%.7f,%.7f,%.3f,%.2f,%u,%u,%.3f,%.3f\n",
+                    (double)h.start_epoch + sm->t_ms / 1000.0, sm->lap,
+                    sm->t_ms / 1000.0, sm->lat_e7 / 1e7, sm->lon_e7 / 1e7,
+                    sm->speed10 / 36.0,
+                    sm->accuracy_cm == 0xFFFFu ? -1.0 : sm->accuracy_cm / 100.0,
+                    sm->sats, sm->fix_type,
+                    sm->g_lat_mg / 1000.0, sm->g_long_mg / 1000.0);
+            else
+                n = snprintf(line, sizeof(line),
+                    "%.3f,0,%u,%.3f,%.7f,%.7f,%.3f,%.2f,%u,%u\n",
+                    (double)h.start_epoch + sm->t_ms / 1000.0, sm->lap,
+                    sm->t_ms / 1000.0, sm->lat_e7 / 1e7, sm->lon_e7 / 1e7,
+                    sm->speed10 / 36.0,
+                    sm->accuracy_cm == 0xFFFFu ? -1.0 : sm->accuracy_cm / 100.0,
+                    sm->sats, sm->fix_type);
             uint32_t rc = cloud_crc32(0xFFFFFFFFu, (const uint8_t *)line, (size_t)n) ^ 0xFFFFFFFFu;
             if (rowc == 0) row0_crc = rc;
             rowN_crc = rc;
@@ -2255,6 +2279,41 @@ int cloud_sync_dbg_build(int raw_slot, char *msg, int cap) {
         else
             snprintf(msg, (size_t)cap, "ok=0 slot=%d body=%d", raw_slot, len);
     }
+    return ok ? 0 : -1;
+}
+
+static bool mem_contains(const uint8_t *p, size_t n, const char *needle) {
+    if (!p || !needle) return false;
+    size_t m = strlen(needle);
+    if (m == 0 || m > n) return false;
+    for (size_t i = 0; i + m <= n; i++)
+        if (memcmp(p + i, needle, m) == 0) return true;
+    return false;
+}
+
+int cloud_sync_dbg_check_payload(int raw_slot, char *msg, int cap) {
+    race_hdr_t h;
+    if (raw_slot < 0 || !race_store_info(raw_slot, &h)) {
+        if (msg && cap) snprintf(msg, (size_t)cap, "bad slot");
+        return -1;
+    }
+    dynbuf body;
+    cloud_build_t st;
+    int slot_found = -1;
+    int brc = build_payload_via_task(&h.session_id, &body, &st, &slot_found);
+    bool ok = brc == 0;
+    bool g = false, t0 = false;
+    if (ok && body.p && body.len) {
+        g = mem_contains(body.p, body.len, "\"g_available\":true");
+        t0 = mem_contains(body.p, body.len, "\"t0_anchor\":\"first_lap_flash\"") &&
+             mem_contains(body.p, body.len, "\"t0_offset_ms\":");
+    }
+    size_t len = body.len;
+    db_free(&body);
+    if (msg && cap > 0)
+        snprintf(msg, (size_t)cap, "ok=%d g_available=%d t0_anchor=%d rows=%u csv=%u body=%u",
+                 ok ? 1 : 0, g ? 1 : 0, t0 ? 1 : 0, (unsigned)st.rows,
+                 (unsigned)st.csv_bytes, (unsigned)len);
     return ok ? 0 : -1;
 }
 

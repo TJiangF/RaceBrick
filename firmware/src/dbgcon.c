@@ -15,6 +15,7 @@ typedef int dbgcon_unused_t;
 #include "rowsim.h"
 #include "input.h"
 #include "gps.h"
+#include "geo.h"
 #include "mpu6050.h"
 #include "race_store.h"
 #include "esp_timer.h"
@@ -108,7 +109,7 @@ static void cmd_help(void) {
            "      tone <hz> <ms> [vol] | vol [0..100]\n"
            "      music play|stop|status|verify | music upload <bytes> <crc32>\n"
            "      outmode [headphone|speaker] | ledbright [0..100] | arttest | artdemo [96|192|off] | uistyle [0|1] | lang [0|1]\n"
-           "      slate [preview|off|<8hex>]\n"
+           "      slate [preview|off|<8hex>] | gt0test\n"
            "      time | timesync | cloud time\n"
            "      tracklen [all|slot] | tracklentest\n"
            "      cloud status|register|state|upload <slot>|build <slot>|enqueue <slot>|retry|clear [all]|route [auto|wifi|4g]|pause [0|1]|mark <slot> <0-3|uploaded|pending|failed>\n"
@@ -807,6 +808,106 @@ static void cmd_tracklentest(void) {
     if (e4 >= 1.0f) ok = false;   /* mixed trace intentionally perturbed */
     printf("TRACKLENTEST ok=%d\n", ok ? 1 : 0);
     free(a); free(b); free(mix);
+}
+
+static void cmd_gt0test(void) {
+    if (race_store_active()) { printf("GT0TEST busy active\n"); return; }
+    int before = race_store_count();
+    bool ok = true;
+    if (!race_store_begin(-1, "GT0TEST", 0, NULL, NULL, 0)) {
+        printf("GT0TEST begin failed\n");
+        return;
+    }
+    vTaskDelay(pdMS_TO_TICKS(35));
+    const uint64_t t0_fix = 3600000000ULL;   /* arbitrary GNSS time-of-day us */
+    race_store_mark_t0(t0_fix);
+    race_store_sample_g(31.2, 121.4, 36.0f, 1, true, 9001, t0_fix,
+                        1.5f, 10, 2, 500, -1200);
+    race_store_sample_g(31.20001, 121.40001, 36.0f, 1, true, 9002,
+                        t0_fix + 120000ULL, 1.5f, 10, 2, -250, 750);
+    float lap = 0.120f;
+    race_store_end_newtrack(1, &lap, 0.120f);
+    int slot = race_store_count() - 1;
+    race_hdr_t h;
+    memset(&h, 0, sizeof h);
+    race_sample_v4_t a, b;
+    race_sample_v2_t v2;
+    memset(&a, 0, sizeof a); memset(&b, 0, sizeof b); memset(&v2, 0, sizeof v2);
+    bool hi = race_store_info(slot, &h);
+    bool ra = race_store_read_sample_v4(slot, 0, &a);
+    bool rb = race_store_read_sample_v4(slot, 1, &b);
+    bool rv2 = race_store_read_sample_v2(slot, 0, &v2);
+    char cmsg[160] = "";
+    int cc = cloud_sync_dbg_check_payload(slot, cmsg, sizeof cmsg);
+    char csvrow[256] = "";
+    bool csv_ok = netcfg_dbg_first_csv_row(slot, csvrow, sizeof csvrow) &&
+                  strstr(csvrow, ",0.500,-1.200") != NULL;
+    if (!hi || h.sample_size != RACE_SAMPLE_V4_SIZE ||
+        h.reserved_w != RACE_T0_MAGIC || h.reserved_v < 20 ||
+        !ra || !rb || a.t_ms != 0 || b.t_ms != 120 ||
+        a.g_lat_mg != 500 || a.g_long_mg != -1200 ||
+        b.g_lat_mg != -250 || b.g_long_mg != 750 || !rv2 || cc != 0 || !csv_ok)
+        ok = false;
+    bool del = race_store_delete(slot);
+    app_reload_logs();
+    int after = race_store_count();
+    /* Legacy 24-byte session readability + G=0 check. */
+    int lslot = -1;
+    race_hdr_t lh;
+    race_sample_v4_t lv;
+    for (int i = 0; i < race_store_count(); i++) {
+        if (race_store_info(i, &lh) && lh.sample_size == RACE_SAMPLE_V3_SIZE) {
+            lslot = i;
+            break;
+        }
+    }
+    bool legacy_ok = true;
+    if (lslot >= 0) {
+        memset(&lv, 0, sizeof lv);
+        legacy_ok = race_store_read_sample_v4(lslot, 0, &lv) &&
+                    lv.g_lat_mg == 0 && lv.g_long_mg == 0;
+    }
+    /* Simulated GNSS crossing: normal crossing and outlap-ending crossing
+     * should both set engine.race_t0_fix_us for the first data-start lap_event. */
+    bool cross_norm = false, cross_out = false;
+    {
+        int *tslots = (int *)heap_caps_malloc(sizeof(int) * 16, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        track_t *tr = (track_t *)heap_caps_malloc(sizeof(track_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        engine_t *eng = (engine_t *)heap_caps_malloc(sizeof(engine_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        int nt = (tslots && tr && eng) ? tstore_slots(tslots, 16) : 0;
+        if (nt > 0 && tstore_load(tslots[0], tr) && tr->geo && tr->nscale > 1e-9f) {
+            geo_ref_t ref = { tr->glat0, tr->glon0 };
+            float mx = 0, my = 0;
+            geo_meters(&ref, tr->line_lat, tr->line_lon, &mx, &my);
+            float h = tr->line_hdg;
+            double lat0, lon0, lat1, lon1;
+            geo_from_meters(&ref, mx - 10.0f * cosf(h), my - 10.0f * sinf(h), &lat0, &lon0);
+            geo_from_meters(&ref, mx + 10.0f * cosf(h), my + 10.0f * sinf(h), &lat1, &lon1);
+            engine_init(eng, tr, false, &g.imu);
+            engine_update_gnss(eng, 1.0f, lat0, lon0, 20.0f, true, 7001, 1000000ULL);
+            engine_update_gnss(eng, 1.0f, lat1, lon1, 20.0f, true, 7002, 2000000ULL);
+            cross_norm = eng->lap_event && eng->race_t0_fix_us > 1000000ULL &&
+                         eng->race_t0_fix_us <= 2000000ULL;
+            engine_init(eng, tr, false, &g.imu);
+            engine_update_gnss(eng, 1.0f, lat1, lon1, 20.0f, true, 7101, 3000000ULL);
+            engine_update_gnss(eng, 1.0f, lat0, lon0, 20.0f, true, 7102, 4000000ULL);
+            engine_update_gnss(eng, 1.0f, lat1, lon1, 20.0f, true, 7103, 5000000ULL);
+            cross_out = eng->lap_event && !eng->outlap_pending &&
+                        eng->race_t0_fix_us > 4000000ULL &&
+                        eng->race_t0_fix_us <= 5000000ULL;
+        }
+        free(tslots); free(tr); free(eng);
+    }
+    if (!cross_norm || !cross_out) ok = false;
+    printf("GT0TEST ok=%d slot=%d size=%u magic=%d off=%lums tms=(%lu,%lu) "
+           "g=(%d,%d)/(%d,%d) v2=%d csvrow=%d payload=(%s) del=%d count=%d->%d "
+           "legacy_ok=%d lslot=%d cross=(%d,%d)\n",
+           ok ? 1 : 0, slot, h.sample_size,
+           race_hdr_t0_valid(&h) ? 1 : 0, (unsigned long)h.reserved_v,
+           (unsigned long)a.t_ms, (unsigned long)b.t_ms,
+           a.g_lat_mg, a.g_long_mg, b.g_lat_mg, b.g_long_mg,
+           rv2 ? 1 : 0, csv_ok ? 1 : 0, cmsg, del ? 1 : 0, before, after,
+           legacy_ok ? 1 : 0, lslot, cross_norm ? 1 : 0, cross_out ? 1 : 0);
 }
 
 static void cmd_time(void) {
@@ -2002,6 +2103,10 @@ static void dispatch(char *cmd) {
             theme_set(g.theme_light);
         }
         printf("theme %d\n", g.theme_light);
+        return;
+    }
+    if (!strcmp(cmd, "gt0test")) {
+        cmd_gt0test();
         return;
     }
     if (!strcmp(cmd, "time")) {

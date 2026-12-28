@@ -724,6 +724,8 @@ void engine_reset(engine_t *e) {
     e->gpsFix = false;
     e->gnssInit = false; e->lapArmed = false; e->start_seen = false;
     e->outlap_pending = false;
+    e->lap_event_fix_us = 0;
+    e->race_t0_fix_us = 0;
     e->last_fix_seq = 0; e->prev_fix_us = 0; e->start_us = 0; e->lap_start_us = 0;
     e->sPrev = 0; e->alongPrev = 0;
 }
@@ -1050,7 +1052,11 @@ void engine_update_gnss(engine_t *e, float dt, double lat, double lon,
         e->lapArmed = true;
         /* The first crossing while starting before the line is the outlap
          * boundary too; flash the same LED indication. */
-        if (crossed) e->lap_event = true;
+        if (crossed) {
+            e->lap_event = true;
+            e->lap_event_fix_us = cross_us;
+            if (!e->race_t0_fix_us) e->race_t0_fix_us = cross_us;
+        }
         /* If the first fix is already past the line, the car has to complete
          * a partial lap first. That crossing is an outlap, not lap 1. */
         e->outlap_pending = already_ahead && along > 1.0f;
@@ -1118,6 +1124,8 @@ void engine_update_gnss(engine_t *e, float dt, double lat, double lon,
             /* End the outlap without adding a lap/best entry. The next
              * complete crossing will become lap 1. Still flash the LEDs. */
             e->lap_event = true;
+            e->lap_event_fix_us = cross_us;
+            if (!e->race_t0_fix_us) e->race_t0_fix_us = cross_us;
             e->outlap_pending = false;
             e->lap = 1;
             e->lap_start_us = cross_us;
@@ -1131,6 +1139,7 @@ void engine_update_gnss(engine_t *e, float dt, double lat, double lon,
         } else if (lap_elapsed > 2.0f) {
             e->elapsed = lap_elapsed;
             engine_gnss_lap(e);
+            e->lap_event_fix_us = cross_us;
             e->lap_start_us = cross_us;
             e->elapsed = (float)(gnss_delta_us(cross_us, fix_us) / 1e6);
             e->time = (float)(gnss_delta_us(e->start_us, fix_us) / 1e6);

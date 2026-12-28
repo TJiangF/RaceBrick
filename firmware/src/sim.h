@@ -162,6 +162,8 @@ typedef struct {
     bool  paused, running;
     bool  logged;
     bool  lap_event;      /* set for one frame when a lap is completed */
+    uint64_t lap_event_fix_us;  /* GNSS fix time of the current lap_event */
+    uint64_t race_t0_fix_us;    /* first data-start crossing fix time (t0) */
 
     mpu_t    *sensor;
     fusion_t  fusion;

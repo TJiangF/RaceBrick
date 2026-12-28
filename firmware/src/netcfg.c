@@ -746,6 +746,18 @@ static void source_hash_hex(const uint8_t data[32], char out[65]) {
     sha_hex(data, out, 65);
 }
 
+static bool hdr_has_g(const race_hdr_t *h) {
+    return h && h->sample_size >= RACE_SAMPLE_V4_SIZE;
+}
+static int fmt_t0_json(const race_hdr_t *h, char *out, int cap) {
+    if (!out || cap <= 0) return 0;
+    out[0] = 0;
+    if (!race_hdr_t0_valid(h)) return 0;
+    return snprintf(out, (size_t)cap,
+                    ",\"t0_anchor\":\"first_lap_flash\",\"t0_offset_ms\":%lu",
+                    (unsigned long)h->reserved_v);
+}
+
 static esp_err_t h_api_v2_manifest(httpd_req_t *req) {
     char *b = (char *)heap_caps_malloc(65536, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!b) {
@@ -789,18 +801,22 @@ static esp_err_t h_api_v2_manifest(httpd_req_t *req) {
         rb_uuid_format(&h.track_revision_id, rid, sizeof(rid));
         sha_hex(h.data_hash, sha, sizeof(sha));
         source_hash_hex(h.source_hash, shash);
+        char t0[72];
+        fmt_t0_json(&h, t0, sizeof t0);
         n += snprintf(b + n, 65536 - n,
             "%s{\"session_id\":\"%s\",\"local_slot\":%d,\"track_id\":\"%s\","
             "\"track_revision_id\":\"%s\",\"track_version\":%lu,"
             "\"track_name\":\"%s\",\"start\":%lu,\"end\":%lu,"
             "\"duration_ms\":%lu,\"laps\":%lu,\"samples\":%lu,"
-            "\"sample_size\":%u,\"content_hash\":\"%s\",\"source_hash\":\"%s\","
+            "\"sample_size\":%u,\"g_available\":%d%s,"
+            "\"content_hash\":\"%s\",\"source_hash\":\"%s\","
             "\"telemetry_available\":true}",
             first ? "" : ",", sid, i, tid, rid, (unsigned long)h.track_revision,
             h.track_name, (unsigned long)h.start_epoch, (unsigned long)h.end_epoch,
             (unsigned long)h.duration_ms, (unsigned long)h.lap_count,
             (unsigned long)h.sample_count,
-            (unsigned)(h.sample_size ? h.sample_size : RACE_SAMPLE_V3_SIZE), sha, shash);
+            (unsigned)(h.sample_size ? h.sample_size : RACE_SAMPLE_V3_SIZE),
+            hdr_has_g(&h) ? 1 : 0, t0, sha, shash);
         first = false;
     }
     n += snprintf(b + n, 65536 - n, "]}");
@@ -1181,12 +1197,15 @@ static esp_err_t h_api_sessions(httpd_req_t *req) {
         rb_uuid_format(&h.track_revision_id, rid, sizeof(rid));
         sha_hex(h.data_hash, sha, sizeof(sha));
         source_hash_hex(h.source_hash, shash);
+        char t0[72];
+        fmt_t0_json(&h, t0, sizeof t0);
         n += snprintf(b + n, cap - n,
             "%s{\"slot\":%d,\"id\":%lu,\"session_uuid\":\"%s\","
             "\"track\":%u,\"track_uuid\":\"%s\",\"track_revision_id\":\"%s\","
             "\"track_version\":%lu,\"track_name\":\"%s\","
             "\"start\":%lu,\"end\":%lu,\"duration_ms\":%lu,"
-            "\"samples\":%lu,\"sample_size\":%u,\"laps\":%lu,\"mode\":%u,"
+            "\"samples\":%lu,\"sample_size\":%u,\"g_available\":%d%s,"
+            "\"laps\":%lu,\"mode\":%u,"
             "\"content_hash\":\"%s\",\"source_hash\":\"%s\"}",
             first ? "" : ",", i, (unsigned long)h.id, sid,
             h.track_slot, tid, rid, (unsigned long)h.track_revision,
@@ -1194,6 +1213,7 @@ static esp_err_t h_api_sessions(httpd_req_t *req) {
             (unsigned long)h.end_epoch, (unsigned long)h.duration_ms,
             (unsigned long)h.sample_count,
             (unsigned)(h.sample_size ? h.sample_size : RACE_SAMPLE_V3_SIZE),
+            hdr_has_g(&h) ? 1 : 0, t0,
             (unsigned long)h.lap_count, h.mode, sha, shash);
         first = false;
     }
@@ -1230,18 +1250,22 @@ static esp_err_t h_api_session(httpd_req_t *req) {
     const int bigcap = 65536;
     char *bb = (char *)heap_caps_malloc(bigcap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!bb) { free(laps); httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "oom"); return ESP_FAIL; }
+    char t0[72];
+    fmt_t0_json(&h, t0, sizeof t0);
     int n = snprintf(bb, bigcap,
         "{\"slot\":%d,\"id\":%lu,\"session_uuid\":\"%s\","
         "\"track\":%u,\"track_uuid\":\"%s\",\"track_revision_id\":\"%s\","
         "\"track_version\":%lu,\"track_name\":\"%s\","
         "\"start\":%lu,\"end\":%lu,\"duration_ms\":%lu,"
-        "\"samples\":%lu,\"sample_size\":%u,\"laps\":%lu,\"deleted_laps\":%u,"
+        "\"samples\":%lu,\"sample_size\":%u,\"g_available\":%d%s,"
+        "\"laps\":%lu,\"deleted_laps\":%u,"
         "\"content_hash\":\"%s\",\"source_hash\":\"%s\",\"lap_times\":[", id,
         (unsigned long)h.id, sid,
         h.track_slot, tid, rid, (unsigned long)h.track_revision, h.track_name,
         (unsigned long)h.start_epoch, (unsigned long)h.end_epoch,
         (unsigned long)h.duration_ms, (unsigned long)h.sample_count,
         (unsigned)(h.sample_size ? h.sample_size : RACE_SAMPLE_V3_SIZE),
+        hdr_has_g(&h) ? 1 : 0, t0,
         (unsigned long)h.lap_count, (unsigned)del_mask, sha, shash);
     for (uint32_t i = 0; i < nlaps && n < bigcap - 2048; i++)
         n += snprintf(bb + n, bigcap - n, "%s%.3f", i ? "," : "",
@@ -1519,6 +1543,39 @@ static esp_err_t h_api_session_traces(httpd_req_t *req) {
     return rr;
 }
 
+static int session_csv_row(const race_hdr_t *h, const race_sample_v4_t *sm,
+                           char *line, size_t cap) {
+    if (!line || cap == 0 || !h || !sm) return 0;
+    bool gcols = hdr_has_g(h);
+    if (gcols)
+        return snprintf(line, cap,
+            "%.3f,0,%u,%.3f,%.7f,%.7f,%.3f,%.2f,%u,%u,%.3f,%.3f\n",
+            (double)h->start_epoch + sm->t_ms / 1000.0, sm->lap, sm->t_ms / 1000.0,
+            sm->lat_e7 / 1e7, sm->lon_e7 / 1e7, sm->speed10 / 36.0,
+            sm->accuracy_cm == 0xFFFFu ? -1.0 : sm->accuracy_cm / 100.0,
+            sm->sats, sm->fix_type,
+            sm->g_lat_mg / 1000.0, sm->g_long_mg / 1000.0);
+    return snprintf(line, cap,
+        "%.3f,0,%u,%.3f,%.7f,%.7f,%.3f,%.2f,%u,%u\n",
+        (double)h->start_epoch + sm->t_ms / 1000.0, sm->lap, sm->t_ms / 1000.0,
+        sm->lat_e7 / 1e7, sm->lon_e7 / 1e7, sm->speed10 / 36.0,
+        sm->accuracy_cm == 0xFFFFu ? -1.0 : sm->accuracy_cm / 100.0,
+        sm->sats, sm->fix_type);
+}
+
+bool netcfg_dbg_first_csv_row(int slot, char *line, int cap) {
+    race_hdr_t h;
+    if (!line || cap <= 0 || slot < 0 || !race_store_info(slot, &h)) return false;
+    race_sample_v4_t sm;
+    for (int i = 0; i < (int)h.sample_count && i < 64; i++) {
+        if (!race_store_read_sample_v4(slot, i, &sm)) break;
+        if (sm.lap == 0 || sm.lap > h.lap_count || !(sm.flags & 1)) continue;
+        int n = session_csv_row(&h, &sm, line, (size_t)cap);
+        return n > 0;
+    }
+    return false;
+}
+
 static esp_err_t h_api_session_file(httpd_req_t *req) {
     int id = query_int(req, "id", -1);
     race_hdr_t h;
@@ -1530,8 +1587,9 @@ static esp_err_t h_api_session_file(httpd_req_t *req) {
     uint32_t nlaps = 0;
     race_lap_t *laps = race_store_load_laps(id, &nlaps);
     const uint32_t CHUNK = 512;
-    race_sample_v2_t *smp = (race_sample_v2_t *)heap_caps_malloc(
-        sizeof(race_sample_v2_t) * CHUNK, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    bool gcols = hdr_has_g(&h);
+    race_sample_v4_t *smp = (race_sample_v4_t *)heap_caps_malloc(
+        sizeof(race_sample_v4_t) * CHUNK, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     const int OBUF_SZ = 32768;
     char *obuf = (char *)heap_caps_malloc((size_t)OBUF_SZ, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!smp || !obuf) {
@@ -1544,35 +1602,33 @@ static esp_err_t h_api_session_file(httpd_req_t *req) {
     bool v2 = true;
     int n = snprintf(line, sizeof line,
         "Format,3\nSession title,\"%s\"\nSession type,Lap timing\nTrack name,\"%s\"\n"
-        "timestamp,fragment_id,lap_number,elapsed_time,latitude,longitude,speed%s\n"
-        "unix time,,,s,deg,deg,m/s%s\n"
-        ",,,,100: gps,100: gps,100: gps%s\n", h.track_name, h.track_name,
+        "timestamp,fragment_id,lap_number,elapsed_time,latitude,longitude,speed%s%s\n"
+        "unix time,,,s,deg,deg,m/s%s%s\n"
+        ",,,,100: gps,100: gps,100: gps%s%s\n", h.track_name, h.track_name,
         v2 ? ",gps_accuracy_m,satellites,fix_type" : "",
+        gcols ? ",g_lat_g,g_long_g" : "",
         v2 ? ",m,,count" : "",
-        v2 ? ",100: gps,100: gps,100: gps" : "");
+        gcols ? ",g,g" : "",
+        v2 ? ",100: gps,100: gps,100: gps" : "",
+        gcols ? ",100: imu,100: imu" : "");
     httpd_resp_send_chunk(req, line, n);
     int outn = 0;
     for (uint32_t off = 0; off < h.sample_count; ) {
         uint32_t want = h.sample_count - off;
         if (want > CHUNK) want = CHUNK;
-        uint32_t got = race_store_read_samples(id, off, want, smp);
+        uint32_t got = race_store_read_samples_v4(id, off, want, smp);
         if (!got) break;
         for (uint32_t k = 0; k < got; k++) {
-            race_sample_v2_t *sm = &smp[k];
+            race_sample_v4_t *sm = &smp[k];
             if (sm->lap == 0 || sm->lap > h.lap_count) continue;
             if (sm->lap == 1 && (int64_t)sm->t_ms < l1cut) continue;
             if (laps && sm->lap <= nlaps && (laps[sm->lap - 1].flags & 1)) continue;
-            if (v2) {
-                n = snprintf(line, sizeof line, "%.3f,0,%u,%.3f,%.7f,%.7f,%.3f,%.2f,%u,%u\n",
-                             (double)h.start_epoch + sm->t_ms / 1000.0, sm->lap, sm->t_ms / 1000.0,
-                             sm->lat_e7 / 1e7, sm->lon_e7 / 1e7, sm->speed10 / 36.0,
-                             sm->accuracy_cm == 0xFFFFu ? -1.0 : sm->accuracy_cm / 100.0,
-                             sm->sats, sm->fix_type);
-            } else {
+            if (v2)
+                n = session_csv_row(&h, sm, line, sizeof line);
+            else
                 n = snprintf(line, sizeof line, "%.3f,0,%u,%.3f,%.7f,%.7f,%.3f\n",
                              (double)h.start_epoch + sm->t_ms / 1000.0, sm->lap, sm->t_ms / 1000.0,
                              sm->lat_e7 / 1e7, sm->lon_e7 / 1e7, sm->speed10 / 36.0);
-            }
             if (n > 0 && outn + n > OBUF_SZ) {
                 httpd_resp_send_chunk(req, obuf, outn);
                 outn = 0;
@@ -1633,8 +1689,8 @@ static esp_err_t h_api_session_chunk(httpd_req_t *req) {
     uint32_t nlaps = 0;
     race_lap_t *laps = race_store_load_laps(id, &nlaps);
     const uint32_t CHUNK = 512;
-    race_sample_v2_t *smp = (race_sample_v2_t *)heap_caps_malloc(
-        sizeof(race_sample_v2_t) * CHUNK, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    race_sample_v4_t *smp = (race_sample_v4_t *)heap_caps_malloc(
+        sizeof(race_sample_v4_t) * CHUNK, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!smp) {
         free(out); free(laps);
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "oom");
@@ -1646,20 +1702,15 @@ static esp_err_t h_api_session_chunk(httpd_req_t *req) {
     for (uint32_t pos = start; pos < end && (size_t)n < cap - 340; ) {
         uint32_t want = end - pos;
         if (want > CHUNK) want = CHUNK;
-        uint32_t got = race_store_read_samples(id, pos, want, smp);
+        uint32_t got = race_store_read_samples_v4(id, pos, want, smp);
         if (!got) break;
         for (uint32_t k = 0; k < got && (size_t)n < cap - 340; k++) {
-            race_sample_v2_t *sm = &smp[k];
+            race_sample_v4_t *sm = &smp[k];
             if (sm->lap == 0 || sm->lap > h.lap_count) continue;
             if (laps && sm->lap <= nlaps && (laps[sm->lap - 1].flags & 1)) continue;
             int ln;
             if (v2) {
-                ln = snprintf(line, sizeof(line),
-                    "%.3f,0,%u,%.3f,%.7f,%.7f,%.3f,%.2f,%u,%u\n",
-                    (double)h.start_epoch + sm->t_ms / 1000.0, sm->lap, sm->t_ms / 1000.0,
-                    sm->lat_e7 / 1e7, sm->lon_e7 / 1e7, sm->speed10 / 36.0,
-                    sm->accuracy_cm == 0xFFFFu ? -1.0 : sm->accuracy_cm / 100.0,
-                    sm->sats, sm->fix_type);
+                ln = session_csv_row(&h, sm, line, sizeof line);
             } else {
                 ln = snprintf(line, sizeof(line),
                     "%.3f,0,%u,%.3f,%.7f,%.7f,%.3f\n",

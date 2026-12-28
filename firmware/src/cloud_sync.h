@@ -65,6 +65,7 @@ int  cloud_sync_dbg_state(char *msg, int cap);
 int  cloud_sync_dbg_timesync(char *msg, int cap);
 int  cloud_sync_dbg_upload(int raw_slot, char *msg, int cap);
 int  cloud_sync_dbg_build(int raw_slot, char *msg, int cap);
+int  cloud_sync_dbg_check_payload(int raw_slot, char *msg, int cap);
 int  cloud_sync_dbg_retry(char *msg, int cap);
 int  cloud_sync_dbg_clear(bool all, char *msg, int cap);
 void cloud_sync_dbg_set_route(int route, char *msg, int cap);

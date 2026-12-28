@@ -15,6 +15,8 @@
 
 #define RACE_HDR_SIZE      4096u
 #define RACE_SAMPLE_V3_SIZE 24u
+#define RACE_SAMPLE_V4_SIZE 28u
+#define RACE_T0_MAGIC      0x5430464Cu   /* "T0LF": first-lap-flash t0 anchor */
 #define RACE_MAX_LAPS      0u   /* removed: lap count is variable/on-flash */
 
 typedef struct {
@@ -24,7 +26,7 @@ typedef struct {
     uint32_t id;
     uint16_t track_slot;
     uint8_t  mode;
-    uint8_t  sample_size;   /* 24 for v3 samples */
+    uint8_t  sample_size;   /* 24 = legacy v3 samples, 28 = v4 with G */
     char     track_name[12];
     char     date[20];
     uint32_t start_epoch;
@@ -42,7 +44,7 @@ typedef struct {
     uint8_t  flags;
     uint8_t  vehicle;       /* vehicle index (low nibble) */
     uint8_t  reverse;       /* track direction flag (CCW) */
-    uint32_t reserved_v;
+    uint32_t reserved_v;    /* t0 anchor: t0_offset_ms when reserved_w == T0LF */
     uint32_t reserved_w;
     rb_uuid_t session_id;
     rb_uuid_t track_id;
@@ -92,12 +94,44 @@ typedef struct __attribute__((packed)) {
 } race_sample_v2_t;
 _Static_assert(sizeof(race_sample_v2_t) == RACE_SAMPLE_V3_SIZE, "v3 sample must be 24 bytes");
 
+/* v4 raw sample (28 bytes): v3 fields + calibrated vehicle-frame G values
+ * (milli-g, +lat = right, +long = forward; 0 when IMU unavailable). */
+typedef struct __attribute__((packed)) {
+    uint32_t t_ms;
+    int32_t  lat_e7;
+    int32_t  lon_e7;
+    uint16_t speed10;
+    uint16_t accuracy_cm;
+    uint16_t lap;
+    uint8_t  sats;
+    uint8_t  fix_type;
+    uint8_t  flags;
+    uint8_t  reserved;
+    uint8_t  reserved2[2];
+    int16_t  g_lat_mg;
+    int16_t  g_long_mg;
+} race_sample_v4_t;
+_Static_assert(sizeof(race_sample_v4_t) == RACE_SAMPLE_V4_SIZE, "v4 sample must be 28 bytes");
+
+static inline bool race_hdr_t0_valid(const race_hdr_t *h) {
+    return h && h->reserved_w == RACE_T0_MAGIC;
+}
+
 bool race_store_begin(int track_slot, const char *track_name, int mode,
                       const rb_uuid_t *track_id, const rb_uuid_t *track_revision_id,
                       uint32_t track_revision);
 void race_store_sample(double lat, double lon, float speed_kmh, int lap, bool fix,
                        uint32_t fix_seq, uint64_t fix_time_us,
                        float accuracy_m, int satellites, int fix_type);
+/* v4 sample with G values (milli-g, +lat right / +long forward). */
+void race_store_sample_g(double lat, double lon, float speed_kmh, int lap, bool fix,
+                         uint32_t fix_seq, uint64_t fix_time_us,
+                         float accuracy_m, int satellites, int fix_type,
+                         int16_t g_lat_mg, int16_t g_long_mg);
+/* Anchor t0 to the first start-line crossing fix time (only once per session):
+ * subsequent sample t_ms is relative to fix_us and header reserved_v/w store
+ * t0_offset_ms + RACE_T0_MAGIC. */
+void race_store_mark_t0(uint64_t fix_us);
 void race_store_end(const engine_t *e);
 void race_store_end_newtrack(int lap_count, const float *lap_times, float duration_s);
 bool race_store_active(void);
@@ -123,9 +157,12 @@ bool race_store_has_pending(void);
 bool race_store_info(int slot, race_hdr_t *out);
 bool race_store_read_sample(int slot, int index, race_sample_t *out);
 bool race_store_read_sample_v2(int slot, int index, race_sample_v2_t *out);
+bool race_store_read_sample_v4(int slot, int index, race_sample_v4_t *out);
 /* Bulk contiguous read (avoids per-sample SD transactions on long sessions). */
 uint32_t race_store_read_samples(int slot, uint32_t start, uint32_t count,
                                  race_sample_v2_t *out);
+uint32_t race_store_read_samples_v4(int slot, uint32_t start, uint32_t count,
+                                    race_sample_v4_t *out);
 uint32_t race_store_lap_count(const race_hdr_t *h);
 void race_store_set_vehicle(const rb_uuid_t *session_id, int vehicle_code);
 void race_store_set_active_vehicle(int vehicle_code);
@@ -162,3 +199,10 @@ race_import_result_t race_store_import_session(const race_hdr_t *tpl,
                                                const race_lap_t *laps,
                                                uint32_t lap_count,
                                                int *out_slot);
+/* New imports write 28-byte v4 samples (with G values). */
+race_import_result_t race_store_import_session_v4(const race_hdr_t *tpl,
+                                                  const race_sample_v4_t *samples,
+                                                  uint32_t sample_count,
+                                                  const race_lap_t *laps,
+                                                  uint32_t lap_count,
+                                                  int *out_slot);

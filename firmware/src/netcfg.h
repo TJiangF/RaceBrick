@@ -47,3 +47,5 @@ int  netcfg_take_goto(int *enter);
 /* Debug: inject a short button press for bench automation.
  * Returns 0=none, 1=UP, 2=DOWN, 3=PUSH, 4=BACK. */
 int  netcfg_take_key(void);
+
+bool netcfg_dbg_first_csv_row(int slot, char *line, int cap);

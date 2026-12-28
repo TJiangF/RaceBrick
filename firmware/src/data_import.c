@@ -147,19 +147,24 @@ typedef struct {
     double ts;
     double elapsed;
     double lat, lon, speed, acc;
+    double glat, glong;
     int frag, lap, sats, fix;
     int fields;
 } csv_row_t;
 
 static int parse_csv_row(const char *line, csv_row_t *r) {
     double ts = 0, elapsed = 0, lat = 0, lon = 0, spd = 0, acc = 0;
+    double glat = 0, glong = 0;
     int frag = 0, lap = 0, sats = 0, fix = 0;
-    int n = sscanf(line, "%lf,%d,%d,%lf,%lf,%lf,%lf,%lf,%d,%d",
-                   &ts, &frag, &lap, &elapsed, &lat, &lon, &spd, &acc, &sats, &fix);
+    int n = sscanf(line,
+                   "%lf,%d,%d,%lf,%lf,%lf,%lf,%lf,%d,%d,%lf,%lf",
+                   &ts, &frag, &lap, &elapsed, &lat, &lon, &spd, &acc, &sats, &fix,
+                   &glat, &glong);
     if (n < 7) return -1;
     if (!isfinite(ts) || !isfinite(elapsed) || !isfinite(lat) || !isfinite(lon) ||
         !isfinite(spd) || !isfinite(acc))
         return -1;
+    if (n >= 12 && (!isfinite(glat) || !isfinite(glong))) return -1;
     if (lap < 1 || lap > 65535) return -1;
     if (lat < -90.0 || lat > 90.0 || lon < -180.0 || lon > 180.0) return -1;
     if (elapsed < 0.0 || elapsed > 4294967.0) return -1;
@@ -173,12 +178,14 @@ static int parse_csv_row(const char *line, csv_row_t *r) {
     r->lap = lap;
     r->sats = (n >= 9) ? sats : 0;
     r->fix = (n >= 10) ? fix : 0;
+    r->glat = (n >= 12) ? glat : 0.0;
+    r->glong = (n >= 12) ? glong : 0.0;
     r->fields = n;
     return 0;
 }
 
 typedef struct {
-    race_sample_v2_t *samples;
+    race_sample_v4_t *samples;
     uint32_t count;
     uint32_t max_lap;
     uint32_t last_t_ms;
@@ -223,8 +230,8 @@ static bool parse_csv_dataset(char *csv, int len, csv_parsed_t *out) {
     }
     if (rows == 0 || max_lap == 0 || max_lap > 1000) return false;
 
-    out->samples = (race_sample_v2_t *)heap_caps_calloc(
-        rows, sizeof(race_sample_v2_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    out->samples = (race_sample_v4_t *)heap_caps_calloc(
+        rows, sizeof(race_sample_v4_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     out->stats = (lap_stat_t *)heap_caps_calloc(
         (size_t)max_lap + 1, sizeof(lap_stat_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!out->samples || !out->stats) { csv_parsed_free(out); return false; }
@@ -245,7 +252,7 @@ static bool parse_csv_dataset(char *csv, int len, csv_parsed_t *out) {
                 csv_parsed_free(out);
                 return false;
             }
-            race_sample_v2_t *sm = &out->samples[idx];
+            race_sample_v4_t *sm = &out->samples[idx];
             memset(sm, 0, sizeof(*sm));
             double ms = r.elapsed * 1000.0;
             uint32_t t_ms = (uint32_t)llround(ms);
@@ -269,6 +276,16 @@ static bool parse_csv_dataset(char *csv, int len, csv_parsed_t *out) {
             sm->sats = (uint8_t)(r.sats < 0 ? 0 : (r.sats > 255 ? 255 : r.sats));
             sm->fix_type = (uint8_t)(r.fix < 0 ? 0 : (r.fix > 255 ? 255 : r.fix));
             sm->flags = 1;
+            if (r.fields >= 12) {
+                long gl = llround(r.glat * 1000.0);
+                long gn = llround(r.glong * 1000.0);
+                if (gl < -32768) gl = -32768;
+                if (gl > 32767) gl = 32767;
+                if (gn < -32768) gn = -32768;
+                if (gn > 32767) gn = 32767;
+                sm->g_lat_mg = (int16_t)gl;
+                sm->g_long_mg = (int16_t)gn;
+            }
             lap_stat_t *st = &out->stats[r.lap];
             if (st->count == 0) {
                 st->first_idx = idx;
@@ -418,7 +435,7 @@ esp_err_t h_api_session_import(httpd_req_t *req) {
     tpl.id = (uint32_t)start_epoch;
     tpl.track_slot = (uint16_t)track_slot;
     tpl.mode = (uint8_t)(mode & 0xFF);
-    tpl.sample_size = RACE_SAMPLE_V3_SIZE;
+    tpl.sample_size = RACE_SAMPLE_V4_SIZE;
     snprintf(tpl.track_name, sizeof(tpl.track_name), "%s", tn);
     tpl.start_epoch = (uint32_t)start_epoch;
     tpl.duration_ms = (uint32_t)(duration_ms > 0 ? duration_ms : (int)parsed.last_t_ms);
@@ -436,7 +453,7 @@ esp_err_t h_api_session_import(httpd_req_t *req) {
     free(tr);
 
     int out_slot = -1;
-    race_import_result_t r = race_store_import_session(
+    race_import_result_t r = race_store_import_session_v4(
         &tpl, parsed.samples, parsed.count, laps, n_laps, &out_slot);
     ESP_LOGI(TAG, "session import '%s' rows=%lu laps=%lu -> %d slot=%d",
              tn, (unsigned long)parsed.count, (unsigned long)n_laps,

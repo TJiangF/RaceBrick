@@ -120,6 +120,12 @@ static void cb_race_del_oldest_no(void);
 static void cb_race_pending_del_yes(void);
 static void cb_race_pending_del_no(void);
 static void fit_text_width(char *out, int cap, const char *src, int max_w, int scale);
+static int16_t g_to_mg(float gval) {
+    float mg = gval * 1000.0f;
+    if (mg > 32767.0f) mg = 32767.0f;
+    if (mg < -32768.0f) mg = -32768.0f;
+    return (int16_t)lroundf(mg);
+}
 
 /* ---------- helpers ---------- */
 static void title_c(const char *s, int y) {
@@ -4442,9 +4448,24 @@ void screens_update(float dt) {
         g.rec_warm_fixes++;
         g.rec_lap_samples++;
         if (g.rec_raw_slot >= 0 && gp->has_pos && gp->fix_type >= 1 && gp->fix_time_valid) {
-            race_store_sample(gp->lat, gp->lon, gp->speed_kmh, g.rec_laps + 1, true,
-                              gp->fix_seq, gp->fix_time_us, gp->hacc,
-                              gp->sats_used, gp->fix_type);
+            float g_lat = 0.0f, g_long = 0.0f;
+            bool g_ok = false;
+            if (g.imu_ok) {
+                float ax, ay, az, gx, gy, gz, tp;
+                if (mpu6050_read(&ax, &ay, &az, &gx, &gy, &gz, &tp)) {
+                    float gl, gn, gu;
+                    if (app_imu_axes(ax, ay, az, &gl, &gn, &gu)) {
+                        g_lat = gl;
+                        g_long = gn;
+                        g_ok = true;
+                    }
+                }
+            }
+            race_store_sample_g(gp->lat, gp->lon, gp->speed_kmh, g.rec_laps + 1, true,
+                                gp->fix_seq, gp->fix_time_us, gp->hacc,
+                                gp->sats_used, gp->fix_type,
+                                g_ok ? g_to_mg(g_lat) : 0,
+                                g_ok ? g_to_mg(g_long) : 0);
         }
         if (gp->fix_time_valid && !g.rec_lap_start_us) {
             g.rec_lap_start_us = gp->fix_time_us;
@@ -4609,16 +4630,10 @@ void screens_update(float dt) {
         }
         if (g.engine_valid) {
             bool gnss_fix = gp->has_pos && gp->fix_type >= 1 && gp->fix_time_valid;
-            if (e->real && gnss_fix && e->start_seen && !e->outlap_pending) {
-                race_store_sample(gp->lat, gp->lon, gp->speed_kmh,
-                                  e->lap, true, gp->fix_seq, gp->fix_time_us,
-                                  gp->hacc, gp->sats_used, gp->fix_type);
-            }
-            e->speedMul = g.simSpeed;
+            bool g_sample_ok = false;
             if (e->real) {
-                engine_update_gnss(e, dt, gp->lat, gp->lon, gp->speed_kmh,
-                                   gnss_fix, gp->fix_seq, gp->fix_time_us);
-                /* real G for the G-meter panel */
+                /* Read/smooth G BEFORE storing the GNSS sample so each raw
+                 * sample carries the same vehicle-frame G as the G-meter. */
                 float ax, ay, az, gx, gy, gz, tp;
                 if (g.imu_ok && mpu6050_read(&ax, &ay, &az, &gx, &gy, &gz, &tp)) {
                     float gl, gn, gu;
@@ -4626,6 +4641,7 @@ void screens_update(float dt) {
                         const float k = 0.25f;
                         e->gLat = e->gLat * (1 - k) + gl * k;
                         e->gLong = e->gLong * (1 - k) + gn * k;
+                        g_sample_ok = true;
                     }
                     e->gTick = (e->gTick + 1) % 2;
                     if (e->gTick == 0) {
@@ -4636,11 +4652,26 @@ void screens_update(float dt) {
                         }
                     }
                 }
+                if (gnss_fix && e->start_seen && !e->outlap_pending) {
+                    race_store_sample_g(gp->lat, gp->lon, gp->speed_kmh,
+                                        e->lap, true, gp->fix_seq, gp->fix_time_us,
+                                        gp->hacc, gp->sats_used, gp->fix_type,
+                                        g_sample_ok ? g_to_mg(e->gLat) : 0,
+                                        g_sample_ok ? g_to_mg(e->gLong) : 0);
+                }
+            }
+            e->speedMul = g.simSpeed;
+            if (e->real) {
+                engine_update_gnss(e, dt, gp->lat, gp->lon, gp->speed_kmh,
+                                   gnss_fix, gp->fix_seq, gp->fix_time_us);
             } else {
                 engine_update(e, dt);
             }
             if (e->lap_event) {
                 e->lap_event = false;
+                if (race_store_active())
+                    race_store_mark_t0(e->race_t0_fix_us ? e->race_t0_fix_us
+                                                         : gp->fix_time_us);
                 lap_flash_engine(e);
                 /* Outlap and every subsequent start-line crossing: alert even
                  * when Settings volume is muted. */

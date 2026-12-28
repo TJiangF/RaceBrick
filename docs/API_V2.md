@@ -951,3 +951,32 @@ Error codes: `400 invalid_payload`, `401 device_auth_failed`, `403 forbidden`,
   `race_store_begin`, before the start-line crossing/outlap) so it does not hide the
   live race timer at the start-line crossing. Input is ignored during the 2-second slate
   and the normal race screen resumes afterward.
+
+
+### 11.6 Race Log G Values And T0 Anchor (Phase 1)
+
+- New raw race sessions use a 28-byte sample record (`sample_size=28`, `race_sample_v4_t`):
+  `t_ms` (uint32), `lat_e7` (int32), `lon_e7` (int32), `speed10` (uint16, 0.1 km/h),
+  `accuracy_cm` (uint16), `lap` (uint16), `sats` (uint8), `fix_type` (uint8),
+  `flags` (uint8), `reserved` (uint8), `reserved2[2]` (uint8[2]),
+  `g_lat_mg` (int16, milli-g, +right), `g_long_mg` (int16, milli-g, +forward).
+  Legacy 24-byte sessions remain readable; their G values are treated as unavailable/0.
+  G values come from the calibrated MPU6050 vehicle-frame `right`/`forward` acceleration
+  (`app_imu_axes`) and are sampled with the GNSS sample; 0 when IMU is unavailable.
+- CSV export/upload for sessions with `sample_size >= 28` appends two columns after
+  `fix_type`: `g_lat_g,g_long_g` (values in g = mg/1000, 3 decimals). Legacy sessions
+  keep their existing 10-column CSV. Consumers must ignore unknown trailing columns.
+- Uploaded session payload adds `g_available: true` plus:
+  - `t0_anchor: "first_lap_flash"`
+  - `t0_offset_ms`: milliseconds from race screen entry / `start_epoch` to the first
+    start-line crossing LED lap flash (the race-data t0 anchor).
+  The raw sample `t_ms` time base is the same first start-line crossing (`t0 = LED lap
+  flash onset`), so future video overlays can align the first lap LED flash frame to
+  Race Log t=0. Legacy sessions have no t0 anchor (`t0_offset_ms` absent, header
+  reserved fields 0). On-device `race_hdr_t` stores the anchor in `reserved_v =
+  t0_offset_ms` and `reserved_w = 0x5430464C` ("T0LF" magic) when valid.
+- Server summary lap `points` keep `[x, y, kmh, elapsed]` for legacy CSVs and append
+  `[g_lat_g, g_long_g]` when the uploaded CSV carries G columns.
+- The existing crossing LED lap flash is reused as the visual t0 anchor; no extra
+  start-line flash/marker is added. The start-screen clap slate still identifies the
+  session code; `start_epoch + t0_offset_ms` gives the coarse absolute t0 time.
