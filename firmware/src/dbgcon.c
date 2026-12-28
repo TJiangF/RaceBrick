@@ -107,7 +107,7 @@ static void cmd_help(void) {
            "      micstat | audio | audio idle [quiet|mid|fast] | micrec [sec] | micplay [gain] | micloop [sec] | micdump [off] [cnt]\n"
            "      tone <hz> <ms> [vol] | vol [0..100]\n"
            "      music play|stop|status|verify | music upload <bytes> <crc32>\n"
-           "      outmode [headphone|speaker] | spkprof [a|b|c|d] | ledbright [0..100] | arttest | artdemo [96|192|off] | uistyle [0|1] | lang [0|1]\n"
+           "      outmode [headphone|speaker] | ledbright [0..100] | arttest | artdemo [96|192|off] | uistyle [0|1] | lang [0|1]\n"
            "      tracklen [all|slot] | tracklentest\n"
            "      cloud status|register|state|upload <slot>|build <slot>|enqueue <slot>|retry|clear [all]|route [auto|wifi|4g]|pause [0|1]|mark <slot> <0-3|uploaded|pending|failed>\n"
            "      powersave [0|1] | wifi status | 4g status | sys | heapcheck\n");
@@ -826,11 +826,9 @@ static void cmd_sys(void) {
     {
         buzzer_idle_info_t ii;
         buzzer_get_idle_info(&ii);
-        printf("    out=%s profile=%s(%s) idle_mode=%d carrier=%dHz res=%dbit saved_outmode=%d\n",
-               g.audio_out ? "SPEAKER" : "HEADPHONE",
-               buzzer_speaker_profile_code(buzzer_speaker_profile()),
-               buzzer_speaker_profile_name(buzzer_speaker_profile()),
-               ii.mode, ii.carrier_hz, ii.res_bits, g.audio_out);
+        printf("    out=%s idle_mode=%d carrier=%dHz res=%dbit saved_outmode=%d\n",
+               g.audio_out ? "SPEAKER" : "HEADPHONE", ii.mode, ii.carrier_hz,
+               ii.res_bits, g.audio_out);
     }
     {
         char bc[640];
@@ -1008,10 +1006,8 @@ static void print_audio_idle(void) {
     const char *m = ii.mode == BUZZER_IDLE_QUIET ? "quiet" :
                     ii.mode == BUZZER_IDLE_MID ? "mid" : "fast";
     const char *om = buzzer_output_mode() == BUZZER_OUT_SPEAKER ? "SPEAKER" : "HEADPHONE";
-    int sp = buzzer_speaker_profile();
-    printf("AUDIO idle mode=%s out=%s prof=%s(%s) carrier=%dHz res=%dbit duty=%u(raw=%u) sigout=%d gptimer=%s stage=%d busy=%d gpio=%d task_prio=%d task_state=%d\n",
-           m, om, buzzer_speaker_profile_code(sp), buzzer_speaker_profile_name(sp),
-           ii.carrier_hz, ii.res_bits, (unsigned)ii.duty, (unsigned)ii.duty_raw,
+    printf("AUDIO idle mode=%s out=%s carrier=%dHz res=%dbit duty=%u(raw=%u) sigout=%d gptimer=%s stage=%d busy=%d gpio=%d task_prio=%d task_state=%d\n",
+           m, om, ii.carrier_hz, ii.res_bits, (unsigned)ii.duty, (unsigned)ii.duty_raw,
            ii.sig_out_en ? 1 : 0, ii.timer_running ? "run" : "stop", ii.stage,
            ii.busy ? 1 : 0, ii.gpio_level, ii.task_prio, ii.task_state);
 }
@@ -1986,27 +1982,6 @@ static void dispatch(char *cmd) {
             theme_set(g.theme_light);
         }
         printf("theme %d\n", g.theme_light);
-        return;
-    }
-    if (!strcmp(cmd, "spkprof")) {
-        char *a = strtok(NULL, " \t");
-        if (a) {
-            int p = -1;
-            if (!strcasecmp(a, "a") || !strcmp(a, "0")) p = 0;
-            else if (!strcasecmp(a, "b") || !strcmp(a, "1")) p = 1;
-            else if (!strcasecmp(a, "c") || !strcmp(a, "2")) p = 2;
-            else if (!strcasecmp(a, "d") || !strcmp(a, "3")) p = 3;
-            if (p < 0) { printf("usage: spkprof [a|b|c|d]\n"); return; }
-            g.spk_profile = p;
-            buzzer_set_speaker_profile(p);
-            app_save_settings();
-            printf("SPKPROF set=%s(%s) saved=%d\n",
-                   buzzer_speaker_profile_code(p), buzzer_speaker_profile_name(p),
-                   g.spk_profile);
-        }
-        int cp = buzzer_speaker_profile();
-        printf("SPKPROF %s %s idx=%d\n",
-               buzzer_speaker_profile_code(cp), buzzer_speaker_profile_name(cp), cp);
         return;
     }
     if (!strcmp(cmd, "tracklen")) {

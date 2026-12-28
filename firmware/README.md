@@ -514,83 +514,20 @@ lat/lon ──geo_meters()──▶ 局部米制 (x=东, y=北)
   - HEADPHONE：保持原 **10-bit @ 78.125 kHz**（80 MHz/1024）；两级 RC ~7.2 kHz 对载波衰减约 41 dB，10-bit 量化约 60 dB；耳机链路经 150Ω 衰减，原调音用户已确认良好，不改 DSP/增益/音量曲线。
   - SPEAKER：默认 **9-bit @ 156.25 kHz**（80 MHz/512，`mid=256, range=248`）；相比 78.125 kHz 载波多约 +6 dB RC 衰减（降低 8Ω 喇叭上可闻的 PWM 载波纹波/嘶声），同时保留 9-bit（约 54 dB）量化信噪比；8-bit @ 312.5 kHz 虽有 +12 dB 载波衰减，但量化只有 8-bit（约 48 dB），在低阻喇叭上更易出现量化嘶声。9-bit/156.25k 是噪声与分辨率的折中，quiet idle 仍停车（`duty=0 sigout=0 gptimer=stop`）。
   - 可用 `dbgcon audio idle fast/mid/quiet` 做载波 A/B（`fast`=10-bit 78.125k、`mid`=8-bit 312.5k、`quiet`=按当前输出模式：耳机 10-bit/喇叭 9-bit）；`audio idle quiet` 回到无输出。`buzzer_set_idle_mode` 仍只在空闲时切换。
-- **SPEAKER 专用数字处理（耳机路径分支保持原值；2026-12-28 响度提升后数值）**：
-  - 常量（`buzzer.c` 顶部便于微调）：`SPK_PREGAIN=2.00f`（原 1.30，+3.7 dB）、`SPK_PCM_THR=0.50f`（原 0.58）、`SPK_PCM_RATIO=2.6f`（原 2.2）、`SPK_STREAM_THR=0.50f`（原 0.60）、`SPK_STREAM_RATIO=2.5f`（原 2.0）、`SPK_CEILING=0.92f`（原 0.82，≈30,146 int16，保留 8% 余量）、`SPK_TONE_FS=85`（原 78，0.85 FS，仍受 28000 上限保护）。
-  - 音量映射：`SOUND VOLUME=0` 保持静音；`1..100` 先映射为 `min(100, (vol*3+1)/2)`（30%→45%，50%→75%，100%→100%），再乘 `SPK_PREGAIN=2.00` 数字驱动（PCM/语音/MIC/音乐路径）。100% 时为 2.00× 预增益并受喇叭 limiter 限制；`tone/melody` 用同一映射但幅度 0.85 FS（与耳机相同，不再额外降低），MAX DUDUDU 仍保留 horn 谐波。
-  - PCM/语音/MIC（`render_pcm`）：HP **150 Hz**（减少 8Ω 小喇叭无效低音/振幅）、LP **6 kHz** 2 阶低通（压低 4–8 kHz 嘶声/刺耳）、peaking EQ `EQ_SPEECH` +2.0 dB@2300 Hz（耳机 +1.0）、`EQ_MIC` +3.0 dB@2300 Hz（耳机 +3.5，仍保留 -38 dBFS MIC 向下扩展噪声门）；压缩阈值 0.50 / 2.6:1 / ceiling 0.92 / release 80 ms（耳机保持 0.60 / 2.5:1 / 0.88 / 60 ms）；保持 4 ms 淡入淡出。
-  - 音乐流（`stream_dsp_t`）：HP **140 Hz**（耳机 100 Hz）、peak +1.5 dB@2300 Hz（耳机 +2.5 dB@2600 Hz）、LP **6 kHz**、压缩 0.50 / 2.5:1 / ceiling 0.92 / release 80 ms（耳机保持 0.70 / 1.8:1 / 0.88 / 100 ms）；播放中 `SOUND VOLUME` 实时作用；MIC 噪声门不套用到音乐。
-  - 音量/过载保护：输出最高被 ceiling（0.92 FS≈30,146 int16）限制，`clip=0`；`MIC TEST/micplay/micloop` 仍用 `min_vol=60`（喇叭映射为 90%×2.00，自动增益/门限仍生效）。
-- **dbgcon**：`outmode [headphone|speaker]`（无参数查询；带参数切换、调用 `buzzer_set_output_mode`、保存 NVS 并打印 `OUTMODE set=... ok=... saved=...` + `AUDIO idle ...`）；`audio`/`micstat` 的 `AUDIO idle` 行新增 `out=HEADPHONE|SPEAKER` 与当前 `carrier/res`；`sys` 新增 `out=... idle_mode=... carrier=...Hz res=...bit saved_outmode=...`。原有 `audio idle [quiet|mid|fast]` 可做载波 A/B。
-- **验证记录（`-st7796-dbg`，`/dev/cu.usbmodem1101`，psave=1/亮度 saved50/LED10/音量30/歌曲已存，烧录后等 IMU CALIB 完成）**：
-  - 5 env 全部编译通过（`pio run`）；`-st7796-dbg` RAM 46.1% / Flash 71.7%（3,005,443 B）。烧录成功。
-  - Settings 截图（`/tmp/rb-song-shots`，未入库）：`settings_hp_light_zh_f1.png`、`settings_audioout_hp_light_zh_f1.png`（选中第 2 项 `音频输出 / 耳机`）、`settings_audioout_spk_toast_light_zh_f1.png`、`settings_audioout_spk_light_zh_f1.png`（`音频输出 / 喇叭`）、`settings_audioout_spk_dark_zh_f1.png`（深色）；（历史输出模式任务）滚动窗口/顶部布局正常，中文与 `HEADPHONE/SPEAKER` 均不溢出。UI PUSH 切换后 `sys` 显示 `out=SPEAKER ... carrier=156250Hz res=9bit saved_outmode=1`，重启后仍为 SPEAKER（NVS `outmode` 持久化），最后切回 HEADPHONE（`saved_outmode=0`）。
-  - 耳机模式（原调音无回归）：`tone 1000 500 30` → `out=8000 peak=8355 max_update=2us max_late=54us late=0 underrun=0 clip=0`；`voice 1.0`（78468@20k）→ `out=62774 peak=12698 rms=2374.2 max_update=3us max_late=70us`；`PLAY SONG` 20.2 s → `out=322664 src=4224000 peak=7982 rms=1127.5 max_update=3us max_late=106us late=0 underrun=0 clip_out=0`；`micloop 2` → `out=31998 src=16000 vol=60 gain=32.00 peak=791 rms=148.2 max_update=2us max_late=76us late=0 underrun=0 clip=0`、`GATE min=-20.0dB below=100%`；UI `MAX DUDUDU` → `out=180000 peak=6921 max_update=3us max_late=134us late=0 underrun=0 clip=0`；UI `MIC TEST` 5 s → `out=79998 src=40000 peak=833 rms=163.9 max_update=3us max_late=118us late=0 underrun=0 clip=0`、`GATE min=-19.3dB`；`vol 0` 拒播 `volume 0`、`vol 100` `tone` `peak=27851 clip=0`；结束 `AUDIO idle mode=quiet out=HEADPHONE carrier=78125Hz res=10bit duty=0(raw=0) sigout=0 gptimer=stop`。
-  - 喇叭模式（同 vol=30）：`tone 1000 500 30` → `peak=11501`（较耳机 +2.8 dB）`max_update=2us max_late=54us late=0 underrun=0 clip=0`；`voice 1.0` → `peak=22239 rms=4494.0`（约 +5.0/+5.5 dB）`max_update=2us max_late=53us`；`PLAY SONG` 20.2 s → `out=323874 peak=14600 rms=2050.6`（约 +4.7/+5.2 dB）`max_update=3us max_late=108us late=0 underrun=0 clip_out=0`；`micloop 2` → `out=31998 peak=1078 rms=252.1 max_update=3us max_late=111us late=0 underrun=0 clip=0`、`GATE min=-19.8dB`；UI `MAX DUDUDU` → `out=180000 peak=9526 max_update=3us max_late=106us late=0 underrun=0 clip=0`；UI `MIC TEST` 5 s → `out=79998 src=40000 peak=1590 rms=304.0 max_update=2us max_late=108us late=0 underrun=0 clip=0`、`GATE min=-19.9dB`；`vol 0` 静音/拒播、`vol 100` `voice 0.5` `peak=23559 rms=4967.6 clip=0`、`tone` `peak=25558 clip=0`（ceiling 0.82 限制，无削顶）。结束/停止 `AUDIO idle mode=quiet out=SPEAKER carrier=156250Hz res=9bit duty=0(raw=0) sigout=0 gptimer=stop`。
-  - 喇叭载波 A/B（`audio idle`）：`mid` → `carrier=312500Hz res=8bit duty=128 sigout=1 gptimer=stop`，`tone` `out=4800 peak=11501 late=0 clip=0`；`fast` → `carrier=78125Hz res=10bit duty=512 sigout=1`，`tone` `out=4800 peak=11501 late=0 clip=0`；`quiet` 回 `carrier=156250Hz res=9bit duty=0 sigout=0 gptimer=stop`；载波切换均无 underrun/late/clip，最终恢复 quiet。
-  - 回归：`music verify ok=1 bytes=2112000 readback_crc=3ed7d72a`；`storinfo` `tracks 11/1008 (ext)`、`race count=16`、`logs=22`；`heapcheck ok=1 int_free=135419 psram_free=6241748`；无 WDT/panic/BLE malloc failed；最终 `POWER save=1 brightness=30(saved=50) led=10(saved=10)`、`vol=30`、`out=HEADPHONE`、screen=1 HOME、IMU CALIB auto 完成。
-- **已知限制/注意**：若喇叭实际接在 H_L/H_R 或单端对地，软件无法补偿 150Ω 串联/半幅输出，需先纠正到 VO1-VO2；8Ω 喇叭低音天生有限，喇叭模式特意低切 140–150 Hz；NS8002 功放增益/供电/喇叭效率决定绝对响度，数字预增益 +5.8 dB 与 limiter 在避免削顶的前提下提高响度；喇叭模式噪声/响度是否满意需用户耳听确认，可在 Settings 中切回 `HEADPHONE` 保持原耳机音质。
+- **SPEAKER 专用数字处理（已按用户要求恢复 1845785 原始基线；2026-12-28 revert-speaker-tuning）**：
+  - 音量映射：`SOUND VOLUME=0` 保持静音；`1..100` 先映射为 `min(100, (vol*3+1)/2)`（30%→45%，50%→75%，100%→100%），再乘 **1.30×** 数字驱动（PCM/语音/MIC/音乐路径，`out_vol_gain`）；`tone/melody` 用同一映射但幅度 **0.78 FS**（耳机 0.85 FS），共享上限 `28000`；MAX DUDUDU 保留 horn 谐波。
+  - PCM/语音/MIC（`render_pcm`）：HP **150 Hz**（减少 8Ω 小喇叭无效低音/振幅）、LP **6 kHz** 2 阶低通（压低 4–8 kHz 嘶声/刺耳）、peaking EQ `EQ_SPEECH` +2.0 dB@2300 Hz（耳机 +1.0）、`EQ_MIC` +3.0 dB@2300 Hz（耳机 +3.5，仍保留 -38 dBFS MIC 向下扩展噪声门）；压缩 **0.58 / 2.2:1 / ceiling 0.82** / release 80 ms（耳机 0.60 / 2.5:1 / 0.88 / 60 ms）；保持 4 ms 淡入淡出。
+  - 音乐流（`stream_dsp_t`）：HP **140 Hz**（耳机 100 Hz）、peak +1.5 dB@2300 Hz（耳机 +2.5 dB@2600 Hz）、LP **6 kHz**、压缩 **0.60 / 2.0:1 / ceiling 0.82** / release 80 ms（耳机 0.70 / 1.8:1 / 0.88 / 100 ms）；播放中 `SOUND VOLUME` 实时作用；MIC 噪声门不套用到音乐。
+  - 音量/过载保护：输出最高被 ceiling（0.82 FS≈26,869 int16）限制，`clip=0`；`MIC TEST/micplay/micloop` 仍用 `min_vol=60`（喇叭映射为 90%×1.30，自动增益/门限仍生效）。
+- **已知限制/注意**：若喇叭实际接在 H_L/H_R 或单端对地，软件无法补偿 150Ω 串联/半幅输出，需先纠正到 VO1-VO2；8Ω 喇叭低音天生有限，喇叭模式特意低切 140–150 Hz；NS8002 功放增益/供电/喇叭效率决定绝对响度；喇叭模式噪声/响度是否满意需用户耳听确认，可在 Settings 中切回 `HEADPHONE` 保持原耳机音质。
 
-### SPEAKER 响度提升（speaker-volume 任务，2026-12-28）
+### SPEAKER 调音恢复（revert-speaker-tuning 任务，2026-12-28）
 
-> 后续 `speaker-account-track` 任务将 SPEAKER 改为 A/B/C/D 四档可选方案（默认 B CLEAN）；本节旧的固定 `2.00×/0.92/压缩0.50` 配置等价于 C RMS，完整四档参数与对比见下文“SPEAKER 多方案调音”。
-
-- **目的**：用户反馈 SPEAKER 清晰但 100% 仍偏小；仅调 SPEAKER 专用数字路径（预增益 1.30→2.00、压缩阈值/比例、ceiling 0.82→0.92、tone/MAX DUDUDU 0.78→0.85 FS），HEADPHONE 分支数值/行为完全不变，未改硬件/引脚/EQ/MIC 门逻辑/Settings UI。
-- **实测对比（`-st7796-dbg`，稳定可复现脚本；所有项 `clip=0 late=0 underrun=0`，`max_update≤6us max_late≤195us`）**：
-
-| 项目（SPEAKER） | 旧基线 | 新值 | 变化 |
-|---|---|---|---|
-| `vol 30 voice 1.0` | peak 22239 / rms 4494.0 | peak 25538 / rms 6456.5 | +1.2 dB / +3.15 dB |
-| `vol 100 voice 0.5` | peak 23559 / rms 4967.6 | peak 27256 / rms 7008.5 | +1.26 dB / +2.99 dB |
-| `vol 100 voice 1.0` | — | peak 30146 (ceiling) / rms 10118.2 | 到达 0.92 ceiling，clip=0 |
-| `vol 30 PLAY SONG 20s` | peak 15118 / rms 2051.1 | peak 19134 / rms 3153.0 | +2.05 dB / +3.74 dB |
-| `vol 100 PLAY SONG 20s` | peak 26628 / rms 4548.2 | peak 30146 / rms 6695.7 | +1.08 dB / +3.36 dB |
-| `vol 30 tone 1000Hz 500ms` | peak 11501 | peak 12533 | +0.75 dB |
-| `vol 100 tone 1000Hz 500ms` | peak 25558 | peak 27851 | +0.74 dB |
-| `vol 30 MAX DUDUDU` | peak 9526 | peak 10381 | +0.75 dB |
-| `vol 100 MAX DUDUDU` | — | peak 23068 | clip=0 |
-| `vol 30 micloop 2` | peak 22356 / rms 2047.5 | peak 24094 / rms 2847.9 | MIC 电平随环境/AGC 变化，仅同场对比；clip=0 |
-| `vol 100 micloop 2` | — | peak 28559 / rms 3021.0 | clip=0，未触 ceiling |
-
-  说明：旧基线为本次改动前在同一设备/同一歌曲/同一环境实测（`voice 1.0 vol30`、`voice 0.5 vol100`、`tone vol100`、`MAX DUDUDU vol30` 与任务卡/上文旧记录一致；`PLAY SONG 20s` 旧记录为 20.2s peak 14600/rms 2050.6 与本次 20.0s 基线一致）。voice/music 平均响度约 +3.0～3.7 dB（预增益 +3.7 dB，压缩/ceiling 再提升峰值与限幅余量）；tone/MAX DUDUDU 约 +0.75 dB。`voice 1.0`/`PLAY SONG` 在 100% 时峰值恰好等于 `0.92*32767=30146`（≤~30,500 目标，clip=0）。
-- **HEADPHONE 回归（与改动前逐项对比）**：`vol 100 tone` peak=27851（一致）、`vol 100 voice 0.5` peak=20261 / rms=3956.6（一致）、`vol 30 voice 1.0` peak=12698 / rms=2374.2（一致）、`vol 30 PLAY SONG 20s` peak=8522 / rms=1134.9（与旧 20.2s 记录 7982/1127.5 的差异来自截取时长/停止点；耳机 DSP 分支未改）；耳机路径 `clip=0`。
-- **编译/设备回归**：5 env 全部 SUCCESS、无 warning：`esp32-s3-devkitm-1` RAM 42.5% / Flash 64.0% (2,685,811 B)、`-st7796` RAM 42.6% / Flash 64.0% (2,685,243 B)、`-st7796-selftest` RAM 4.8% / Flash 27.8% (1,165,687 B)、`-debug` RAM 46.2% / Flash 72.6% (3,044,511 B，debug log=3)、`-st7796-dbg` RAM 46.2% / Flash 72.6% (3,046,199 B，debug log=3)；烧录 `-st7796-dbg` 到 `/dev/cu.usbmodem1101`，等 `IMU CALIBRATED`。`music verify ok=1 bytes=2112000 readback_crc=3ed7d72a`；`storinfo` tracks 11/1008、race 16、logs 22；`heapcheck ok=1 int_free=15823 psram_free=5387544`；无 WDT/panic/BLE malloc failed；最终 HOME（screen=1）、`out=SPEAKER saved_outmode=1 carrier=156250Hz res=9bit`、`vol=100`、`POWER save=0 brightness=50(saved=50) led=20(saved=20)`、UISTYLE1/LANG0/theme1 与测试前实际 NVS 一致并已恢复（注：任务卡“最后已知 HEADPHONE/vol30/LED10”已过时，设备实际起始为 SPEAKER/vol100/LED20，按实际保留）。
-- **需用户耳听确认/限制**：数字路径已把 100% 下平均响度提升约 +3～4 dB、峰值提升至 ceiling 0.92（约 +1 dB 上限），并保持 4 ms 淡入淡出/压缩平滑，无削顶；若耳听仍嫌小或某类音乐/语音偏刺耳，可微调 `buzzer.c` 的 `SPK_PREGAIN`（建议 1.8–2.1）/`SPK_CEILING`（建议 ≤0.93）/`SPK_STREAM_THR`，但绝对响度仍受 NS8002 功放增益、8Ω 喇叭效率、供电与接线（必须跨接 VO1-VO2，不是 H_L/H_R 或对地）限制；硬件问题无法靠固件补偿。HEADPHONE 调音未变，若听感不满意请确认 Settings `AUDIO OUT` 为相应模式。
-
-### SPEAKER 多方案调音（speaker-account-track 任务，2026-12-28）
-
-- **四档 profile（`buzzer.c` `SPK_PROFILES[4]`，仅作用于 SPEAKER；HEADPHONE 路径/参数完全不变）**：
-
-| 档 | 名称 | 预增益 | PCM thr/ratio | stream thr/ratio | ceiling | tone | osc cap |
-|---|---|---|---|---|---|---|---|
-| A | ORIG（旧原版基线） | 1.30 | 0.58 / 2.2 | 0.60 / 2.0 | 0.82 | 0.78 FS | 28000 |
-| B | CLEAN（**默认**） | 1.70 | 0.68 / 1.6 | 0.68 / 1.5 | 0.94 | 0.85 FS | 28000 |
-| C | RMS（上一版 2.00/0.92） | 2.00 | 0.50 / 2.6 | 0.50 / 2.5 | 0.92 | 0.85 FS | 28000 |
-| D | MAX（最响） | 2.40 | 0.45 / 3.0 | 0.45 / 3.0 | 0.96 | 0.90 FS | 30000 |
-
-- **接口/持久化/UI**：`buzzer_speaker_profile()` / `buzzer_set_speaker_profile(0..3)`（在下一播放 job 生效，当前播放不爆音/不断音）；NVS `spkprof`（默认 1=B）；`app_init` 加载并应用；`sys` 显示 `out=SPEAKER profile=B(CLEAN)`，`audio idle` 显示 `out=SPEAKER prof=B(CLEAN)`；`dbgcon spkprof [a|b|c|d]` 查询/切换并保存。Settings → AUDIO 子页项顺序保持 `AUDIO OUT`、`SOUND`，新 item `SET_SPKTUNE`（`SPEAKER TUNE` / `喇叭调音`）追加在末尾，值显示 `A/B/C/D`，PUSH 循环并 Toast `SPK B CLEAN`；旧 21 个 `SET_*` ID/NVS 不变。
-- **实测对比（稳定台架，`clip_out=0 late=0 underrun=0`，`max_update≤6us max_late≤258us`）**：
-
-vol 100：
-
-| 项目 | A ORIG | B CLEAN | C RMS | D MAX |
-|---|---|---|---|---|
-| `voice 1.0` peak / rms | 26869 / 8269.0 | 30801 / 9174.0 | 30146 / 10118.2 | 31456 / 10744.5 |
-| `voice 0.5` peak / rms | 23559 / 4967.6 | 30801 / 6476.7 | 27256 / 7008.5 | 27691 / 7672.8 |
-| `PLAY SONG 20s` peak / rms | 26628 / 4547.1 | 30801 / 5923.7 | 30146 / 6695.2 | 30505 / 7571.2 |
-| `tone 1000Hz 500ms` peak | 25558 | 27851 | 27851 | 29490 |
-| `MAX DUDUDU` peak | 21169 | 23068 | 23068 | 24426 |
-| `micloop 2` peak / rms | 22965 / 1671.1 | 29656 / 2772.6 | 28609 / 3354.7 | 28145 / 3607.1 |
-
-vol 30：
-
-| 项目 | A ORIG | B CLEAN | C RMS | D MAX |
-|---|---|---|---|---|
-| `voice 1.0` peak / rms | 22239 / 4494.0 | 29704 / 5861.7 | 25538 / 6456.5 | 25905 / 7136.2 |
-| `PLAY SONG 20s` peak / rms | 15118 / 2051.2 | 19770 / 2682.2 | 19134 / 3153.4 | 19134 / 3764.2 |
-| `tone 1000Hz 500ms` peak | 11501 | 12533 | 12533 | 13270 |
-
-  说明：micloop 输入增益随环境/AGC 变化（A–D 实测 gain 7.3–12.3），仅同场对比；各档峰值均不超过对应 `ceiling×32767`（A 26869 / B 30801 / C 30146 / D 31456），全部 `clip=0`。D 的 oscillator cap 放宽至 30000（tone 29490）。音乐/语音 RMS 排序 A < B < C < D；B 采用轻压缩+高 ceiling 保留动态，峰值最高，适合默认试听。HEADPHONE 回归：`vol100 tone=27851`、`vol100 voice0.5=20261/rms3956.6`、`vol30 voice1.0=12698/rms2374.2`，与改动前一致。
-- **默认/最终设备**：NVS `spkprof=1`（B CLEAN）、`outmode=SPEAKER`、`vol=100`，方便用户直接试听并切换 A/C/D；截图/验证见文末回归记录。
+- **用户决定**：试听 A/B/C/D 四档后认为区别不大，要求恢复 C 之前（`1845785` output-mode 原始基线）的 SPEAKER 调音。已撤销两轮 SPEAKER 改动：`6285b1c`（2.00×/0.92 压缩）与 `c27aa9c`（A/B/C/D 四档 profile）；`buzzer.c/.h` 恢复为 `1845785` 内容，HEADPHONE 分支始终未改。
+- **移除内容**：`SPK_PROFILES` 四档表/profile API（`buzzer_speaker_profile*`）、`g.spk_profile`、NVS `spkprof` 读写、dbg `spkprof` 命令、`sys`/`audio idle` 的 profile 字段、Settings→AUDIO `SPEAKER TUNE` 项（`SET_SPKTUNE`）及 i18n `SPEAKER TUNE/喇叭调音`。Settings→AUDIO 恢复 2 项：`AUDIO OUT`、`SOUND`；旧 21 个 `SET_*` ID/NVS 不变，新增 `SET_ACCOUNT=21` 放枚举末尾（`SETTINGS_COUNT=22`）。设备遗留的 NVS `spkprof` 键被忽略（不再读写，不改用户其他 NVS）。
+- **恢复参数**：`out_vol_gain` speaker **1.30×**；PCM **0.58 / 2.2 / ceiling 0.82**；stream **0.60 / 2.0 / ceiling 0.82**；tone/melody **0.78 FS**、cap **28000**；HP 150Hz/LP 6k/EQ、release 80ms 等与 `1845785` 完全一致。
+- **实测回归（`-st7796-dbg`，SPEAKER，`clip=0 late=0 underrun=0`）**：vol30 `voice 1.0` peak=22239 rms=4494.0；vol30 `PLAY SONG 20s` peak≈15118 rms≈2051；vol30 `tone 1000Hz 500ms` peak=11501；vol30 `MAX DUDUDU` peak=9526；vol100 `voice 0.5` peak=23559 rms=4967.6；vol100 `tone` peak=25558；`micloop 2` 正常、clip=0（环境/AGC 影响，与旧基线同量级）；HEADPHONE `vol100 tone=27851`、`vol100 voice 0.5=20261/rms3956.6`、`vol30 voice 1.0=12698/rms2374.2` 不变。
+- **UI/回归**：Settings 根仍有 `ACCOUNT` 且页面正常（`BOUND (ADMIN)` / `ESP32S3-774ED0` / `LAST SYNC 2026-12-28 ...` / `WIFI Q0`）；AUDIO 子页仅 `AUDIO OUT`/`SOUND`，无 SPEAKER TUNE/空白/错位；起始线 0.2% 与 `tracklen`/`tracklentest` 保留；`music verify ok=1`、`storinfo 11/16/22`、`heapcheck ok=1`；最终设备 `SPEAKER + vol=100 + HOME`，`brightness=50(saved=50)`、`LED=20(saved=20)`、浅色/F1/EN、cloud `bound=1 account='admin' uploaded=1`。
 
 ## 空闲静音与 MIC 回放降噪（audio-noise 任务）
 
@@ -639,9 +576,9 @@ vol 30：
 - 保存后询问是否保留 Race Log；选择 YES 时，只把参与建图的圈写入历史记录。
 - 赛道默认宽度 `TRACK_WIDTH_M = 5m`。
 
-## Settings ACCOUNT 与 SPEAKER TUNE（speaker-account-track 任务，2026-12-28）
+## Settings ACCOUNT（speaker-account-track 任务，2026-12-28）
 
-- **根列表结构**：根 `SETTINGS_ROOT_COUNT` 7→8：`BRIGHTNESS`、`POWER SAVE`、**`ACCOUNT`**、`DISPLAY`、`CONNECTIVITY`、`AUDIO`、`DRIVE & SENSORS`、`DEBUG`（ACCOUNT 在 POWER SAVE 后、分类前，4.5 行视口第一屏可见；根 3..7 映射分类 1..5；`g.settings_sel`/`settings_cat_sel[5]`/返回选中/缓存 key 同步更新）。AUDIO 子页 2→3 项：`AUDIO OUT`、`SOUND`、`SPEAKER TUNE`（`喇叭调音`）；总项 `SETTINGS_COUNT 21→23`，旧 `SET_*` 0..20 不变，新 `SET_SPKTUNE=21`、`SET_ACCOUNT=22` 追加到枚举尾；`ledfx` 编辑行映射（根 BRIGHTNESS / DISPLAY LED BRIGHT / DRIVE LAUNCH G）不变。
+- **根列表结构**：根 `SETTINGS_ROOT_COUNT` 7→8：`BRIGHTNESS`、`POWER SAVE`、**`ACCOUNT`**、`DISPLAY`、`CONNECTIVITY`、`AUDIO`、`DRIVE & SENSORS`、`DEBUG`（ACCOUNT 在 POWER SAVE 后、分类前，4.5 行视口第一屏可见；根 3..7 映射分类 1..5；`g.settings_sel`/`settings_cat_sel[5]`/返回选中/缓存 key 同步更新）。AUDIO 子页保持 2 项：`AUDIO OUT`、`SOUND`（曾短暂加入的 `SPEAKER TUNE` 已在 revert 任务移除）；总项 `SETTINGS_COUNT=22`，旧 `SET_*` 0..20 不变，新 `SET_ACCOUNT=21` 放枚举末尾；`ledfx` 编辑行映射（根 BRIGHTNESS / DISPLAY LED BRIGHT / DRIVE LAUNCH G）不变。
 - **ACCOUNT 页面（`SC_ACCOUNT`）**：显示
   - `ACCOUNT`：`BOUND (admin)`（账号用户名来自服务端 `account`；无用户名显示 `BOUND`）/ `UNBOUND` / `UNKNOWN`（中文 `已绑定 (admin)` / `未绑定` / `未知`）；
   - `DEVICE ID`：完整 UID `esp32s3-774ED0`（UI 字体统一大写显示 `ESP32S3-774ED0`，480/320 不截断）；
@@ -650,7 +587,7 @@ vol 30：
   - 底部 `PUSH: REFRESH  BACK: EXIT`；PUSH 调 `cloud_sync_request_register()` + `cloud_sync_request_state()` 并 Toast `REFRESHING...`。
 - **cloud_sync 实现**：register/state 响应解析 `"account"`（字符串/null/字段缺失兼容旧服务端）；`bound=false` 清空账号；NVS `cloud/account`（最多 39 字符）+ `cloud/sync_time`（int64）+ 既有 `bound` 缓存，离线/重启可显示上次状态；`NVS_DIRTY_META` 仅在主任务 `cloud_sync_poll()` flush。`cloud_sync_account()` / `cloud_sync_last_sync_time()` 只读接口；成功 register/state 200 与 upload 200/`object_exists` 均调用 `mark_sync_time()/save_last_sync()` 更新时间。`cloud status` 输出 `account='admin' sync=<epoch>`；`cloud_sync_dbg_register/state` 同时输出 account。
 - **验证**：服务端已返回 `account='admin'`；`cloud register`/`cloud state` 200 → `bound=1 account='admin' sync=1798390599`；重启后 NVS 保留 account/sync；ACCOUNT 页显示 `BOUND (ADMIN)`、`ESP32S3-774ED0`、`2026-12-28 01:05`、`WIFI Q0`；PUSH 刷新后时间更新（16:52 UTC→00:52 UTC+8 验证 +8h 换算）。截图（`/tmp/rb-song-shots/`）：
-  - 480×320：`account_light_f1_en.png`、`account_via_root_light_f1_en.png`、`account_dark_pixel_zh.png`、`account_dark_f1_zh.png`、`account_light_pixel_en.png`、`settings_root_light_f1_en.png`、`settings_root_dark_pixel_zh.png`、`settings_audio_spktune_light_f1_en.png`、`settings_audio_dark_pixel_zh.png`；
+  - 480×320：`account_light_f1_en.png`、`account_via_root_light_f1_en.png`、`account_dark_pixel_zh.png`、`account_dark_f1_zh.png`、`account_light_pixel_en.png`、`settings_root_light_f1_en.png`、`settings_root_dark_pixel_zh.png`；（revert 后）`settings_audio_light_f1_en.png`；
   - 320×240（`esp32-s3-devkitm-1-debug`）：`account_320_light_f1_en.png`、`account_320_dark_pixel_zh.png`、`settings_root_320_light_f1_en.png`、`settings_audio_320_light_f1_en.png`；均无重叠/截断；截图后已烧回 `-st7796-dbg`。
 
 ## 起始线 0.2% 步进与赛道轨迹/长度审计（speaker-account-track 任务，2026-12-28）
@@ -690,5 +627,5 @@ vol 30：
 ## 本次（speaker-account-track）编译/烧录/回归与截图
 
 - **5 env 构建（2026-12-28，无 warning）**：`esp32-s3-devkitm-1` RAM 42.6% / Flash 64.1% (2,690,275 B)；`-st7796` RAM 42.6% / Flash 64.1% (2,689,531 B)；`-st7796-selftest` RAM 4.8% / Flash 27.8% (1,166,007 B)；`-debug`（`SDKCONFIG_DEFAULTS=sdkconfig.debug.defaults`, log=3）RAM 46.2% / Flash 72.8% (3,051,591 B)；`-st7796-dbg`（debug log=3）RAM 46.2% / Flash 72.8% (3,053,411 B)。已烧录 `-st7796-dbg` 到 `/dev/cu.usbmodem1101`（320 env 截图后已烧回）。
-- **最终设备（重启后验证）**：`screen=1` HOME、`IMU CALIBRATED`；`POWER save=0 brightness=50(saved=50) led=20(saved=20)`；`out=SPEAKER profile=B(CLEAN) saved_outmode=1`、`vol=100`、UISTYLE1/LANG0/theme1；`cloud uid=esp32s3-774ED0 bound=1 account='admin' sync=1798391310 net=wifi queue=0 uploaded=1`；`music verify ok=1 bytes=2112000 readback_crc=3ed7d72a`；`storinfo` tracks 11/1008、race 16、logs 22、perf 0/1452；`heapcheck ok=1 int_free=15727 psram_free=5387320`；`audio idle quiet busy=0`；无 panic/assert/WDT/BLE malloc failed；`tracklen all` 11 条见上表；已清理 sdkconfig 副本与 `tools/__pycache__`；`git diff --check` 通过。
+- **最终设备（重启后验证）**：`screen=1` HOME、`IMU CALIBRATED`；`POWER save=0 brightness=50(saved=50) led=20(saved=20)`；`out=SPEAKER saved_outmode=1`（无 profile 字段）、`vol=100`、UISTYLE1/LANG0/theme1；`cloud uid=esp32s3-774ED0 bound=1 account='admin' sync=1798391310 net=wifi queue=0 uploaded=1`；`music verify ok=1 bytes=2112000 readback_crc=3ed7d72a`；`storinfo` tracks 11/1008、race 16、logs 22、perf 0/1452；`heapcheck ok=1 int_free=15727 psram_free=5387320`；`audio idle quiet busy=0`；无 panic/assert/WDT/BLE malloc failed；`tracklen all` 11 条见上表；已清理 sdkconfig 副本与 `tools/__pycache__`；`git diff --check` 通过。
 - **备注**：接手设备时实测 `POWER brightness=10(saved=10)`（与任务卡写的 `brightness=50` 不符）；最终按任务卡基线恢复为 `brightness=50(saved=50)`，其余（SPEAKER/vol100/LED20/浅色/F1/EN/歌曲/数据/cloud bound uploaded1）按实际保留。测试用临时 track 已删除，现有 11 条 track 修订/数据未改写。

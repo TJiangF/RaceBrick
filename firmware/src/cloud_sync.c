@@ -29,6 +29,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <sys/time.h>
 #include <time.h>
 
 #include "esp_crt_bundle.h"
@@ -51,6 +53,7 @@ static const char *TAG = "cloud";
 #define CLOUD_BOARD       "ESP32-S3"
 #define CLOUD_MAX_REC     128
 #define CLOUD_ACCOUNT_MAX CLOUD_SYNC_ACCOUNT_MAX
+#define CLOUD_TIME_VALID_MIN 1672531200LL   /* 2023-01-01 UTC: reject boot-relative time */
 #define CLOUD_RX_CAP      (64 * 1024)
 #define CLOUD_BODY_MAX    (5 * 1024 * 1024)
 /* Conservative defaults: field 4G uploads measured ~0.6-1 KiB/s (48 KiB in
@@ -597,10 +600,45 @@ typedef struct {
     int cap;
     int len;
     volatile bool *cancel;
+    int64_t date_epoch;   /* HTTP Date header parsed (UTC epoch) */
 } wifirx_t;
 
+/* "Sun, 28 Dec 2026 01:20:00 GMT" -> Unix UTC seconds (0 if unparsable). */
+static int64_t http_date_epoch(const char *s) {
+    if (!s || !*s) return 0;
+    const char *p = strchr(s, ',');
+    p = p ? p + 1 : s;
+    while (*p == ' ') p++;
+    int d = 0, y = 0, hh = 0, mm = 0, ss = 0;
+    char mon[4] = {0};
+    if (sscanf(p, "%d %3s %d %d:%d:%d", &d, mon, &y, &hh, &mm, &ss) != 6) return 0;
+    static const char *MON[12] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                   "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+    int mi = -1;
+    for (int i = 0; i < 12; i++)
+        if (strcasecmp(mon, MON[i]) == 0) { mi = i; break; }
+    if (mi < 0 || y < 2023 || y > 2100 || d < 1 || d > 31 ||
+        hh > 23 || mm > 59 || ss > 60) return 0;
+    /* Howard Hinnant civil-from-days inverse: days since 1970-01-01. */
+    int m = mi + 1;
+    int yy = y - (m <= 2 ? 1 : 0);
+    int era = (yy >= 0 ? yy : yy - 399) / 400;
+    unsigned yoe = (unsigned)(yy - era * 400);
+    unsigned doy = (153u * (unsigned)(m + (m > 2 ? -3 : 9)) + 2u) / 5u +
+                   (unsigned)d - 1u;
+    unsigned doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
+    int64_t days = (int64_t)era * 146097LL + (int64_t)doe - 719468LL;
+    return days * 86400LL + (int64_t)hh * 3600LL + (int64_t)mm * 60LL + ss;
+}
+
 static esp_err_t wifi_event(esp_http_client_event_t *ev) {
-    if (ev->event_id == HTTP_EVENT_ON_DATA && ev->user_data) {
+    if (ev->event_id == HTTP_EVENT_ON_HEADER && ev->user_data) {
+        wifirx_t *rx = (wifirx_t *)ev->user_data;
+        if (rx->cancel && *rx->cancel) return ESP_FAIL;
+        if (rx->date_epoch == 0 && ev->header_key && ev->header_value &&
+            strcasecmp(ev->header_key, "Date") == 0)
+            rx->date_epoch = http_date_epoch(ev->header_value);
+    } else if (ev->event_id == HTTP_EVENT_ON_DATA && ev->user_data) {
         wifirx_t *rx = (wifirx_t *)ev->user_data;
         if (rx->cancel && *rx->cancel) return ESP_FAIL;
         if (ev->data_len > 0 && rx->buf && rx->cap > 0) {
@@ -652,7 +690,7 @@ static int wifi_http(const char *method, const char *path, const char *extra_hea
     char url[192];
     snprintf(url, sizeof(url), "%s%s", CLOUD_BASE, path);
     bool is_post = method && strcmp(method, "POST") == 0;
-    wifirx_t wrx = { rx, rxcap, 0, &s_cancel_req };
+    wifirx_t wrx = { rx, rxcap, 0, &s_cancel_req, 0 };
     if (rx && rxcap > 0) rx[0] = 0;
     esp_http_client_config_t cfg = {
         .url = url,
@@ -724,6 +762,13 @@ static int wifi_http(const char *method, const char *path, const char *extra_hea
         if (rx && rxcap > 0) rx[wrx.len < rxcap ? wrx.len : rxcap - 1] = 0;
     }
     esp_http_client_cleanup(c);
+    if (code > 0 && wrx.date_epoch > 0 && (int64_t)time(NULL) < CLOUD_TIME_VALID_MIN) {
+        struct timeval tv;
+        tv.tv_sec = (time_t)wrx.date_epoch;
+        tv.tv_usec = 0;
+        if (settimeofday(&tv, NULL) == 0)
+            ESP_LOGI(TAG, "system time set from HTTP Date");
+    }
     if (code <= 0) ESP_LOGW(TAG, "wifi http transport failed");
     return code > 0 ? code : -1;
 }
@@ -899,7 +944,7 @@ static void set_account_field(bool present, const char *name) {
 
 static void mark_sync_time(void) {
     time_t now = time(NULL);
-    if (now <= 0) return;
+    if ((int64_t)now < CLOUD_TIME_VALID_MIN) return;   /* RTC not set yet */
     xSemaphoreTake(s_mtx, portMAX_DELAY);
     s_sync_time = (int64_t)now;
     s_nvs_dirty |= NVS_DIRTY_META;
@@ -1383,7 +1428,7 @@ static void save_last_sync(uint32_t bytes) {
     s_last_time = (int64_t)now;
     s_last_size = bytes;
     s_nvs_dirty |= NVS_DIRTY_LAST;
-    if (now > 0) {
+    if ((int64_t)now >= CLOUD_TIME_VALID_MIN) {
         s_sync_time = (int64_t)now;
         s_nvs_dirty |= NVS_DIRTY_META;
     }

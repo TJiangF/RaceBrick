@@ -124,7 +124,6 @@ typedef struct {
     bool set_edit; int set_edit_old;   /* Settings value editing (left/right) */
     int set_sound_vol; bool set_snd_confirm, set_snd_calib, set_snd_fix;
     int audio_out;             /* 0 = HEADPHONE (default), 1 = SPEAKER (NVS outmode) */
-    int spk_profile;           /* SPEAKER tune A..D (0..3, NVS spkprof, default B=1) */
     int gps_rate_hz;           /* GPS output rate: 1 / 5 / 10 / 25 Hz */
     int media_black_pct;       /* black-majority threshold, 0..100 */
     int media_near_black;      /* near-black luma cutoff, 0..100 */

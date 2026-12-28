@@ -82,12 +82,6 @@ bool buzzer_set_idle_mode(int mode);
 int  buzzer_idle_mode(void);
 bool buzzer_set_output_mode(int mode);   /* HEADPHONE/SPEAKER, safe fade if playing */
 int  buzzer_output_mode(void);
-/* SPEAKER tuning profiles 0..3 = A ORIG / B CLEAN (default) / C RMS / D MAX.
- * Applies to the next playback job; HEADPHONE path is unchanged. */
-int  buzzer_speaker_profile(void);
-bool buzzer_set_speaker_profile(int profile);
-const char *buzzer_speaker_profile_code(int profile);
-const char *buzzer_speaker_profile_name(int profile);
 void buzzer_get_idle_info(buzzer_idle_info_t *out);
 
 enum { SND_CONFIRM, SND_CALIB, SND_FIX, SND_MAX_DUDUDU, SND_LAP };

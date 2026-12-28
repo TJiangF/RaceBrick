@@ -1108,7 +1108,7 @@ enum {
     SET_PS = 0, SET_AUDIOOUT, SET_BRIGHT, SET_LEDBR, SET_THEME, SET_WIFI, SET_BT,
     SET_SOUND, SET_GPS, SET_LAUNCHG, SET_IMUDBG, SET_GPSDBG, SET_CHINAMAP,
     SET_UISTYLE, SET_BTNDBG, SET_FLASH, SET_COVER, SET_MEDIACOL, SET_LANG,
-    SET_RFANT, SET_4GTEST, SET_SPKTUNE, SET_ACCOUNT, SETTINGS_COUNT
+    SET_RFANT, SET_4GTEST, SET_ACCOUNT, SETTINGS_COUNT
 };
 enum {
     SET_CAT_ROOT = 0, SET_CAT_DISPLAY = 1, SET_CAT_CONNECTIVITY = 2,
@@ -1120,7 +1120,7 @@ static const char *settings_key(int i) {
         "WIFI SETUP", "BLUETOOTH", "SOUND", "GPS RATE", "LAUNCH G",
         "IMU DEBUG", "GPS DEBUG", "CHINA MAP", "UI STYLE", "BTN DEBUG",
         "FLASH MAP", "COVER TEST", "MEDIA COLOR", "LANGUAGE", "RF ANTENNA",
-        "4G SPEED TEST", "SPEAKER TUNE", "ACCOUNT"
+        "4G SPEED TEST", "ACCOUNT"
     };
     if (i < 0 || i >= SETTINGS_COUNT) return "?";
     return k[i];
@@ -1142,9 +1142,6 @@ static void settings_val(int i, char *out) {
     case SET_UISTYLE: strcpy(out, g.ui_style ? "FORMULA 1" : "PIXEL"); break;
     case SET_LANG: strcpy(out, g.set_lang ? "中文" : "ENGLISH"); break;
     case SET_RFANT: strcpy(out, g.set_rfant ? "EXT ANT" : "INT ANT"); break;
-    case SET_SPKTUNE:
-        snprintf(out, 16, "%s", buzzer_speaker_profile_code(g.spk_profile));
-        break;
     case SET_ACCOUNT: strcpy(out, ">"); break;
     case SET_4GTEST:
         if (g.power_save) strcpy(out, "OFF");
@@ -1170,8 +1167,8 @@ static const int settings_display_ids[5] = {
 static const int settings_conn_ids[4] = {
     SET_WIFI, SET_BT, SET_RFANT, SET_4GTEST
 };
-static const int settings_audio_ids[3] = {
-    SET_AUDIOOUT, SET_SOUND, SET_SPKTUNE
+static const int settings_audio_ids[2] = {
+    SET_AUDIOOUT, SET_SOUND
 };
 static const int settings_drive_ids[2] = {
     SET_GPS, SET_LAUNCHG
@@ -1192,7 +1189,7 @@ static int settings_page_len(void) {
     case SET_CAT_ROOT: return SETTINGS_ROOT_COUNT;
     case SET_CAT_DISPLAY: return 5;
     case SET_CAT_CONNECTIVITY: return 4;
-    case SET_CAT_AUDIO: return 3;
+    case SET_CAT_AUDIO: return 2;
     case SET_CAT_DRIVE: return 2;
     case SET_CAT_DEBUG: return 6;
     default: return SETTINGS_ROOT_COUNT;
@@ -5237,16 +5234,6 @@ void screens_handle(const event_t *ev) {
                     buzzer_set_output_mode(g.audio_out ? BUZZER_OUT_SPEAKER : BUZZER_OUT_HEADPHONE);
                     app_toast(g.audio_out ? "SPEAKER" : "HEADPHONE");
                 }
-                else if (id == SET_SPKTUNE) {
-                    g.spk_profile = (g.spk_profile + 1) % 4;
-                    buzzer_set_speaker_profile(g.spk_profile);
-                    char spm[24];
-                    snprintf(spm, sizeof spm, "SPK %s %s",
-                             buzzer_speaker_profile_code(g.spk_profile),
-                             buzzer_speaker_profile_name(g.spk_profile));
-                    app_toast(spm);
-                    app_save_settings();
-                }
                 else if (id == SET_THEME) { g.theme_light = !g.theme_light; theme_set(g.theme_light); }
                 else if (id == SET_WIFI) {
                     if (g.power_save) app_toast("POWER SAVE ON");
@@ -5309,7 +5296,7 @@ void screens_handle(const event_t *ev) {
                 }
                 if (id == SET_AUDIOOUT || id == SET_THEME ||
                     id == SET_BT || id == SET_GPS || id == SET_UISTYLE ||
-                    id == SET_LANG || id == SET_RFANT || id == SET_SPKTUNE)
+                    id == SET_LANG || id == SET_RFANT)
                     app_save_settings();
             } else if (ev->button == BTN_BACK) {
                 if (g.settings_cat != SET_CAT_ROOT) {

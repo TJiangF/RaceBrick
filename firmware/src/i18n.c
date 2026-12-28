@@ -481,7 +481,6 @@ static const i18n_entry_t T[] = {
     {"LAST SYNC", "上次同步"},
     {"CLOUD", "云端"},
     {"OFFLINE", "离线"},
-    {"SPEAKER TUNE", "喇叭调音"},
     {"REFRESHING...", "刷新中..."},
     {"PUSH: REFRESH  BACK: EXIT", "按下刷新  返回退出"},
 };
