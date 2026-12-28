@@ -54,6 +54,10 @@ static const char *TAG = "cloud";
 #define CLOUD_MAX_REC     128
 #define CLOUD_ACCOUNT_MAX CLOUD_SYNC_ACCOUNT_MAX
 #define CLOUD_TIME_VALID_MIN 1672531200LL   /* 2023-01-01 UTC: reject boot-relative time */
+#define CLOUD_TIME_PERIOD_US (6LL * 3600LL * 1000000LL)  /* low-frequency re-check */
+#define CLOUD_TIME_TIMEOUT_MS 20000
+#define CLOUD_TIME_BACKOFF_MIN 5
+#define CLOUD_TIME_BACKOFF_MAX 60
 #define CLOUD_RX_CAP      (64 * 1024)
 #define CLOUD_BODY_MAX    (5 * 1024 * 1024)
 /* Conservative defaults: field 4G uploads measured ~0.6-1 KiB/s (48 KiB in
@@ -135,6 +139,10 @@ static bool s_toast_pending;
 static bool s_notify_valid;
 static uint8_t s_notify_uuid[16];
 static int64_t s_reg_next_us;
+static int64_t s_time_next_us;
+static int s_time_backoff_s = CLOUD_TIME_BACKOFF_MIN;
+static int64_t s_time_last_ok_us;
+static char s_time_src[8] = "none";
 static int64_t s_state_next_us;
 static int64_t s_upload_next_us;
 static int s_reg_backoff_s = CLOUD_BACKOFF_MIN;
@@ -465,6 +473,15 @@ int64_t cloud_sync_last_sync_time(void) {
     return v;
 }
 
+const char *cloud_sync_time_source(void) {
+    static char snap[8];
+    if (!s_mtx) return "none";
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    snprintf(snap, sizeof snap, "%s", s_time_src[0] ? s_time_src : "none");
+    xSemaphoreGive(s_mtx);
+    return snap;
+}
+
 bool cloud_sync_network_available(void) {
     if (g.power_save) return false;
     return netcfg_connected() || ml307c_online();
@@ -591,6 +608,27 @@ static void hex_bytes(const uint8_t *data, int n, char *out) {
     out[n * 2] = 0;
 }
 
+/* Apply HTTP Date from WiFi or 4G responses: set system clock when RTC is
+ * invalid (<2023) or local clock differs by >5 minutes; ignore small drift. */
+static void apply_http_date(int64_t epoch, const char *source) {
+    if (epoch < CLOUD_TIME_VALID_MIN) return;
+    time_t now_t = time(NULL);
+    int64_t now = (int64_t)now_t;
+    int64_t diff = now - epoch;
+    if (diff < 0) diff = -diff;
+    if (now >= CLOUD_TIME_VALID_MIN && diff <= 300) return;
+    struct timeval tv;
+    tv.tv_sec = (time_t)epoch;
+    tv.tv_usec = 0;
+    if (settimeofday(&tv, NULL) == 0) {
+        ESP_LOGI(TAG, "system time set from HTTP Date (%s)", source ? source : "?");
+        xSemaphoreTake(s_mtx, portMAX_DELAY);
+        snprintf(s_time_src, sizeof s_time_src, "%s", source ? source : "none");
+        s_time_last_ok_us = esp_timer_get_time();
+        xSemaphoreGive(s_mtx);
+    }
+}
+
 /* ------------------------------------------------------------------ */
 /* transport: WiFi esp_http_client + ML307C 4G                         */
 /* ------------------------------------------------------------------ */
@@ -685,7 +723,8 @@ static volatile bool s_cancel_req;
 
 static int wifi_http(const char *method, const char *path, const char *extra_headers,
                      const uint8_t *body, size_t body_len,
-                     char *rx, int rxcap, int timeout_ms) {
+                     char *rx, int rxcap, int timeout_ms, int64_t *date_out) {
+    if (date_out) *date_out = 0;
     if (!netcfg_connected()) return -1;
     char url[192];
     snprintf(url, sizeof(url), "%s%s", CLOUD_BASE, path);
@@ -762,27 +801,25 @@ static int wifi_http(const char *method, const char *path, const char *extra_hea
         if (rx && rxcap > 0) rx[wrx.len < rxcap ? wrx.len : rxcap - 1] = 0;
     }
     esp_http_client_cleanup(c);
-    if (code > 0 && wrx.date_epoch > 0 && (int64_t)time(NULL) < CLOUD_TIME_VALID_MIN) {
-        struct timeval tv;
-        tv.tv_sec = (time_t)wrx.date_epoch;
-        tv.tv_usec = 0;
-        if (settimeofday(&tv, NULL) == 0)
-            ESP_LOGI(TAG, "system time set from HTTP Date");
-    }
+    if (code > 0 && date_out) *date_out = wrx.date_epoch;
     if (code <= 0) ESP_LOGW(TAG, "wifi http transport failed");
     return code > 0 ? code : -1;
 }
 
 static int cell_http(const char *method, const char *path, const char *extra_headers,
                      const uint8_t *body, size_t body_len,
-                     char *rx, int rxcap, int timeout_ms) {
+                     char *rx, int rxcap, int timeout_ms, int64_t *date_out) {
+    if (date_out) *date_out = 0;
     if (!ml307c_online()) return -1;
     int code = 0, total = 0;
     int cap = rxcap > 1 ? rxcap - 1 : 0;
+    int64_t date_ep = 0;
     int rc = ml307c_http_request_ex(method, path, extra_headers,
                                     (const char *)(body ? body : (const uint8_t *)""),
-                                    (int)body_len, rx, cap, &code, &total, timeout_ms);
+                                    (int)body_len, rx, cap, &code, &total, timeout_ms,
+                                    &date_ep);
     if (rc != 0 || code <= 0) return -1;
+    if (date_out) *date_out = date_ep;
     if (rx && rxcap > 0) {
         int n = total < cap ? total : cap;
         if (n < 0) n = 0;
@@ -802,24 +839,47 @@ static int cloud_http_request(const char *what, const char *method, const char *
     if (rx && rxcap > 0) rx[0] = 0;
     s_cancel_req = false;
     int code = -1;
+    int64_t http_date = 0;
     if (route == 1) {
-        code = wifi_http(method, path, extra_headers, body, body_len, rx, rxcap, timeout_ms);
+        code = wifi_http(method, path, extra_headers, body, body_len, rx, rxcap,
+                         timeout_ms, &http_date);
         if (code > 0) *route_out = 1;
     } else if (route == 2) {
-        code = cell_http(method, path, extra_headers, body, body_len, rx, rxcap, timeout_ms);
+        code = cell_http(method, path, extra_headers, body, body_len, rx, rxcap,
+                         timeout_ms, &http_date);
         if (code > 0) *route_out = 2;
     } else {
-        bool tried_wifi = false;
-        if (netcfg_connected()) {
-            tried_wifi = true;
-            code = wifi_http(method, path, extra_headers, body, body_len, rx, rxcap, timeout_ms);
-            if (code > 0) *route_out = 1;
-        }
-        if (code < 0 && ml307c_online()) {
-            code = cell_http(method, path, extra_headers, body, body_len, rx, rxcap, timeout_ms);
+        /* Small requests (GET or <=4 KiB body: healthz/time sync/register/state)
+         * prefer 4G when online, then fall back to WiFi. Large uploads keep
+         * WiFi-first with 4G fallback. */
+        bool small = (body_len <= 4096) ||
+                     (method && strcasecmp(method, "GET") == 0);
+        if (small && ml307c_online()) {
+            code = cell_http(method, path, extra_headers, body, body_len, rx, rxcap,
+                             timeout_ms, &http_date);
             if (code > 0) *route_out = 2;
+            if (code < 0 && netcfg_connected()) {
+                int64_t wdate = 0;
+                code = wifi_http(method, path, extra_headers, body, body_len, rx, rxcap,
+                                 timeout_ms, &wdate);
+                if (code > 0) { *route_out = 1; http_date = wdate; }
+            }
+        } else {
+            if (netcfg_connected()) {
+                int64_t wdate = 0;
+                code = wifi_http(method, path, extra_headers, body, body_len, rx, rxcap,
+                                 timeout_ms, &wdate);
+                if (code > 0) { *route_out = 1; http_date = wdate; }
+            }
+            if (code < 0 && ml307c_online()) {
+                code = cell_http(method, path, extra_headers, body, body_len, rx, rxcap,
+                                 timeout_ms, &http_date);
+                if (code > 0) *route_out = 2;
+            }
         }
-        (void)tried_wifi;
+    }
+    if (code > 0 && http_date >= CLOUD_TIME_VALID_MIN) {
+        apply_http_date(http_date, *route_out == 2 ? "4g" : "wifi");
     }
     if (out_total && rx) {
         *out_total = (int)strlen(rx);
@@ -1854,6 +1914,42 @@ static bool next_pending_uuid(rb_uuid_t *out) {
     return found;
 }
 
+/* Lightweight time fetch (GET /healthz, Date header applied by transport). */
+static int op_timesync(int *route_out, int64_t *epoch_out) {
+    int route = 0;
+    int code = cloud_http_request("timesync", "GET", "/healthz", NULL, NULL, 0,
+                                  (char *)s_rx, CLOUD_RX_CAP, NULL,
+                                  CLOUD_TIME_TIMEOUT_MS, &route);
+    int64_t now = (int64_t)time(NULL);
+    bool valid = now >= CLOUD_TIME_VALID_MIN;
+    const char *src = route == 2 ? "4g" : route == 1 ? "wifi" : "none";
+    if (route_out) *route_out = route;
+    if (epoch_out) *epoch_out = now;
+    if (code > 0 && valid) {
+        xSemaphoreTake(s_mtx, portMAX_DELAY);
+        snprintf(s_time_src, sizeof s_time_src, "%s", src);
+        s_time_next_us = esp_timer_get_time() + CLOUD_TIME_PERIOD_US;
+        s_time_backoff_s = CLOUD_TIME_BACKOFF_MIN;
+        s_time_last_ok_us = esp_timer_get_time();
+        xSemaphoreGive(s_mtx);
+        ESP_LOGI(TAG, "timesync ok via %s http=%d epoch=%lld",
+                 src, code, (long long)now);
+        return code;
+    }
+    int b;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    b = s_time_backoff_s;
+    if (b < CLOUD_TIME_BACKOFF_MIN) b = CLOUD_TIME_BACKOFF_MIN;
+    if (b > CLOUD_TIME_BACKOFF_MAX) b = CLOUD_TIME_BACKOFF_MAX;
+    s_time_next_us = esp_timer_get_time() + (int64_t)b * 1000000LL;
+    if (b < 15) s_time_backoff_s = 15;
+    else if (b < CLOUD_TIME_BACKOFF_MAX) s_time_backoff_s = CLOUD_TIME_BACKOFF_MAX;
+    xSemaphoreGive(s_mtx);
+    ESP_LOGW(TAG, "timesync failed via %s http=%d valid=%d retry=%ds",
+             src, code, valid ? 1 : 0, b);
+    return code < 0 ? -1 : code;
+}
+
 static bool nav_busy(void) {
     return g.cur == SC_NAV && g.entered;
 }
@@ -1878,19 +1974,34 @@ static void cloud_task(void *arg) {
             s_state_next_us = 0;
             s_reg_backoff_s = CLOUD_BACKOFF_MIN;
             s_state_backoff_s = CLOUD_BACKOFF_MIN;
+            if ((int64_t)time(NULL) < CLOUD_TIME_VALID_MIN || s_time_last_ok_us == 0) {
+                s_time_next_us = 0;
+                s_time_backoff_s = CLOUD_TIME_BACKOFF_MIN;
+            }
             xSemaphoreGive(s_mtx);
         }
 
-        int64_t reg_due, state_due, up_due;
+        int64_t reg_due, state_due, up_due, time_due;
         bool bound_known, bound, reg_ok;
         xSemaphoreTake(s_mtx, portMAX_DELAY);
         reg_due = s_reg_next_us;
         state_due = s_state_next_us;
         up_due = s_upload_next_us;
+        time_due = s_time_next_us;
         bound_known = s_bound_known;
         bound = s_bound;
         reg_ok = s_reg_ok;
         xSemaphoreGive(s_mtx);
+
+        /* Standalone lightweight time sync, independent of binding/upload queue. */
+        if (now >= time_due) {
+            if (xSemaphoreTake(s_op_mtx, pdMS_TO_TICKS(300)) == pdTRUE) {
+                int tr = 0;
+                int64_t ep = 0;
+                op_timesync(&tr, &ep);
+                xSemaphoreGive(s_op_mtx);
+            }
+        }
 
         if (now >= reg_due) {
             if (xSemaphoreTake(s_op_mtx, pdMS_TO_TICKS(300)) == pdTRUE) {
@@ -2020,6 +2131,8 @@ void cloud_sync_dbg_status(char *out, int cap) {
         else if (s_recs[i].state == CLOUD_ST_FAILED) failed++;
     }
     char net[16];
+    char tsrc[8];
+    snprintf(tsrc, sizeof(tsrc), "%s", s_time_src[0] ? s_time_src : "none");
     if (g.power_save) snprintf(net, sizeof(net), "power-save");
     else if (netcfg_connected()) snprintf(net, sizeof(net), "wifi");
     else if (ml307c_online()) snprintf(net, sizeof(net), "4g");
@@ -2027,7 +2140,7 @@ void cloud_sync_dbg_status(char *out, int cap) {
     snprintf(out, (size_t)cap,
         "uid=%s bound=%s%s account='%s' sync=%lld net=%s route=%s queue=%d(pending=%d failed=%d) uploaded=%d\n"
         "    last_http=%d last_transport=%s last_err=%s msg='%s' rev=%lu dataver=%lu\n"
-        "    last_upload=%lldms bytes=%u last_size=%u rate4g=%luB/s ratewifi=%luB/s",
+        "    last_upload=%lldms bytes=%u last_size=%u rate4g=%luB/s ratewifi=%luB/s time_src=%s",
         s_uid, s_bound_known ? "" : "?", s_bound_known ? (s_bound ? "1" : "0") : "-",
         s_account, (long long)s_sync_time,
         net, s_route == 1 ? "wifi" : s_route == 2 ? "4g" : "auto",
@@ -2036,7 +2149,8 @@ void cloud_sync_dbg_status(char *out, int cap) {
         cloud_sync_last_error_name(s_last_err), s_last_msg,
         (unsigned long)s_revision, (unsigned long)s_dataver,
         (long long)(s_last_upload_ms), (unsigned)s_last_upload_bytes,
-        (unsigned)s_last_size, (unsigned long)s_rate4g, (unsigned long)s_ratewifi);
+        (unsigned)s_last_size, (unsigned long)s_rate4g, (unsigned long)s_ratewifi,
+        tsrc);
     xSemaphoreGive(s_mtx);
 }
 
@@ -2067,6 +2181,27 @@ int cloud_sync_dbg_state(char *msg, int cap) {
                  (unsigned long)s_revision, (unsigned long)s_dataver,
                  cloud_sync_last_error_name(s_last_err));
         xSemaphoreGive(s_mtx);
+    }
+    return code;
+}
+
+int cloud_sync_dbg_timesync(char *msg, int cap) {
+    if (!s_inited || !s_op_mtx) {
+        if (msg && cap) snprintf(msg, (size_t)cap, "not init");
+        return -1;
+    }
+    xSemaphoreTake(s_op_mtx, portMAX_DELAY);
+    int route = 0;
+    int64_t epoch = 0;
+    int code = op_timesync(&route, &epoch);
+    xSemaphoreGive(s_op_mtx);
+    if (msg && cap > 0) {
+        snprintf(msg, (size_t)cap,
+                 "http=%d route=%s epoch=%lld valid=%d source=%s",
+                 code, route == 2 ? "4g" : route == 1 ? "wifi" : "none",
+                 (long long)epoch,
+                 ((int64_t)time(NULL) >= CLOUD_TIME_VALID_MIN) ? 1 : 0,
+                 cloud_sync_time_source());
     }
     return code;
 }

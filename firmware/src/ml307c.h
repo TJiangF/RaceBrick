@@ -81,7 +81,8 @@ int ml307c_http_request_ex(const char *method, const char *path,
                            const char *extra_headers,
                            const char *body, int body_len,
                            char *out, int out_cap, int *status_code,
-                           int *out_total, int timeout_ms);
+                           int *out_total, int timeout_ms,
+                           int64_t *date_epoch);
 
 /* Settings 4G speed test (runs on the ML307C worker task). start() is
  * non-blocking and returns false if offline or a test is already running. */

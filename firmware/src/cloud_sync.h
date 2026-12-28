@@ -42,6 +42,7 @@ bool cloud_sync_bound_known(void);
 bool cloud_sync_bound(void);
 const char *cloud_sync_account(void);       /* owner username or "" when none */
 int64_t cloud_sync_last_sync_time(void);    /* epoch seconds, 0 = never */
+const char *cloud_sync_time_source(void);   /* last HTTP Date source: 4g/wifi/none */
 bool cloud_sync_network_available(void);
 int  cloud_sync_last_error(void);
 const char *cloud_sync_last_error_name(int err);
@@ -61,6 +62,7 @@ bool cloud_sync_take_toast(char *out, int cap);
 void cloud_sync_dbg_status(char *out, int cap);
 int  cloud_sync_dbg_register(char *msg, int cap);
 int  cloud_sync_dbg_state(char *msg, int cap);
+int  cloud_sync_dbg_timesync(char *msg, int cap);
 int  cloud_sync_dbg_upload(int raw_slot, char *msg, int cap);
 int  cloud_sync_dbg_build(int raw_slot, char *msg, int cap);
 int  cloud_sync_dbg_retry(char *msg, int cap);

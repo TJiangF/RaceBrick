@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include "driver/uart.h"
 #include "esp_crt_bundle.h"
@@ -57,6 +58,7 @@ typedef struct {
     int out_cap;
     int *status_code;
     int *out_total;
+    int64_t *date_epoch;   /* optional HTTP Date out (UTC epoch) */
     int timeout_ms;
     char at_cmd[96];
     char *at_out;
@@ -497,11 +499,39 @@ static int ssl_write_all(mbedtls_ssl_context *ssl, const unsigned char *p, int n
     return 0;
 }
 
+/* RFC 1123 HTTP Date ("Sun, 28 Dec 2026 08:00:00 GMT") -> Unix UTC seconds. */
+static int64_t parse_http_date_epoch(const char *s) {
+    if (!s || !*s) return 0;
+    const char *p = strchr(s, ',');
+    p = p ? p + 1 : s;
+    while (*p == ' ') p++;
+    int d = 0, y = 0, hh = 0, mm = 0, ss = 0;
+    char mon[4] = {0};
+    if (sscanf(p, "%d %3s %d %d:%d:%d", &d, mon, &y, &hh, &mm, &ss) != 6) return 0;
+    static const char *MON[12] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                   "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+    int mi = -1;
+    for (int i = 0; i < 12; i++)
+        if (strcasecmp(mon, MON[i]) == 0) { mi = i; break; }
+    if (mi < 0 || y < 2023 || y > 2100 || d < 1 || d > 31 ||
+        hh > 23 || mm > 59 || ss > 60) return 0;
+    int m = mi + 1;
+    int yy = y - (m <= 2 ? 1 : 0);
+    int era = (yy >= 0 ? yy : yy - 399) / 400;
+    unsigned yoe = (unsigned)(yy - era * 400);
+    unsigned doy = (153u * (unsigned)(m + (m > 2 ? -3 : 9)) + 2u) / 5u +
+                   (unsigned)d - 1u;
+    unsigned doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
+    int64_t days = (int64_t)era * 146097LL + (int64_t)doe - 719468LL;
+    return days * 86400LL + (int64_t)hh * 3600LL + (int64_t)mm * 60LL + ss;
+}
+
 /* Parse HTTP headers and read the body. Returns 0 on complete response. */
 static int http_read_response(mbedtls_ssl_context *ssl,
                               char *body, int body_cap,
                               int *status_code, int *body_total,
-                              int64_t deadline_us, int64_t *t_first) {
+                              int64_t deadline_us, int64_t *t_first,
+                              int64_t *date_out) {
     char hdr[1024];
     char buf[1024];
     int hlen = 0;
@@ -511,6 +541,7 @@ static int http_read_response(mbedtls_ssl_context *ssl,
     int total = 0;
     *status_code = 0;
     *body_total = 0;
+    if (date_out) *date_out = 0;
 
     for (;;) {
         if (s_stop_req || now_us() >= deadline_us) return -1;
@@ -548,6 +579,14 @@ static int http_read_response(mbedtls_ssl_context *ssl,
                 while (*cl == ' ' || *cl == '\t') cl++;
                 if (isdigit((unsigned char)*cl)) clen = atoi(cl);
             }
+            if (date_out) {
+                const char *dt = ci_find(hdr, "\r\ndate:");
+                if (dt) {
+                    dt += (int)strlen("\r\ndate:");
+                    while (*dt == ' ' || *dt == '\t') dt++;
+                    *date_out = parse_http_date_epoch(dt);
+                }
+            }
             int take = r - used_here;
             if (take > 0) {
                 if (body && body_cap > 0) {
@@ -582,11 +621,13 @@ static int http_perform(const char *method, const char *path,
                         const char *body, int body_len,
                         char *out, int out_cap, int *status_code,
                         int *out_total, int timeout_ms,
-                        int *ttfb_ms, int *total_ms) {
+                        int *ttfb_ms, int *total_ms,
+                        int64_t *date_epoch) {
     if (!s_online) return -1;
     if (timeout_ms < 2000) timeout_ms = 2000;
     if (status_code) *status_code = 0;
     if (out_total) *out_total = 0;
+    if (date_epoch) *date_epoch = 0;
     if (ttfb_ms) *ttfb_ms = 0;
     if (total_ms) *total_ms = 0;
     int64_t t0 = now_us();
@@ -638,8 +679,9 @@ static int http_perform(const char *method, const char *path,
                  (long long)((tw1 - tw0) / 1000), (long long)((tw2 - tw1) / 1000));
 
     int status = 0, total = 0;
-    int64_t t_first = 0;
-    if (http_read_response(&s_ssl, out, out_cap, &status, &total, deadline, &t_first) != 0) {
+    int64_t t_first = 0, date_ep = 0;
+    if (http_read_response(&s_ssl, out, out_cap, &status, &total, deadline, &t_first,
+                           &date_ep) != 0) {
         mark_tls_failure("read response", 0);
         return -1;
     }
@@ -649,6 +691,7 @@ static int http_perform(const char *method, const char *path,
     if (out_total) *out_total = total;
     if (ttfb_ms) *ttfb_ms = t_first ? (int)((t_first - t0) / 1000) : 0;
     if (total_ms) *total_ms = (int)((t_end - t0) / 1000);
+    if (date_epoch) *date_epoch = date_ep;
     return 0;
 }
 
@@ -958,7 +1001,7 @@ static bool run_speedtest(void) {
     int hstatus = 0, htotal = 0, httfb = 0, hms = 0;
     int rc = http_perform("GET", "/healthz", NULL, NULL, 0,
                           hbuf, sizeof hbuf - 1, &hstatus, &htotal, 12000,
-                          &httfb, &hms);
+                          &httfb, &hms, NULL);
     if (rc != 0) {
         finish_speedtest(false, "HEALTH TRANSPORT", 0, hms, httfb, 0, 0, 0, 0, 0);
         return false;
@@ -983,7 +1026,7 @@ static bool run_speedtest(void) {
     int nstatus = 0, nbytes = 0, nttfb = 0, ntms = 0;
     rc = http_perform("POST", "/api/v1/nav", NULL, json, jl,
                       (char *)s_speed_body, s_speed_body ? SPEED_BODY_CAP : 0,
-                      &nstatus, &nbytes, 30000, &nttfb, &ntms);
+                      &nstatus, &nbytes, 30000, &nttfb, &ntms, NULL);
     if (rc != 0) {
         finish_speedtest(false, "NAV TRANSPORT", hstatus, hms, httfb, 0, 0, 0, 0, 0);
         return false;
@@ -1060,6 +1103,7 @@ static void process_http_job(job_t *job) {
     if (job->cancel) { job->result = -1; return; }
     if (!s_online) { job->result = -1; return; }
     int st = 0, total = 0, ttfb = 0, tms = 0;
+    int64_t date_ep = 0;
     if (job->type == JOB_HTTP) {
         int tmo = job->timeout_ms > 0 ? job->timeout_ms : 12000;
         int rc = http_perform(job->method ? job->method : "GET",
@@ -1067,7 +1111,8 @@ static void process_http_job(job_t *job) {
                               job->extra_headers,
                               job->body, job->body_len,
                               job->out, job->out_cap, &st, &total, tmo,
-                              &ttfb, &tms);
+                              &ttfb, &tms, &date_ep);
+        if (job->date_epoch) *job->date_epoch = date_ep;
         job->status = st;
         job->total = total;
         job->result = rc;
@@ -1508,9 +1553,11 @@ int ml307c_http_request_ex(const char *method, const char *path,
                            const char *extra_headers,
                            const char *body, int body_len,
                            char *out, int out_cap, int *status_code,
-                           int *out_total, int timeout_ms) {
+                           int *out_total, int timeout_ms,
+                           int64_t *date_epoch) {
     if (status_code) *status_code = 0;
     if (out_total) *out_total = 0;
+    if (date_epoch) *date_epoch = 0;
     if (!s_online || !s_started || s_suspending || !path) return -1;
     if (s_speedtest_running) return -1;   /* speedtest owns the TLS session */
     job_t job;
@@ -1525,6 +1572,7 @@ int ml307c_http_request_ex(const char *method, const char *path,
     job.out_cap = out_cap;
     job.status_code = status_code;
     job.out_total = out_total;
+    job.date_epoch = date_epoch;
     job.timeout_ms = timeout_ms > 0 ? timeout_ms : 12000;
     int rc = submit_job(&job, job.timeout_ms, 4000);
     if (rc != 0) return -1;
@@ -1538,7 +1586,8 @@ int ml307c_http_request(const char *method, const char *path,
                         char *out, int out_cap, int *status_code,
                         int *out_total, int timeout_ms) {
     return ml307c_http_request_ex(method, path, NULL, body, body_len,
-                                  out, out_cap, status_code, out_total, timeout_ms);
+                                  out, out_cap, status_code, out_total, timeout_ms,
+                                  NULL);
 }
 
 int ml307c_debug_at(const char *cmd, char *out, int cap, int timeout_ms) {

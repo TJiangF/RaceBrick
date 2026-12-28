@@ -109,6 +109,7 @@ static void cmd_help(void) {
            "      music play|stop|status|verify | music upload <bytes> <crc32>\n"
            "      outmode [headphone|speaker] | ledbright [0..100] | arttest | artdemo [96|192|off] | uistyle [0|1] | lang [0|1]\n"
            "      slate [preview|off|<8hex>]\n"
+           "      time | timesync | cloud time\n"
            "      tracklen [all|slot] | tracklentest\n"
            "      cloud status|register|state|upload <slot>|build <slot>|enqueue <slot>|retry|clear [all]|route [auto|wifi|4g]|pause [0|1]|mark <slot> <0-3|uploaded|pending|failed>\n"
            "      powersave [0|1] | wifi status | 4g status | sys | heapcheck\n");
@@ -806,6 +807,24 @@ static void cmd_tracklentest(void) {
     if (e4 >= 1.0f) ok = false;   /* mixed trace intentionally perturbed */
     printf("TRACKLENTEST ok=%d\n", ok ? 1 : 0);
     free(a); free(b); free(mix);
+}
+
+static void cmd_time(void) {
+    time_t now = time(NULL);
+    int64_t ep = (int64_t)now;
+    bool valid = ep >= 1672531200LL;
+    char ub[32] = "--", lb[32] = "--";
+    if (valid) {
+        struct tm tm;
+        gmtime_r(&now, &tm);
+        strftime(ub, sizeof ub, "%Y-%m-%d %H:%M:%S", &tm);
+        time_t lt = (time_t)(ep + 8 * 3600);
+        gmtime_r(&lt, &tm);
+        strftime(lb, sizeof lb, "%Y-%m-%d %H:%M", &tm);
+    }
+    printf("TIME epoch=%lld valid=%d utc='%s' local='%s' (UTC+8) source=%s last_sync=%lld\n",
+           (long long)ep, valid ? 1 : 0, ub, lb, cloud_sync_time_source(),
+           (long long)cloud_sync_last_sync_time());
 }
 
 static void cmd_sys(void) {
@@ -1985,6 +2004,17 @@ static void dispatch(char *cmd) {
         printf("theme %d\n", g.theme_light);
         return;
     }
+    if (!strcmp(cmd, "time")) {
+        cmd_time();
+        return;
+    }
+    if (!strcmp(cmd, "timesync")) {
+        char out[160];
+        int code = cloud_sync_dbg_timesync(out, sizeof out);
+        printf("TIMESYNC code=%d %s\n", code, out);
+        cmd_time();
+        return;
+    }
     if (!strcmp(cmd, "slate")) {
         char *a = strtok(NULL, " \t");
         if (a && !strcmp(a, "off")) {
@@ -2024,6 +2054,12 @@ static void dispatch(char *cmd) {
         if (!strcmp(sub, "state")) {
             int code = cloud_sync_dbg_state(out, sizeof out);
             printf("CLOUD state code=%d %s\n", code, out);
+            return;
+        }
+        if (!strcmp(sub, "time") || !strcmp(sub, "timesync")) {
+            int code = cloud_sync_dbg_timesync(out, sizeof out);
+            printf("CLOUD %s code=%d %s\n", sub, code, out);
+            cmd_time();
             return;
         }
         if (!strcmp(sub, "upload")) {
