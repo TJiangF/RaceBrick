@@ -307,6 +307,8 @@ static const i18n_entry_t T[] = {
     {"PUSH START/FINISH   BACK CANCEL", "按下起点/终点  返回取消"},
     {"SAVE RACE LOG - VEHICLE", "保存比赛记录 - 车辆"},
     {"RACE LOG SAVED", "比赛记录已保存"},
+    {"LAP ANALYSIS", "圈速分析"},
+    {"NO SPEED DATA", "无速度数据"},
     {"NO BEST LAP", "暂无最快圈"},
     {"ABANDON THIS RACE?", "放弃这场比赛？"},
     {"DISCARD THIS RACE?\nNOT SAVED", "丢弃这场比赛？\n未保存"},

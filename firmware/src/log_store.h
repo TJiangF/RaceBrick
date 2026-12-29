@@ -28,6 +28,18 @@ bool log_store_delete(int index);
 int  log_store_build_trace(int raw_slot, pt_t *out, int max_pts);
 int  log_store_raw_slot_for_index(int index);
 
+/* Per-lap trace + speed-time samples for Race Log detail/analysis.
+ * Reads only the requested lap range from the raw lap table (falls back to a
+ * streaming scan filtered by lap for old records); no whole-session buffer. */
+typedef struct {
+    float t;     /* relative seconds from the first valid sample of the lap */
+    float kmh;   /* speed in km/h */
+} log_speed_pt_t;
+int  log_store_build_lap(int raw_slot, int lap,
+                         pt_t *trace, int max_trace,
+                         log_speed_pt_t *speed, int max_speed,
+                         int *out_speed_n);
+
 /* ---- legacy summary-only race logs (no raw samples, no fake GPS) ---- */
 typedef enum {
     LOG_IMPORT_OK = 0,

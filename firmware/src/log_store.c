@@ -648,3 +648,142 @@ int log_store_build_trace(int raw_slot, pt_t *out, int max_pts) {
     free(tr);
     return n;
 }
+
+static bool log_lap_sample_ok(const race_sample_v2_t *sm, int lap, int64_t l1cut_ms)
+{
+    if (!(sm->flags & 1)) return false;
+    if ((int)sm->lap != lap) return false;
+    if (lap == 1 && l1cut_ms > 0 && (int64_t)sm->t_ms < l1cut_ms) return false;
+    return true;
+}
+
+int log_store_build_lap(int raw_slot, int lap,
+                        pt_t *trace, int max_trace,
+                        log_speed_pt_t *speed, int max_speed,
+                        int *out_speed_n)
+{
+    if (out_speed_n) *out_speed_n = 0;
+    if (raw_slot < 0 || lap < 1) return 0;
+    if ((!trace || max_trace <= 0) && (!speed || max_speed <= 0)) return 0;
+    race_hdr_t h;
+    if (!race_store_info(raw_slot, &h) || h.sample_count == 0) return 0;
+
+    uint32_t nlap = 0;
+    race_lap_t *laps = race_store_load_laps(raw_slot, &nlap);
+    int64_t l1cut = 0;
+    if (lap == 1 && laps && nlap >= 1 && laps[0].time > 0.0f) {
+        int64_t last = -1;
+        if (laps[0].sample_end < h.sample_count && laps[0].samples > 0) {
+            race_sample_v2_t sm;
+            if (race_store_read_sample_v2(raw_slot, (int)laps[0].sample_end, &sm) &&
+                sm.lap == 1 && (sm.flags & 1))
+                last = sm.t_ms;
+        }
+        if (last >= 0) {
+            int64_t cut = last - (int64_t)(laps[0].time * 1000.0f);
+            if (cut > 0) l1cut = cut;
+        }
+    }
+    uint32_t start = 0, count = h.sample_count;
+    if (laps && lap <= (int)nlap) {
+        race_lap_t *l = &laps[lap - 1];
+        if (l->samples > 0 && l->sample_end >= l->sample_start &&
+            l->sample_start < h.sample_count) {
+            uint32_t end = l->sample_end;
+            if (end >= h.sample_count) end = h.sample_count - 1;
+            if (end >= l->sample_start) {
+                start = l->sample_start;
+                count = end - start + 1;
+            }
+        }
+    }
+    free(laps);
+
+    track_t *tr = NULL;
+    bool have_tr = false;
+    if (trace && max_trace > 0) {
+        tr = (track_t *)heap_caps_malloc(sizeof(track_t),
+                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (tr) have_tr = load_track_for_hdr(&h, tr) && tr->geo && tr->nscale > 1e-9f;
+    }
+
+    const uint32_t CHUNK = 512;
+    race_sample_v2_t *buf = (race_sample_v2_t *)heap_caps_malloc(
+        sizeof(race_sample_v2_t) * CHUNK, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf) { free(tr); return 0; }
+
+    int total = 0;
+    for (uint32_t off = 0; off < count; ) {
+        uint32_t want = count - off;
+        if (want > CHUNK) want = CHUNK;
+        uint32_t got = race_store_read_samples(raw_slot, start + off, want, buf);
+        if (!got) break;
+        for (uint32_t k = 0; k < got; k++)
+            if (log_lap_sample_ok(&buf[k], lap, l1cut)) total++;
+        off += got;
+    }
+    if (!total) { free(buf); free(tr); return 0; }
+
+    uint32_t step_t = (trace && max_trace > 0)
+        ? (total > max_trace ? (uint32_t)((total + max_trace - 1) / max_trace) : 1u)
+        : 1u;
+    uint32_t step_s = (speed && max_speed > 0)
+        ? (total > max_speed ? (uint32_t)((total + max_speed - 1) / max_speed) : 1u)
+        : 1u;
+    int ntr = 0, nsp = 0;
+    uint32_t seen = 0;
+    int64_t base_ms = -1;
+    bool last_emitted_t = false, last_emitted_s = false;
+    pt_t last_pos = {0, 0};
+    log_speed_pt_t last_sp = {0, 0};
+    bool have_last = false;
+
+    for (uint32_t off = 0; off < count; ) {
+        uint32_t want = count - off;
+        if (want > CHUNK) want = CHUNK;
+        uint32_t got = race_store_read_samples(raw_slot, start + off, want, buf);
+        if (!got) break;
+        for (uint32_t k = 0; k < got; k++) {
+            race_sample_v2_t *sm = &buf[k];
+            if (!log_lap_sample_ok(sm, lap, l1cut)) continue;
+            if (base_ms < 0) base_ms = sm->t_ms;
+            double lat = sm->lat_e7 / 1e7, lon = sm->lon_e7 / 1e7;
+            pt_t pos;
+            if (have_tr && tr && tr->geo && tr->nscale > 1e-9f)
+                pos = track_geo_to_norm(tr, lat, lon);
+            else
+                pos = (pt_t){ (float)lon, (float)lat };
+            log_speed_pt_t sp;
+            sp.t = (float)((int64_t)sm->t_ms - base_ms) / 1000.0f;
+            sp.kmh = (float)sm->speed10 / 10.0f;
+            bool is_last = (seen == (uint32_t)(total - 1));
+            if (trace && max_trace > 0 && ntr < max_trace && (seen % step_t) == 0) {
+                trace[ntr++] = pos;
+                if (is_last) last_emitted_t = true;
+            }
+            if (speed && max_speed > 0 && nsp < max_speed && (seen % step_s) == 0) {
+                speed[nsp++] = sp;
+                if (is_last) last_emitted_s = true;
+            }
+            last_pos = pos;
+            last_sp = sp;
+            have_last = true;
+            seen++;
+        }
+        off += got;
+    }
+    if (have_last) {
+        if (trace && max_trace > 0 && ntr > 0 && !last_emitted_t) {
+            if (ntr < max_trace) trace[ntr++] = last_pos;
+            else trace[ntr - 1] = last_pos;
+        }
+        if (speed && max_speed > 0 && nsp > 0 && !last_emitted_s) {
+            if (nsp < max_speed) speed[nsp++] = last_sp;
+            else speed[nsp - 1] = last_sp;
+        }
+    }
+    free(buf);
+    free(tr);
+    if (out_speed_n) *out_speed_n = nsp;
+    return ntr;
+}

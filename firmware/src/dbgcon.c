@@ -112,6 +112,7 @@ static void cmd_help(void) {
            "      slate [preview|off|<8hex>] | gt0test | perftrigtest | perfui <0|1|2|3>\n"
            "      racebigtest <laps> <samples_per_lap> [delete] | racebigtest del <slot>\n"
            "      racebigsave <laps> <samples_per_lap>\n"
+           "      histdetail <log_idx> [lap] | histanalysis <log_idx> [lap]\n"
            "      time | timesync | cloud time\n"
            "      tracklen [all|slot] | tracklentest\n"
            "      trackdetail <slot> [0|1] | tdir <0|1> | trackdetail restore\n"
@@ -2564,6 +2565,24 @@ static void dispatch(char *cmd) {
         int code = cloud_sync_dbg_timesync(out, sizeof out);
         printf("TIMESYNC code=%d %s\n", code, out);
         cmd_time();
+        return;
+    }
+    if (!strcmp(cmd, "histdetail")) {
+        char *a = strtok(NULL, " \t");
+        char *b = strtok(NULL, " \t");
+        int idx = a ? atoi(a) : -1;
+        int lap = b ? atoi(b) : 0;
+        screens_dbg_history(idx, lap, 0);
+        printf("HISTDETAIL log=%d lap=%d\n", idx, lap);
+        return;
+    }
+    if (!strcmp(cmd, "histanalysis")) {
+        char *a = strtok(NULL, " \t");
+        char *b = strtok(NULL, " \t");
+        int idx = a ? atoi(a) : (g.nlog - 1);
+        int lap = b ? atoi(b) : 0;
+        screens_dbg_history(idx, lap, 1);
+        printf("HISTANALYSIS log=%d lap=%d\n", idx, lap);
         return;
     }
     if (!strcmp(cmd, "slate")) {

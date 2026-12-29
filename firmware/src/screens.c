@@ -3075,111 +3075,152 @@ static void render_history(void) {
 }
 
 /* ================= HISTORY DETAIL ================= */
-static pt_t s_hist_prev[8][HIST_PREVIEW_PTS];
-static int s_hist_prev_n[8];
-static int s_hist_prev_laps;
+#define HIST_SPEED_PTS 128
+static pt_t s_hist_best[HIST_PREVIEW_PTS];
+static int s_hist_best_n;
+static int s_hist_best_lap;
+static pt_t s_hist_sel[HIST_PREVIEW_PTS];
+static int s_hist_sel_n;
+static int s_hist_sel_lap;
+static int s_hist_raw_slot;
 static int s_hist_prev_rec = -1;
 static bool s_hist_prev_raw;
 static bool s_hist_loading;
-static uint8_t s_hist_mask;
+static bool s_hist_analysis;
+static log_speed_pt_t s_hist_best_sp[HIST_SPEED_PTS];
+static int s_hist_best_sp_n;
+static int s_hist_best_sp_lap;
+static log_speed_pt_t s_hist_sel_sp[HIST_SPEED_PTS];
+static int s_hist_sel_sp_n;
+static int s_hist_sel_sp_lap;
+static pt_t s_hist_fit_pts[HIST_PREVIEW_PTS * 2];
+static pt_t s_hist_fb_trace[HIST_PREVIEW_PTS];
+static int s_hist_fb_n;
+static bool s_hist_fb_valid;
+
+static int hist_best_array_index(histrec_t *r) {
+    if (!r || r->lapCount <= 0 || !r->lapTime) return -1;
+    if (r->hasBest) {
+        for (int i = 0; i < r->lapCount; i++) {
+            int lap = (r->lapIndex && r->lapIndex[i] > 0) ? r->lapIndex[i] : i + 1;
+            if (lap == r->bestIndex) return i;
+        }
+        if (r->bestIndex >= 1 && r->bestIndex <= r->lapCount) return r->bestIndex - 1;
+    }
+    int bi = -1;
+    float bt = 0;
+    for (int i = 0; i < r->lapCount; i++) {
+        if (r->lapTime[i] > 0 && (bi < 0 || r->lapTime[i] < bt)) {
+            bi = i;
+            bt = r->lapTime[i];
+        }
+    }
+    return bi;
+}
+
+static int hist_lap_no(const histrec_t *r, int idx) {
+    if (!r || idx < 0 || idx >= r->lapCount) return 0;
+    return (r->lapIndex && r->lapIndex[idx] > 0) ? r->lapIndex[idx] : idx + 1;
+}
+
+static float hist_lap_time(const histrec_t *r, int idx) {
+    if (!r || !r->lapTime || idx < 0 || idx >= r->lapCount) return 0.0f;
+    return r->lapTime[idx];
+}
+
+static int hist_selected_lap(const histrec_t *r) {
+    return hist_lap_no(r, g.sel);
+}
 
 static void history_build_preview(int rec_idx, histrec_t *r) {
     if (rec_idx == s_hist_prev_rec) return;
     s_hist_prev_rec = rec_idx;
+    s_hist_best_n = 0; s_hist_best_lap = 0;
+    s_hist_sel_n = 0; s_hist_sel_lap = -1;
+    s_hist_best_sp_n = 0; s_hist_best_sp_lap = -1;
+    s_hist_sel_sp_n = 0; s_hist_sel_sp_lap = -1;
+    s_hist_raw_slot = -1;
     s_hist_prev_raw = false;
-    s_hist_prev_laps = 0;
-    for (int i = 0; i < 8; i++) s_hist_prev_n[i] = 0;
+    s_hist_fb_n = 0;
+    s_hist_fb_valid = false;
     if (!r) return;
-    race_hdr_t h;
     int slot = (r->raw_slot >= 0) ? r->raw_slot : log_store_raw_slot_for_index(rec_idx);
-    if (slot < 0 || !race_store_info(slot, &h)) return;
-    int64_t l1cut = 0;
-    race_lap_t lap1;
-    if (h.lap_count > 0 && race_store_get_lap(slot, 1, &lap1) && lap1.time > 0.0f) {
-        int64_t last = -1;
-        if (lap1.sample_end < h.sample_count && lap1.samples > 0) {
-            race_sample_v2_t sm;
-            if (race_store_read_sample_v2(slot, (int)lap1.sample_end, &sm) &&
-                sm.lap == 1 && (sm.flags & 1))
-                last = sm.t_ms;
-        }
-        if (last >= 0) {
-            int64_t cut = last - (int64_t)(lap1.time * 1000.0f);
-            if (cut > 0) l1cut = cut;
-        }
-    }
-    track_t *tr = (track_t *)heap_caps_malloc(sizeof(track_t),
-                                              MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    bool have_tr = tr && tstore_load(h.track_slot, tr) && tr->geo;
-    const uint32_t CHUNK = 512;
-    race_sample_v2_t *buf = (race_sample_v2_t *)heap_caps_malloc(
-        sizeof(race_sample_v2_t) * CHUNK, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!buf) { free(tr); return; }
-    race_sample_v2_t *all = NULL;
-    if (h.sample_count > 0 && h.sample_count <= 30000) {
-        all = (race_sample_v2_t *)heap_caps_malloc(
-            sizeof(race_sample_v2_t) * h.sample_count,
-            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        if (all && race_store_read_samples(slot, 0, h.sample_count, all) != h.sample_count) {
-            free(all);
-            all = NULL;
+    s_hist_raw_slot = slot;
+    if (slot >= 0) {
+        int bi = hist_best_array_index(r);
+        if (bi >= 0) {
+            int lapno = hist_lap_no(r, bi);
+            if (lapno > 0) {
+                int n = log_store_build_lap(slot, lapno, s_hist_best, HIST_PREVIEW_PTS,
+                                            NULL, 0, NULL);
+                if (n >= 2) {
+                    s_hist_best_n = n;
+                    s_hist_best_lap = lapno;
+                    s_hist_prev_raw = true;
+                }
+            }
         }
     }
-    uint32_t cnt[8] = {0};
-    for (uint32_t off = 0; off < h.sample_count; ) {
-        uint32_t want = h.sample_count - off;
-        if (want > CHUNK) want = CHUNK;
-        uint32_t got;
-        race_sample_v2_t *chunk;
-        if (all) { got = want; chunk = all + off; }
-        else {
-            got = race_store_read_samples(slot, off, want, buf);
-            if (!got) break;
-            chunk = buf;
+    if (!s_hist_prev_raw) {
+        if (slot >= 0) {
+            int nt = log_store_build_trace(slot, s_hist_fb_trace, HIST_PREVIEW_PTS);
+            if (nt > 0) { s_hist_fb_n = nt; s_hist_fb_valid = true; }
+        } else if (r->trace && r->nTrace > 0) {
+            int nt = r->nTrace > HIST_PREVIEW_PTS ? HIST_PREVIEW_PTS : r->nTrace;
+            memcpy(s_hist_fb_trace, r->trace, sizeof(pt_t) * (size_t)nt);
+            s_hist_fb_n = nt;
+            s_hist_fb_valid = true;
         }
-        for (uint32_t k = 0; k < got; k++) {
-            race_sample_v2_t *sm = &chunk[k];
-            if (sm->lap < 1 || sm->lap > 8 || sm->lap > h.lap_count) continue;
-            if (!(sm->flags & 1)) continue;
-            if (sm->lap == 1 && (int64_t)sm->t_ms < l1cut) continue;
-            cnt[sm->lap - 1]++;
-        }
-        off += got;
     }
-    int seen[8] = {0};
-    for (uint32_t off = 0; off < h.sample_count; ) {
-        uint32_t want = h.sample_count - off;
-        if (want > CHUNK) want = CHUNK;
-        uint32_t got;
-        race_sample_v2_t *chunk;
-        if (all) { got = want; chunk = all + off; }
-        else {
-            got = race_store_read_samples(slot, off, want, buf);
-            if (!got) break;
-            chunk = buf;
+}
+
+static void history_sync_selection(histrec_t *r, bool need_speed) {
+    if (!r || !s_hist_prev_raw || s_hist_raw_slot < 0) return;
+    int sel_lap = hist_selected_lap(r);
+    if (sel_lap <= 0) return;
+    if (sel_lap != s_hist_sel_lap) {
+        s_hist_sel_lap = sel_lap;
+        s_hist_sel_n = 0;
+        if (sel_lap == s_hist_best_lap && s_hist_best_n > 0) {
+            memcpy(s_hist_sel, s_hist_best, sizeof(pt_t) * (size_t)s_hist_best_n);
+            s_hist_sel_n = s_hist_best_n;
+        } else {
+            s_hist_sel_n = log_store_build_lap(s_hist_raw_slot, sel_lap,
+                                               s_hist_sel, HIST_PREVIEW_PTS,
+                                               NULL, 0, NULL);
         }
-        for (uint32_t k = 0; k < got; k++) {
-            race_sample_v2_t *sm = &chunk[k];
-            if (sm->lap < 1 || sm->lap > 8 || sm->lap > h.lap_count) continue;
-            if (!(sm->flags & 1)) continue;
-            if (sm->lap == 1 && (int64_t)sm->t_ms < l1cut) continue;
-            int li = sm->lap - 1;
-            int step = cnt[li] > HIST_PREVIEW_PTS ? (int)((cnt[li] + HIST_PREVIEW_PTS - 1) / HIST_PREVIEW_PTS) : 1;
-            if ((seen[li]++ % step) != 0) continue;
-            if (s_hist_prev_n[li] >= HIST_PREVIEW_PTS) continue;
-            double lat = sm->lat_e7 / 1e7, lon = sm->lon_e7 / 1e7;
-            pt_t q;
-            if (have_tr) q = track_geo_to_norm(tr, lat, lon);
-            else q = (pt_t){ (float)lon, (float)lat };
-            s_hist_prev[li][s_hist_prev_n[li]++] = q;
-            if (li + 1 > s_hist_prev_laps) s_hist_prev_laps = li + 1;
-        }
-        off += got;
     }
-    s_hist_prev_raw = s_hist_prev_laps > 0;
-    free(all);
-    free(buf);
-    free(tr);
+    if (!need_speed) return;
+    if (s_hist_best_lap > 0 && s_hist_best_sp_lap != s_hist_best_lap) {
+        int spn = 0;
+        log_store_build_lap(s_hist_raw_slot, s_hist_best_lap,
+                            NULL, 0, s_hist_best_sp, HIST_SPEED_PTS, &spn);
+        s_hist_best_sp_n = spn;
+        s_hist_best_sp_lap = s_hist_best_lap;
+    }
+    if (s_hist_sel_sp_lap != sel_lap) {
+        s_hist_sel_sp_lap = sel_lap;
+        s_hist_sel_sp_n = 0;
+        if (sel_lap == s_hist_best_lap && s_hist_best_sp_n > 0) {
+            memcpy(s_hist_sel_sp, s_hist_best_sp,
+                   sizeof(log_speed_pt_t) * (size_t)s_hist_best_sp_n);
+            s_hist_sel_sp_n = s_hist_best_sp_n;
+        } else {
+            int spn = 0;
+            log_store_build_lap(s_hist_raw_slot, sel_lap,
+                                NULL, 0, s_hist_sel_sp, HIST_SPEED_PTS, &spn);
+            s_hist_sel_sp_n = spn;
+        }
+    }
+}
+
+static bool hist_analysis_ready(histrec_t *r) {
+    if (!r || !s_hist_prev_raw) return false;
+    history_sync_selection(r, true);
+    int sel_lap = hist_selected_lap(r);
+    if (s_hist_best_sp_n < 2) return false;
+    if (sel_lap != s_hist_best_lap && s_hist_sel_sp_n < 2) return false;
+    return true;
 }
 
 static void render_history_loading(void) {
@@ -3196,91 +3237,120 @@ static void render_history_loading(void) {
 }
 
 static void render_history_detail(void) {
-    char b[40];
+    char b[64], tb[24];
     gfx_fill(0, 0, CW, CH, PAL.stage);
     histrec_t *r = (g.hist_rec >= 0 && g.hist_rec < g.nlog) ? &g.log[g.hist_rec] : NULL;
-    static pt_t s_hist_fb_trace[TRACE_MAX];
-    if (r && (!r->trace || r->nTrace <= 0)) {
-        int nt = log_store_build_trace(r->raw_slot, s_hist_fb_trace, TRACE_MAX);
-        if (nt > 0) { r->trace = s_hist_fb_trace; r->nTrace = nt; }
-    }
-    const int mapw = CW * 55 / 100;
+    if (r) history_sync_selection(r, false);
+    const int mapw = CW * 49 / 100;
     const int rx = mapw + 10, rw = CW - rx - 8;
     map_init(&s_map, 0, 0, mapw, CH);
-    int fit = -1;
     if (r) {
         s_map.track = find_track_by_name(r->trackName);
-        if (s_hist_prev_laps > 0) {
-            for (int i = 0; i < s_hist_prev_laps; i++)
-                if ((s_hist_mask & (1u << i)) && s_hist_prev_n[i] >= 2) { fit = i; break; }
-            if (fit >= 0) map_fit_points(&s_map, s_hist_prev[fit], s_hist_prev_n[fit], 0.3f);
-        } else {
-            map_fit_points(&s_map, r->trace, r->nTrace, 0.3f);
+        if (s_hist_prev_raw && s_hist_best_n >= 2) {
+            if (s_hist_sel_n >= 2 && s_hist_sel_lap != s_hist_best_lap) {
+                int n = 0;
+                for (int i = 0; i < s_hist_best_n && n < HIST_PREVIEW_PTS * 2; i++)
+                    s_hist_fit_pts[n++] = s_hist_best[i];
+                for (int i = 0; i < s_hist_sel_n && n < HIST_PREVIEW_PTS * 2; i++)
+                    s_hist_fit_pts[n++] = s_hist_sel[i];
+                map_fit_points(&s_map, s_hist_fit_pts, n, 0.3f);
+            } else {
+                map_fit_points(&s_map, s_hist_best, s_hist_best_n, 0.3f);
+            }
+        } else if (s_hist_fb_valid) {
+            map_fit_points(&s_map, s_hist_fb_trace, s_hist_fb_n, 0.3f);
         }
-    }
-    const uint16_t hc_blue = RGB565(0x42, 0xA5, 0xF5);
-    const uint16_t hc_2[2] = {PAL.red, hc_blue};
-    const uint16_t hc_3[3] = {PAL.red, PAL.yellow, hc_blue};
-    const uint16_t hc_n[8] = {PAL.red, hc_blue, PAL.yellow, PAL.green,
-                              PAL.purple, PAL.cyan, PAL.orange, PAL.gold};
-    uint16_t lap_col[8];
-    for (int i = 0; i < 8; i++) lap_col[i] = PAL.dim;
-    int order[8], nsel = 0;
-    for (int i = 0; i < s_hist_prev_laps; i++)
-        if ((s_hist_mask & (1u << i)) && s_hist_prev_n[i] >= 2) order[nsel++] = i;
-    for (int k = 0; k < nsel; k++) {
-        const uint16_t *pal = hc_n;
-        int pn = 8;
-        if (nsel == 2) { pal = hc_2; pn = 2; }
-        else if (nsel == 3) { pal = hc_3; pn = 3; }
-        lap_col[order[k]] = pal[k % pn];
     }
     map_begin(&s_map);
     if (r) {
-        if (s_hist_prev_laps > 0) {
-            if (fit >= 0) {
-                for (int i = 0; i < s_hist_prev_laps; i++)
-                    if ((s_hist_mask & (1u << i)) && s_hist_prev_n[i] >= 2)
-                        map_polyline(&s_map, s_hist_prev[i], s_hist_prev_n[i], lap_col[i], 2);
+        if (s_hist_prev_raw && s_hist_best_n >= 2) {
+            map_polyline(&s_map, s_hist_best, s_hist_best_n, PAL.purple, 2);
+            if (s_hist_sel_n >= 2 && s_hist_sel_lap != s_hist_best_lap)
+                map_polyline(&s_map, s_hist_sel, s_hist_sel_n, PAL.orange, 2);
+            for (int i = 0; i < r->nsec; i++) {
+                int idx = (int)(r->sections[i] * (s_hist_best_n - 1));
+                if (idx >= 0 && idx < s_hist_best_n)
+                    map_marker_at(&s_map, s_hist_best[idx], PAL.yellow, 4, true);
             }
-        } else {
-            hist_draw96(&s_map, r->trace, r->nTrace, PAL.cyan);
-        }
-        for (int i = 0; i < r->nsec; i++) {
-            int idx = (int)(r->sections[i] * (r->nTrace - 1));
-            if (idx >= 0 && idx < r->nTrace) map_marker_at(&s_map, r->trace[idx], PAL.orange, 4, true);
+        } else if (s_hist_fb_valid) {
+            hist_draw96(&s_map, s_hist_fb_trace, s_hist_fb_n, PAL.cyan);
+            for (int i = 0; i < r->nsec; i++) {
+                int idx = (int)(r->sections[i] * (s_hist_fb_n - 1));
+                if (idx >= 0 && idx < s_hist_fb_n)
+                    map_marker_at(&s_map, s_hist_fb_trace[idx], PAL.yellow, 4, true);
+            }
         }
     }
     if (!r) { title_c("RACE", 6); hint_c("NO RECORD", 60); return; }
     if (!s_hist_prev_raw) {
         gfx_text(6, CH - 72, "NO RAW LAP TRACE", PAL.orange, 0);
         gfx_text(6, CH - 60, "ONLY BEST TRACE", PAL.dim, 0);
+    } else {
+        char raw[64], dur[24];
+        u_fmt_time(dur, sizeof dur, r->duration);
+        snprintf(raw, sizeof raw, "%dL %s %s", r->lapCount, dur, vehicle_code(r->vehicle));
+        if (gfx_text_w(raw, 0) > mapw - 8) {
+            size_t dl = strlen(dur);
+            if (dl > 7) dur[dl - 2] = 0;   /* keep 0.01s resolution if tight */
+            snprintf(raw, sizeof raw, "%dL %s %s", r->lapCount, dur, vehicle_code(r->vehicle));
+        }
+        fit_text_width(b, sizeof b, raw, mapw - 8, 0);
+        gfx_text(6, CH - 72, b, PAL.cyan, 0);
     }
     snprintf(b, sizeof b, "RACE %s", r->trackName);
     title_c(b, 6);
-    u_fmt_time(b, sizeof b, r->duration);
-    char sb[48];
-    snprintf(sb, sizeof sb, "%dL - %s  %s", r->lapCount, b, vehicle_code(r->vehicle));
-    gfx_text(rx, 22, sb, PAL.cyan, 1);
+
+    int best_idx = hist_best_array_index(r);
+    float best_t = best_idx >= 0 ? hist_lap_time(r, best_idx) : r->bestTime;
+    int best_lap = best_idx >= 0 ? hist_lap_no(r, best_idx) : r->bestIndex;
+    float sel_t = hist_lap_time(r, g.sel);
+    int sel_lap = hist_lap_no(r, g.sel);
+    if (s_hist_prev_raw) {
+        u_fmt_time(tb, sizeof tb, best_t);
+        snprintf(b, sizeof b, "BEST L%d %s", best_lap, tb);
+        if (gfx_text_w(b, 0) > rw) snprintf(b, sizeof b, "L%d %s", best_lap, tb);
+        gfx_text(rx, 24, b, PAL.purple, 0);
+        u_fmt_time(tb, sizeof tb, sel_t);
+        snprintf(b, sizeof b, "SEL L%d %s", sel_lap, tb);
+        if (gfx_text_w(b, 0) > rw) snprintf(b, sizeof b, "L%d %s", sel_lap, tb);
+        gfx_text(rx, 37, b, PAL.orange, 0);
+        char raw[64];
+        snprintf(raw, sizeof raw, "DELTA %+.3f", (double)(sel_t - best_t));
+        if (gfx_text_w(raw, 0) > rw) fit_text_width(b, sizeof b, raw, rw, 0);
+        else snprintf(b, sizeof b, "%s", raw);
+        gfx_text(rx, 50, b, PAL.white, 0);
+    } else {
+        char raw[64];
+        u_fmt_time(tb, sizeof tb, r->duration);
+        snprintf(raw, sizeof raw, "%dL - %s %s", r->lapCount, tb, vehicle_code(r->vehicle));
+        fit_text_width(b, sizeof b, raw, rw, 0);
+        gfx_text(rx, 24, b, PAL.cyan, 1);
+    }
+
+    const int list_top = 64;
+    const int list_bottom = CH - 76;
+    const int rh = (list_bottom - list_top) / 5;
     int start, end;
     windowed(r->lapCount, g.sel, 5, &start, &end);
-    const int rh = (CH - 38 - 76) / 5;
     for (int i = start; i < end; i++) {
-        int y = 38 + (i - start) * rh;
+        int y = list_top + (i - start) * rh;
         int ph = rh - 2;
         int ty = y + (ph - 11) / 2;
-        bool best = r->hasBest && r->lapIndex[i] == r->bestIndex;
+        bool best = (best_idx >= 0) ? (i == best_idx) : (r->lapIndex && r->lapIndex[i] == r->bestIndex);
         bool cur = i == g.sel;
         if (best) gfx_fill(rx, y, rw, ph, PAL.purple);
         else gfx_fill(rx, y, rw, ph, PAL.surface);
         if (cur) gfx_rect(rx, y, rw, ph, PAL.white);
-        bool shown = s_hist_prev_raw && i < 8 && (s_hist_mask & (1u << i)) != 0;
-        uint16_t lc = (i < 8) ? lap_col[i] : PAL.dim;
-        gfx_fill(rx + 5, ty + 1, 8, 8,
-                 s_hist_prev_raw ? (shown ? lc : PAL.checkboxoff) : PAL.line);
-        snprintf(b, sizeof b, "L%d", r->lapIndex[i]);
+        uint16_t lc = best ? PAL.purple : (cur ? PAL.orange : PAL.checkboxoff);
+        if (s_hist_prev_raw && (best || cur))
+            gfx_fill(rx + 5, ty + 1, 8, 8, lc);
+        else
+            gfx_fill(rx + 5, ty + 1, 8, 8, PAL.checkboxoff);
+        snprintf(b, sizeof b, "L%d", hist_lap_no(r, i));
         gfx_text(rx + 19, ty, b, best ? PAL.white : PAL.dim, 1);
-        u_fmt_time(b, sizeof b, r->lapTime[i]);
+        float lt = hist_lap_time(r, i);
+        if (lt > 0) u_fmt_time(b, sizeof b, lt);
+        else snprintf(b, sizeof b, "--");
         gfx_text_right(CW - 12, ty, b, best ? PAL.white : PAL.text2, 1);
     }
     gfx_text(rx, CH - 74, "SECTION BEST", PAL.gold, 1);
@@ -3307,16 +3377,152 @@ static void render_history_detail(void) {
         uint16_t cc = PAL.dim;
         const char *lab = history_cloud_label(&r->session_id, &cc);
         gfx_text(6, CH - 44, lab, cc, 0);
-        if (r->raw_slot >= 0 && !rb_uuid_is_zero(&r->session_id)) {
-            if (cloud_sync_session_state(&r->session_id) == CLOUD_ST_UPLOADED)
-                gfx_text(6, CH - 32, "HOLD PUSH: REFRESH", PAL.dim, 0);
-            else
-                gfx_text(6, CH - 32, "HOLD PUSH: UPLOAD", PAL.dim, 0);
-        } else {
-            gfx_text(6, CH - 32, "NO RAW SESSION", PAL.dim, 0);
+    }
+    gfx_text_center(CW / 2, HINT_Y, "ROTATE 2xPUSH ANALYZE HOLD UP BACK", PAL.dim, 0);
+}
+
+static void hist_draw_speed_curve(const log_speed_pt_t *sp, int n,
+                                  int px, int py, int pw, int ph,
+                                  float xmax, float ymax, uint16_t col) {
+    if (!sp || n < 2) return;
+    int prev_x = 0, prev_y = 0;
+    bool prev = false;
+    for (int i = 0; i < n; i++) {
+        float tx = sp[i].t / xmax;
+        float ty = sp[i].kmh / ymax;
+        if (tx < 0) tx = 0;
+        if (tx > 1) tx = 1;
+        if (ty < 0) ty = 0;
+        if (ty > 1) ty = 1;
+        int x = px + (int)lroundf(tx * (float)pw);
+        int y = py + ph - (int)lroundf(ty * (float)ph);
+        if (prev) {
+            gfx_line(prev_x, prev_y, x, y, col);
+            gfx_line(prev_x, prev_y + 1, x, y + 1, col);
         }
+        prev_x = x; prev_y = y; prev = true;
     }
 }
+
+static void render_history_analysis(void) {
+    char b[64], b2[64], tb[24];
+    gfx_fill(0, 0, CW, CH, PAL.stage);
+    gfx_text(6, 2, "LAP ANALYSIS", PAL.cyan, 1);
+    histrec_t *r = (g.hist_rec >= 0 && g.hist_rec < g.nlog) ? &g.log[g.hist_rec] : NULL;
+    if (!r) {
+        gfx_text_center(CW / 2, 100, "NO SPEED DATA", PAL.orange, 1);
+        gfx_text_center(CW / 2, HINT_Y, "BACK EXIT", PAL.dim, 0);
+        return;
+    }
+    history_sync_selection(r, true);
+    int best_idx = hist_best_array_index(r);
+    float best_t = best_idx >= 0 ? hist_lap_time(r, best_idx) : r->bestTime;
+    int best_lap = s_hist_best_lap > 0 ? s_hist_best_lap :
+                   (best_idx >= 0 ? hist_lap_no(r, best_idx) : r->bestIndex);
+    float sel_t = hist_lap_time(r, g.sel);
+    int sel_lap = hist_selected_lap(r);
+    bool same = (sel_lap == best_lap) || (best_idx >= 0 && g.sel == best_idx);
+
+    const log_speed_pt_t *bsp = s_hist_best_sp;
+    int bn = s_hist_best_sp_n;
+    const log_speed_pt_t *ssp = s_hist_sel_sp;
+    int sn = s_hist_sel_sp_n;
+    float bmax = 0, smax = 0, maxt = 0;
+    for (int i = 0; i < bn; i++) {
+        if (bsp[i].kmh > bmax) bmax = bsp[i].kmh;
+        if (bsp[i].t > maxt) maxt = bsp[i].t;
+    }
+    for (int i = 0; i < sn; i++) {
+        if (ssp[i].kmh > smax) smax = ssp[i].kmh;
+        if (ssp[i].t > maxt) maxt = ssp[i].t;
+    }
+    if (same) smax = bmax;
+    if (bn < 2 && sn < 2) {
+        gfx_text_center(CW / 2, 100, "NO SPEED DATA", PAL.orange, 1);
+        gfx_text_center(CW / 2, HINT_Y, "BACK EXIT", PAL.dim, 0);
+        return;
+    }
+    /* legend / summary */
+    u_fmt_time(tb, sizeof tb, best_t);
+    snprintf(b, sizeof b, "BEST L%d %s  MAX %.0f", best_lap, tb, (double)bmax);
+    fit_text_width(b2, sizeof b2, b, CW - 12, 0);
+    gfx_text(6, 15, b2, PAL.purple, 0);
+    u_fmt_time(tb, sizeof tb, sel_t);
+    if (!same)
+        snprintf(b, sizeof b, "L%d %s %+.3f  MAX %.0f", sel_lap, tb,
+                 (double)(sel_t - best_t), (double)smax);
+    else
+        snprintf(b, sizeof b, "BEST LAP  MAX %.0f", (double)bmax);
+    fit_text_width(b2, sizeof b2, b, CW - 12, 0);
+    gfx_text(6, 27, b2, PAL.orange, 0);
+
+    const int px = 38, py = 58;
+    const int pw = CW - px - 8;
+    const int ph = CH - py - 48;   /* bottom at CH-48 = 192 */
+    if (maxt < 1.0f) maxt = 1.0f;
+    static const float xsteps[] = {1.0f, 2.0f, 5.0f, 10.0f, 15.0f, 20.0f, 30.0f, 60.0f, 120.0f, 300.0f, 600.0f};
+    float target = maxt / 5.0f;
+    float xstep = xsteps[sizeof(xsteps) / sizeof(xsteps[0]) - 1];
+    for (size_t i = 0; i < sizeof(xsteps) / sizeof(xsteps[0]); i++) {
+        if (xsteps[i] >= target) { xstep = xsteps[i]; break; }
+    }
+    float xmax = ceilf(maxt / xstep) * xstep;
+    if (xmax <= 0) xmax = xstep;
+    float ymax = ceilf((bmax > smax ? bmax : smax) / 20.0f) * 20.0f;
+    if (ymax < 20.0f) ymax = 20.0f;
+    int ydiv = (ymax <= 80.0f) ? (int)lroundf(ymax / 20.0f) : 4;
+    if (ydiv < 1) ydiv = 1;
+    if (ydiv > 5) ydiv = 5;
+
+    gfx_text(4, 40, "KM/H", PAL.dim, 0);
+    gfx_text_right(CW - 8, 40, "TIME (s)", PAL.dim, 0);
+    gfx_fill(px, py, pw, ph, PAL.surface);
+    gfx_rect(px, py, pw, ph, PAL.line);
+    for (int i = 1; i < ydiv; i++) {
+        int gy = py + ph * i / ydiv;
+        gfx_hline(px + 1, gy, pw - 2, PAL.line2);
+    }
+    int nticks = (int)lroundf(xmax / xstep);
+    if (nticks < 1) nticks = 1;
+    for (int i = 0; i <= nticks; i++) {
+        float xv = (float)i * xstep;
+        int gx = px + (int)lroundf(xv / xmax * (float)pw);
+        if (i > 0 && i < nticks) gfx_vline(gx, py + 1, ph - 2, PAL.line2);
+        snprintf(b, sizeof b, "%ds", (int)lroundf(xv));
+        if (i == 0) gfx_text(px, py + ph + 2, b, PAL.dim, 0);
+        else if (i == nticks) gfx_text_right(px + pw, py + ph + 2, b, PAL.dim, 0);
+        else gfx_text_center(gx, py + ph + 2, b, PAL.dim, 0);
+    }
+    for (int i = 0; i <= ydiv; i++) {
+        int gy = py + ph - (int)lroundf((float)ph * (float)i / (float)ydiv);
+        snprintf(b, sizeof b, "%.0f", (double)(ymax * (float)i / (float)ydiv));
+        gfx_text_right(px - 4, gy - 6, b, PAL.dim, 0);
+    }
+    if (bn >= 2) hist_draw_speed_curve(bsp, bn, px, py, pw, ph, xmax, ymax, PAL.purple);
+    if (sn >= 2 && !same)
+        hist_draw_speed_curve(ssp, sn, px, py, pw, ph, xmax, ymax, PAL.orange);
+    gfx_text_center(CW / 2, HINT_Y, "ROTATE SELECT - BACK EXIT", PAL.dim, 0);
+}
+
+#ifdef ROW_DEBUG
+void screens_dbg_history(int log_idx, int lap_no, int analysis) {
+    if (log_idx < 0 || log_idx >= g.nlog) return;
+    g.hist_rec = log_idx;
+    app_go(SC_HISTORY_DETAIL, 1);
+    if (lap_no > 0) {
+        histrec_t *r = &g.log[g.hist_rec];
+        for (int i = 0; i < r->lapCount; i++) {
+            if (hist_lap_no(r, i) == lap_no) { g.sel = i; break; }
+        }
+    }
+    histrec_t *r = &g.log[g.hist_rec];
+    history_build_preview(log_idx, r);
+    history_sync_selection(r, analysis ? true : false);
+    s_hist_loading = false;
+    s_hist_analysis = false;
+    if (analysis && hist_analysis_ready(r)) s_hist_analysis = true;
+}
+#endif
 
 /* ================= GNSS TEST ================= */
 /* ================= SAT VIEW (real NEO-M9N sats, debug sub-page 2) ================= */
@@ -4292,7 +4498,8 @@ void screens_render(void) {
     case SC_TRACK_LIST: render_track_list(); break;
     case SC_HISTORY: render_history(); break;
     case SC_HISTORY_DETAIL:
-        if (s_hist_loading) render_history_loading();
+        if (s_hist_analysis) render_history_analysis();
+        else if (s_hist_loading) render_history_loading();
         else render_history_detail();
         break;
     case SC_GPS_DEBUG: render_gps_debug(); break;
@@ -4494,10 +4701,11 @@ void screens_enter(scid_t id) {
         g.sel = 0;
         s_hist_prev_rec = -1;
         s_hist_loading = true;
-        s_hist_mask = 0xFF;
+        s_hist_analysis = false;
         if (g.hist_rec >= 0 && g.hist_rec < g.nlog) {
             histrec_t *r = &g.log[g.hist_rec];
-            if (r->hasBest) for (int i = 0; i < r->lapCount; i++) if (r->lapIndex[i] == r->bestIndex) g.sel = i;
+            int bi = hist_best_array_index(r);
+            if (bi >= 0) g.sel = bi;
         }
         break;
     case SC_SPORTS_MENU: case SC_ROWING_MENU: case SC_ROWING_TRAIN:
@@ -4850,14 +5058,22 @@ void screens_update(float dt) {
         break;
     case SC_LAP_SELECT:
         break;
-    case SC_HISTORY_DETAIL:
-        if (s_hist_loading && g.screenT >= 0.12f) {
-            histrec_t *r = (g.hist_rec >= 0 && g.hist_rec < g.nlog)
-                ? &g.log[g.hist_rec] : NULL;
-            history_build_preview(g.hist_rec, r);
-            s_hist_loading = false;
+    case SC_HISTORY_DETAIL: {
+        histrec_t *r = (g.hist_rec >= 0 && g.hist_rec < g.nlog)
+            ? &g.log[g.hist_rec] : NULL;
+        if (!s_hist_analysis) {
+            if (s_hist_loading && g.screenT >= 0.12f) {
+                history_build_preview(g.hist_rec, r);
+                s_hist_loading = false;
+                history_sync_selection(r, false);
+            } else if (!s_hist_loading) {
+                history_sync_selection(r, false);
+            }
+        } else {
+            history_sync_selection(r, true);
         }
         break;
+    }
     case SC_GPS_DEBUG:
         gps_poll();
         break;
@@ -6160,8 +6376,35 @@ void screens_handle(const event_t *ev) {
         }
         break;
 
-    case SC_HISTORY_DETAIL:
+    case SC_HISTORY_DETAIL: {
+        if (s_hist_analysis) {
+            if (ev->type == EV_PRESS && ev->button == BTN_BACK) {
+                s_hist_analysis = false;
+                return;
+            }
+            int nav = d ? d : lr;
+            if (nav && g.hist_rec >= 0 && g.hist_rec < g.nlog) {
+                int n = g.log[g.hist_rec].lapCount;
+                if (n) {
+                    g.sel = (g.sel + nav + n) % n;
+                    history_sync_selection(&g.log[g.hist_rec], true);
+                }
+            }
+            return;
+        }
+        if (s_hist_loading) {
+            if (ev->type == EV_PRESS && ev->button == BTN_BACK) app_back();
+            return;
+        }
         if (ev->type == EV_PRESS && ev->button == BTN_BACK) { app_back(); return; }
+        if (ev->type == EV_DOUBLE && (ev->button == BTN_PUSH || ev->button == BTN_OK)) {
+            if (g.hist_rec < 0 || g.hist_rec >= g.nlog) return;
+            histrec_t *hr = &g.log[g.hist_rec];
+            if (!s_hist_prev_raw) { app_toast("NO RAW TRACE - RE-RACE"); return; }
+            if (!hist_analysis_ready(hr)) { app_toast("NO SPEED DATA"); return; }
+            s_hist_analysis = true;
+            return;
+        }
         if (ev->type == EV_LONG && (ev->button == BTN_PUSH || ev->button == BTN_OK)) {
             if (g.hist_rec < 0 || g.hist_rec >= g.nlog) return;
             histrec_t *hr = &g.log[g.hist_rec];
@@ -6182,15 +6425,16 @@ void screens_handle(const event_t *ev) {
         }
         if (d && g.hist_rec >= 0 && g.hist_rec < g.nlog) {
             int n = g.log[g.hist_rec].lapCount;
-            if (n) g.sel = (g.sel + d + n) % n;
+            if (n) {
+                g.sel = (g.sel + d + n) % n;
+                history_sync_selection(&g.log[g.hist_rec], false);
+            }
             return;
         }
-        if (ev->type == EV_PRESS && (ev->button == BTN_PUSH || ev->button == BTN_OK)) {
-            if (!s_hist_prev_raw) { app_toast("NO RAW TRACE - RE-RACE"); return; }
-            s_hist_mask ^= (uint8_t)(1u << g.sel);
-            return;
-        }
+        /* Single PUSH is intentionally a no-op (no mask toggle); wait for
+         * EV_DOUBLE to open analysis or EV_LONG to upload/refresh. */
         break;
+    }
 
     case SC_FLASH:
         if (ev->type == EV_PRESS && ev->button == BTN_BACK) app_back();
@@ -6554,7 +6798,11 @@ void screens_chrome(void) {
     case SC_TRACK_NAMING: snprintf(g.status, sizeof g.status, i18n_is_zh() ? "命名赛道" : "NAME TRACK"); break;
     case SC_TRACK_LIST: snprintf(g.status, sizeof g.status, i18n_is_zh() ? "赛道列表 - %d" : "TRACK LIST - %d", g.ntracks); break;
     case SC_HISTORY: snprintf(g.status, sizeof g.status, i18n_is_zh() ? (g.entered ? "历史 - 浏览" : "历史 - 按下进入") : (g.entered ? "HISTORY - BROWSE" : "HISTORY - PUSH TO ENTER")); break;
-    case SC_HISTORY_DETAIL: snprintf(g.status, sizeof g.status, i18n_is_zh() ? "比赛详情" : "RACE DETAIL"); break;
+    case SC_HISTORY_DETAIL:
+        snprintf(g.status, sizeof g.status,
+                 s_hist_analysis ? (i18n_is_zh() ? "圈速分析" : "LAP ANALYSIS")
+                                 : (i18n_is_zh() ? "比赛详情" : "RACE DETAIL"));
+        break;
     case SC_IMU_CALIB: snprintf(g.status, sizeof g.status, "IMU CALIB - %s - %d%%", g.imu_phase ? "DONE" : (g.imu_stable ? "STABLE" : "MOVING"), imu_pct());
         g.statusColor = g.imu_stable ? PAL.green : PAL.yellow; break;
     case SC_LOCATION: {
