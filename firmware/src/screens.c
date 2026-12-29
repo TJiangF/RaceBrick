@@ -709,10 +709,34 @@ static void render_perf_edit(void) {
     gfx_text_center(CW / 2, by + bh - 12, "PUSH OK - BACK CANCEL", PAL.dim, 0);
 }
 
+/* Armed/running Performance warning background, coordinated with the theme.
+ * Light themes use pale amber; dark themes use dark amber so text, panels
+ * and status pills keep their contrast. */
+static uint16_t perf_warn_bg(void) {
+    if (theme_is_light()) return RGB565(0xff, 0xf1, 0xc0);
+    return RGB565(0x2b, 0x22, 0x09);
+}
+
+static uint16_t perf_page_bg(void) {
+    bool warn = g.entered && (g.perf_state == 1 || g.perf_state == 2);
+    return warn ? perf_warn_bg() : PAL.stage;
+}
+
+static uint16_t perf_warn_fg(uint16_t c, bool warn) {
+    if (!warn || !theme_is_light()) return c;
+    if (c == PAL.yellow) return RGB565(0x8a, 0x4f, 0x00);
+    if (c == PAL.green)  return RGB565(0x07, 0x6b, 0x2f);
+    if (c == PAL.cyan)   return theme_style() ? PAL.cyan : RGB565(0x06, 0x5e, 0x57);
+    return c;
+}
+
 static void render_perf(void) {
     gps_state_t *gp = gps_get();
     char b[32], b2[32];
-    gfx_fill(0, 0, CW, CH, PAL.stage);
+    bool warn = g.entered && (g.perf_state == 1 || g.perf_state == 2);
+    uint16_t bg = perf_page_bg();
+    uint16_t lbl_c = warn ? PAL.text : PAL.dim;
+    gfx_fill(0, 0, CW, CH, bg);
     gfx_text(6, 2, "PERFORMANCE", PAL.cyan, 1);
 
     if (!g.entered) {
@@ -762,19 +786,28 @@ static void render_perf(void) {
         return;
     }
 
-    const int col2 = CW / 2 + 10;
-    const int vy = 92;
-    gfx_text(18, vy - 24, "SPEED", PAL.dim, 0);
+    /* Unified two-column telemetry: SPEED on the left, TIME/DIST/G on the
+     * right. Labels share x/baseline; values share x and font row. DIST uses
+     * scale 3 so the large value stays readable and clear of G/status. */
+    const int col_l = 18;
+    const int col_r = CW / 2 + 10;
+    const int lbl_y = 56;
+    const int val_y = 73;
+    const int time_y = val_y + 8;
+    gfx_text(col_l, lbl_y, "SPEED", lbl_c, 0);
     snprintf(b, sizeof b, "%d", (int)lroundf(gp->speed_kmh));
-    gfx_text(14, vy, b, PAL.white, 5);
-    gfx_text(72, vy + 46, "KM/H", PAL.dim, 1);
-    gfx_text(col2 + 4, vy - 24, "TIME", PAL.dim, 0);
+    gfx_text(col_l, val_y, b, PAL.white, 5);
+    gfx_text(col_l, 116, "KM/H", lbl_c, 1);
+    gfx_text(col_r, lbl_y, "TIME", lbl_c, 0);
     float t = (g.perf_state == 2) ? (float)(esp_timer_get_time() - g.perf_t0_us) / 1e6f : g.perf_time;
     snprintf(b, sizeof b, "%.3f", t);
-    gfx_text(col2, vy, b, g.perf_state == 3 ? PAL.gold : PAL.white, 4);
-    gfx_text(col2 + 4, vy + 26, "DIST", PAL.dim, 0);
+    gfx_text(col_r, time_y, b, g.perf_state == 3 ? PAL.gold : PAL.white, 4);
+    gfx_text(col_r, 109, "DIST", lbl_c, 0);
     snprintf(b, sizeof b, "%.0f M", (double)g.perf_dist);
-    gfx_text(col2, vy + 36, b, PAL.text, 1);
+    gfx_text(col_r, 124, b, PAL.white, 3);
+    gfx_text(col_r, 151, "G", lbl_c, 0);
+    snprintf(b, sizeof b, "%+.2f / %.2f", s_perf_gfwd, g.perf_trig_g100 / 100.0f);
+    gfx_text(col_r, 166, b, PAL.text, 1);
 
     bool has_fix = (gp->fix_type >= 1 && gp->has_pos);
     const char *st;
@@ -793,8 +826,7 @@ static void render_perf(void) {
     case 3: st = "DONE"; sc = PAL.gold; break;
     default: st = "PUSH TO ARM"; sc = PAL.dim; break;
     }
-    snprintf(b, sizeof b, "G %+.2f / %.2f", s_perf_gfwd, g.perf_trig_g100 / 100.0f);
-    gfx_text(col2 + 4, vy + 48, b, PAL.dim, 0);
+    sc = perf_warn_fg(sc, warn);
     gfx_text_center(CW / 2, HINT_Y - 24, st, sc, 1);
     if (!has_fix) gfx_text(6, HINT_Y, "PUSH: GPS DEBUG (ACQUIRE) - BACK", PAL.orange, 0);
     else if (g.perf_state == 0 || g.perf_state == 3)

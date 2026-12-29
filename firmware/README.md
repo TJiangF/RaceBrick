@@ -695,3 +695,23 @@ lat/lon ──geo_meters()──▶ 局部米制 (x=东, y=北)
 - **UI/重置**：`render_perf` ARMED 文案按 phase 显示：0-100/start=0 的 `ARMED - WAIT 0 KM/H` / `ARMED - STILL` / `ARMED - ACCEL!`；custom 加速 start>0 的 `ARMED - WAIT START` / `ARMED - HOLD SPEED` / `ARMED - ACCEL!`；减速 `WAIT START` / `HOLD SPEED` / `BRAKE!`（READY 绿色，其余黄色）；G 行改为带符号 `G %+.2f / 阈值`。进入/离开 `SC_PERF`、arm、cancel、完成、30s 超时、切换模式均 `perf_trig_reset`；`perfadd`/`perfake`/记录存储格式不变。
 - **自检**：`dbgcon perftrigtest`（ROW_DEBUG，help 已更新）用固定时间步覆盖 56 个样本：A 静止低 G 0.05→0.20 触发；B 15 km/h 高 G 不触发/停车残留 0.20 不触发/G 降 0.05 再升 0.20 触发；C 静止→1 km/h 重置且旧高 G 不得触发/重停基线后触发；D 去抖期内高 G 不触发、0.4 km/h 仍算静止、0.6 km/h 重置；E 100-0 在 120 km/h 保持后 -0.20 触发；F 80 km/h / 99.4 km/h 不触发并复位、重新保持 120 km/h 后 -0.20 触发；G custom 加速 20-100：保持 20 km/h 去抖+低 G 基线后 0.20 触发，speed=0 或 22 km/h 不触发并重置。输出 `PERFTRIGTEST ok=1 cases=56 zero_kmh=0.5 accel_tol_kmh=1.0 decel_tol_kmh=0.5 debounce_ms=200`（主机 harness 已验证）。
 - **验证状态**：仅增量构建 `esp32-s3-devkitm-1-st7796-dbg`（SUCCESS，RAM 46.3% / Flash 73.1%，3,067,411 B，无 warning）。本轮构建时 `/dev/cu.usbmodem*` 未枚举（USB 设备不在线），尚未烧录真机；待设备在线后烧录 `/dev/cu.usbmodem1101` 并运行 `perftrigtest`/`sys`/`music verify`/`storinfo`/`heapcheck`/`slate preview` 及最终 HOME、保留 NVS 数据。
+
+## Performance 页面 UI 优化（perf-ui 任务，2026-12-29）
+
+- **布局统一（`render_perf`，screens.c）**：进入 Performance 后（0-100 / 100-0 / CUSTOM armed/running）统一两列遥测排版：
+  - 左列 `SPEED`：标签 x=18/y=56（scale0），数值 x=18/y=73（scale5，`PAL.white`），`KM/H` x=18/y=116（scale1）；
+  - 右列 x=`CW/2+10`（360 逻辑宽=190，320=170）：`TIME` 标签 y=56（scale0），时间值 y=81（scale4，DONE 用 `PAL.gold`）；`DIST` 标签 y=109（scale0，与 `TIME`/`G` 同 x/同风格），**距离值 y=124、scale3、`PAL.white`**（不再小号 dim）；`G` 标签 y=151（scale0），带符号值 `%+.2f / %.2f` y=166（scale1，`PAL.text`）；
+  - 状态行仍 y=`HINT_Y-24`=186，HINT y=210；480×320（4/3 逻辑缩放）与 320×240 均无重叠/截断；标签在 warning 背景上改用 `PAL.text` 提升对比度。未改模式选择/CUSTOM 设置/Records 列表/详情逻辑。
+- **Armed/Running 浅黄警示背景**：`perf_warn_bg()` / `perf_page_bg()` / `perf_warn_fg()`：
+  - 条件 `g.entered && (perf_state==1 || perf_state==2)`；浅色主题（`theme_is_light()`）用 pale amber `RGB565(0xff,0xf1,0xc0)`，深色主题用 dark amber `RGB565(0x2b,0x22,0x09)`；
+  - 浅色 warning 下状态文字颜色加深（`PAL.yellow→#8a4f00`、`PAL.green→#076b2f`、pixel `PAL.cyan→#065e57`，F1 red 保持）；所有 `render_perf` 分支（含模式选择的 `!entered`、CUSTOM setup）背景填充均走当前 bg；
+  - `perf_state==0/3`、cancel (PUSH)、30s 超时、完成 2→3、离开/重进 `SC_PERF` 恢复 `PAL.stage`。
+- **调试命令**：`dbgcon perfui <0|1|2|3>`（仅 ROW_DEBUG，RAM-only）：强制 `g.perf_state`（1/2/3 时置 `g.entered=true`；state2 设置 `perf_t0_us=now`，state3 设示例 `perf_time=12.345/dist=318`），不写 NVS/不新增 perf records；配合 `goto perf` 截图，`perfui 0` 恢复 state0。真实 GPS arm 逻辑/`perftrigtest` 未改。
+- **验证（`-st7796-dbg` 烧录 `/dev/cu.usbmodem1101` 等 IMU CALIBRATED；为 320×240 截图临时增量构建/烧录 `esp32-s3-devkitm-1-debug` 后已烧回 `-st7796-dbg`；未切 Mac WiFi/未连设备 AP）**：
+  - `perftrigtest` → `PERFTRIGTEST ok=1 cases=56 zero_kmh=0.5 accel_tol_kmh=1.0 decel_tol_kmh=0.5 debounce_ms=200`；
+  - 回归：`screen=1` HOME、`toast='IMU CALIBRATED'`；`POWER save=0 brightness=40(saved=40) led=20(saved=20)`；`out=SPEAKER saved_outmode=1`；`UISTYLE 1`/`LANG 0`/浅色；`cloud bound=1 account='admin' uploaded=4 net=wifi`；`VOL set=10`；`music verify ok=1 bytes=2112000 crc=3ed7d72a`；`storinfo` tracks 11/1008、race 19、logs 25、perf 0/1452；`heapcheck ok=1 int_free=9031 psram_free=5360888`；`tracklentest ok=1`；`slate preview` 正常（`/tmp/rb-song-shots/perfui_final_slate.png`）；无 panic/assert/WDT/BLE malloc。
+  - 截图（`/tmp/rb-song-shots/`）：
+    - 480×320 浅色 F1 EN：`perfui_light_f1_en_idle.png`、`perfui_light_f1_en_armed.png`、`perfui_light_f1_en_running.png`、`perfui_light_f1_en_done.png`、`perfui_light_f1_en_cancel_restored.png`；
+    - 480×320 深色像素中文：`perfui_dark_pixel_zh_idle.png`、`perfui_dark_pixel_zh_armed.png`、`perfui_dark_pixel_zh_running.png`、`perfui_dark_pixel_zh_done.png`；浅色像素 EN：`perfui_light_pixel_en_armed.png`；深色 F1 EN：`perfui_dark_f1_en_armed.png`；
+    - 320×240 浅色 F1 EN：`perfui_320_light_f1_en_idle.png`、`perfui_320_light_f1_en_armed.png`、`perfui_320_light_f1_en_running.png`、`perfui_320_light_f1_en_done.png`。
+- **说明**：现场 GPS `fix=0/has_pos=0`，无法通过真实 GPS arm；`perfui` 截图状态行仍显示 `NEED GPS FIX`，但 armed/running 警示背景与 DIST/G 布局已验证；真实 ARMED 文案（`ARMED - WAIT 0 KM/H`/`WAIT START` 等）由 `perftrigtest` 与代码路径验证。当前实际 NVS/数据保持任务卡基线（vol10/brightness40/LED20/浅色/F1/EN/cloud admin uploaded4/race19/logs25/perf0），未恢复旧基线。

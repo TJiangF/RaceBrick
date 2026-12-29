@@ -109,7 +109,7 @@ static void cmd_help(void) {
            "      tone <hz> <ms> [vol] | vol [0..100]\n"
            "      music play|stop|status|verify | music upload <bytes> <crc32>\n"
            "      outmode [headphone|speaker] | ledbright [0..100] | arttest | artdemo [96|192|off] | uistyle [0|1] | lang [0|1]\n"
-           "      slate [preview|off|<8hex>] | gt0test | perftrigtest\n"
+           "      slate [preview|off|<8hex>] | gt0test | perftrigtest | perfui <0|1|2|3>\n"
            "      time | timesync | cloud time\n"
            "      tracklen [all|slot] | tracklentest\n"
            "      cloud status|register|state|upload <slot>|build <slot>|enqueue <slot>|retry|clear [all]|route [auto|wifi|4g]|pause [0|1]|mark <slot> <0-3|uploaded|pending|failed>\n"
@@ -2231,6 +2231,26 @@ static void dispatch(char *cmd) {
     }
     if (!strcmp(cmd, "perftrigtest")) {
         cmd_perftrigtest();
+        return;
+    }
+    if (!strcmp(cmd, "perfui")) {
+        char *a = strtok(NULL, " \t");
+        int v = a ? atoi(a) : 0;
+        if (v < 0) v = 0;
+        if (v > 3) v = 3;
+        g.perf_state = v;   /* RAM only: no NVS, no perf records */
+        if (v == 1) {
+            g.perf_time = 0; g.perf_dist = 0; g.perf_speed0 = 0;
+        } else if (v == 2) {
+            g.perf_t0_us = esp_timer_get_time();
+            g.perf_time = 0; g.perf_dist = 0; g.perf_curve_n = 0;
+        } else if (v == 3) {
+            g.perf_time = 12.345f; g.perf_dist = 318.0f;
+        } else {
+            g.perf_time = 0; g.perf_dist = 0; g.perf_curve_n = 0;
+        }
+        if (v != 0) g.entered = true;
+        printf("PERFUI state=%d entered=%d\n", g.perf_state, g.entered ? 1 : 0);
         return;
     }
     if (!strcmp(cmd, "time")) {
