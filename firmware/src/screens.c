@@ -31,6 +31,7 @@
 #include "log_store.h"
 #include "storage_layout.h"
 #include "perf_store.h"
+#include "perf.h"
 #include "vehicle_logos.h"
 #include "btmap.h"
 #include "cloud_sync.h"
@@ -466,7 +467,8 @@ static void render_nav_menu(void) {
 }
 
 /* ================= PERFORMANCE (0-100 / 100-0) ================= */
-static float s_perf_g = 0;
+static float s_perf_gfwd = 0;
+static perf_trig_t s_perf_trig;
 static float s_perf_prev_spd = 0;
 
 /* Signed forward acceleration is needed for custom ranges: accelerating
@@ -492,46 +494,53 @@ static void perf_range(int *a, int *b) {
     else { *a = g.perf_speed_a; *b = g.perf_speed_b; }
 }
 
+static const char *perf_armed_status(bool accel, int start) {
+    if (s_perf_trig.phase == PERF_TRIG_READY)
+        return accel ? "ARMED - ACCEL!" : "ARMED - BRAKE!";
+    if (s_perf_trig.phase == PERF_TRIG_STILL)
+        return (accel && start <= 0) ? "ARMED - STILL" : "ARMED - HOLD SPEED";
+    if (accel && start <= 0) return "ARMED - WAIT 0 KM/H";
+    return "ARMED - WAIT START";
+}
+
 static void perf_update(float dt) {
     (void)dt;
     gps_state_t *gp = gps_get();
     float spd = gp->speed_kmh;
 
     float live_g = 0, live_fwd = 0;
-    perf_read_g2(&live_g, &live_fwd);
-    s_perf_g = live_g;
+    bool g_ok = perf_read_g2(&live_g, &live_fwd);
+    if (g_ok) s_perf_gfwd = live_fwd;
 
     if (g.perf_state == 1) {
         int start = 0, end = 100;
         perf_range(&start, &end);
         bool accel = start < end;
         float th = (float)g.perf_trig_g100 / 100.0f;
-        /* A run only starts at its configured start speed. 0-60 must be
-         * stationary; 100-0 must be at/above 100 km/h, etc. */
-        bool speed_ready = accel ? fabsf(spd - (float)start) <= 2.0f
-                                 : spd >= (float)start - 2.0f;
-        if (speed_ready) {
-            for (int k = 0; k < 8 && g.perf_state == 1; k++) {
-                float gm = 0, gfwd = 0;
-                if (perf_read_g2(&gm, &gfwd)) {
-                    s_perf_g = gm;
-                    bool trig = accel ? (gfwd > th) : (gfwd < -th);
-                    if (trig) {
-                        g.perf_t0_us = esp_timer_get_time();
-                        g.perf_speed0 = spd;
-                        g.perf_time = 0;
-                        g.perf_dist = 0;
-                        g.perf_curve_n = 0;
-                        g.perf_curve[g.perf_curve_n++] = (perf_sample_t){
-                            0, (int16_t)lroundf(spd * 10.0f),
-                            (int16_t)lroundf(live_fwd * 100.0f)
-                        };
-                        g.perf_state = 2;
-                        break;
-                    }
-                }
-                vTaskDelay(pdMS_TO_TICKS(2));
-            }
+        /* Strict start condition + debounce + fresh threshold crossing.
+         * Accelerating runs need a true standstill (<=0.5 km/h); braking
+         * runs need the configured start speed held (0.5 km/h tolerance).
+         * A high G from earlier driving/braking never triggers until the
+         * vehicle has been still/holding long enough, a low-G baseline was
+         * sampled, and G crosses the threshold again from that baseline. */
+        int64_t now_ms = esp_timer_get_time() / 1000;
+        bool trig = false;
+        if (g_ok)
+            trig = perf_trig_step(&s_perf_trig, accel, (float)start, th,
+                                  spd, live_fwd, now_ms);
+        else
+            perf_trig_reset(&s_perf_trig);
+        if (trig) {
+            g.perf_t0_us = esp_timer_get_time();
+            g.perf_speed0 = spd;
+            g.perf_time = 0;
+            g.perf_dist = 0;
+            g.perf_curve_n = 0;
+            g.perf_curve[g.perf_curve_n++] = (perf_sample_t){
+                0, (int16_t)lroundf(spd * 10.0f),
+                (int16_t)lroundf(live_fwd * 100.0f)
+            };
+            g.perf_state = 2;
         }
     } else if (g.perf_state == 2) {
         g.perf_time = (float)(esp_timer_get_time() - g.perf_t0_us) / 1e6f;
@@ -551,6 +560,7 @@ static void perf_update(float dt) {
         }
         if (done) {
             g.perf_state = 3;
+            perf_trig_reset(&s_perf_trig);
             app_perf_record_add(g.perf_mode, start, end, g.perf_time, g.perf_dist,
                                 g.perf_curve, g.perf_curve_n);
         } else if (g.perf_time > 30.0f) {
@@ -558,6 +568,7 @@ static void perf_update(float dt) {
             g.perf_time = 0;
             g.perf_dist = 0;
             g.perf_curve_n = 0;
+            perf_trig_reset(&s_perf_trig);
         }
     }
 }
@@ -770,12 +781,19 @@ static void render_perf(void) {
     uint16_t sc;
     if (!has_fix) { st = "NEED GPS FIX"; sc = PAL.red; }
     else switch (g.perf_state) {
-    case 1: st = (g.perf_mode == 0 || (g.perf_mode == 2 && g.perf_speed_a < g.perf_speed_b)) ? "ARMED - ACCEL!" : "ARMED - BRAKE!"; sc = PAL.yellow; break;
+    case 1: {
+        int ra = 0, rb = 100;
+        perf_range(&ra, &rb);
+        bool accel = ra < rb;
+        st = perf_armed_status(accel, ra);
+        sc = s_perf_trig.phase == PERF_TRIG_READY ? PAL.green : PAL.yellow;
+        break;
+    }
     case 2: st = "RUNNING"; sc = PAL.cyan; break;
     case 3: st = "DONE"; sc = PAL.gold; break;
     default: st = "PUSH TO ARM"; sc = PAL.dim; break;
     }
-    snprintf(b, sizeof b, "G %.2f / %.2f", s_perf_g, g.perf_trig_g100 / 100.0f);
+    snprintf(b, sizeof b, "G %+.2f / %.2f", s_perf_gfwd, g.perf_trig_g100 / 100.0f);
     gfx_text(col2 + 4, vy + 48, b, PAL.dim, 0);
     gfx_text_center(CW / 2, HINT_Y - 24, st, sc, 1);
     if (!has_fix) gfx_text(6, HINT_Y, "PUSH: GPS DEBUG (ACQUIRE) - BACK", PAL.orange, 0);
@@ -4160,6 +4178,7 @@ void screens_enter(scid_t id) {
     s_map_ready = false;
     nav_set_active(false);
     if (id != SC_RACING && id != SC_RACING_RECORDED) s_slate_active = false;
+    if (g.prev_cur == SC_PERF && id != SC_PERF) perf_trig_reset(&s_perf_trig);
     switch (id) {
     case SC_HOME:
         if (g.homeIndex < 0 || g.homeIndex >= 4) g.homeIndex = 0;
@@ -4204,6 +4223,7 @@ void screens_enter(scid_t id) {
         g.perf_custom_focus = 0;
         g.perf_edit = false; g.perf_edit_anim = 0;
         g.sel = 0;
+        perf_trig_reset(&s_perf_trig);
         break;
     case SC_PERF_RECORDS:
         g.sel = 0;
@@ -5179,6 +5199,7 @@ void screens_handle(const event_t *ev) {
                 g.entered = true;
                 g.perf_state = 0; g.perf_time = 0; g.perf_custom_focus = 0;
                 g.perf_edit = false;
+                perf_trig_reset(&s_perf_trig);
                 app_save_settings();
                 app_toast(g.perf_mode == 0 ? "0-100 ENTER" : g.perf_mode == 1 ? "100-0 ENTER" : "CUSTOM SETUP");
             } else if (ev->button == BTN_BACK) app_back();
@@ -5249,6 +5270,7 @@ void screens_handle(const event_t *ev) {
                     g.perf_state = 1; g.perf_time = 0; g.perf_dist = 0; g.perf_trig_cnt = 0;
                     g.perf_speed0 = gps_get()->speed_kmh;
                     s_perf_prev_spd = g.perf_speed0;
+                    perf_trig_reset(&s_perf_trig);
                     app_save_settings();
                     app_toast(g.perf_speed_a < g.perf_speed_b ? "CONFIRM - ACCEL" : "CONFIRM - BRAKE");
                 } else {
@@ -5267,6 +5289,7 @@ void screens_handle(const event_t *ev) {
             g.perf_state = 0;
             g.perf_time = 0;
             g.perf_mode_sel = g.perf_mode;
+            perf_trig_reset(&s_perf_trig);
             app_toast("SELECT MODE");
             return;
         }
@@ -5277,11 +5300,14 @@ void screens_handle(const event_t *ev) {
                 g.perf_state = 1; g.perf_time = 0; g.perf_dist = 0; g.perf_trig_cnt = 0;
                 g.perf_speed0 = gps_get()->speed_kmh;
                 s_perf_prev_spd = g.perf_speed0;
+                perf_trig_reset(&s_perf_trig);
                 bool accel = g.perf_mode == 0 ||
                     (g.perf_mode == 2 && g.perf_speed_a < g.perf_speed_b);
                 app_toast(accel ? "ARMED - ACCEL" : "ARMED - BRAKE");
             } else {
-                g.perf_state = 0; g.perf_time = 0; app_toast("CANCELLED");
+                g.perf_state = 0; g.perf_time = 0;
+                perf_trig_reset(&s_perf_trig);
+                app_toast("CANCELLED");
             }
         } else if (ev->button == BTN_BACK) app_back();
         break;

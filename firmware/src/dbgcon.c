@@ -109,7 +109,7 @@ static void cmd_help(void) {
            "      tone <hz> <ms> [vol] | vol [0..100]\n"
            "      music play|stop|status|verify | music upload <bytes> <crc32>\n"
            "      outmode [headphone|speaker] | ledbright [0..100] | arttest | artdemo [96|192|off] | uistyle [0|1] | lang [0|1]\n"
-           "      slate [preview|off|<8hex>] | gt0test\n"
+           "      slate [preview|off|<8hex>] | gt0test | perftrigtest\n"
            "      time | timesync | cloud time\n"
            "      tracklen [all|slot] | tracklentest\n"
            "      cloud status|register|state|upload <slot>|build <slot>|enqueue <slot>|retry|clear [all]|route [auto|wifi|4g]|pause [0|1]|mark <slot> <0-3|uploaded|pending|failed>\n"
@@ -908,6 +908,126 @@ static void cmd_gt0test(void) {
            a.g_lat_mg, a.g_long_mg, b.g_lat_mg, b.g_long_mg,
            rv2 ? 1 : 0, csv_ok ? 1 : 0, cmsg, del ? 1 : 0, before, after,
            legacy_ok ? 1 : 0, lslot, cross_norm ? 1 : 0, cross_out ? 1 : 0);
+}
+
+static bool perftrig_check(perf_trig_t *t, bool accel, float start, float th,
+                          float spd, float g, int64_t ms, bool want,
+                          const char *tag, bool *ok, int *cases)
+{
+    bool got = perf_trig_step(t, accel, start, th, spd, g, ms);
+    (*cases)++;
+    if (got != want) {
+        printf("PERFTRIGTEST fail case='%s' t=%lld spd=%.2f g=%+.2f got=%d want=%d phase=%s\n",
+               tag, (long long)ms, (double)spd, (double)g, got ? 1 : 0,
+               want ? 1 : 0, perf_trig_phase_name(t->phase));
+        *ok = false;
+    }
+    return got;
+}
+
+static void cmd_perftrigtest(void) {
+    perf_trig_t t;
+    bool ok = true;
+    int cases = 0;
+    const float th = 0.15f;
+
+    /* A: stationary with low G, fresh G rise triggers. */
+    perf_trig_reset(&t);
+    perftrig_check(&t, true, 0, th, 0, 0.05f, 0, false, "A-still0", &ok, &cases);
+    perftrig_check(&t, true, 0, th, 0, 0.05f, 100, false, "A-still100", &ok, &cases);
+    perftrig_check(&t, true, 0, th, 0, 0.05f, 200, false, "A-confirm", &ok, &cases);
+    if (t.phase != PERF_TRIG_READY) { printf("PERFTRIGTEST fail A-phase=%s\n", perf_trig_phase_name(t.phase)); ok = false; }
+    perftrig_check(&t, true, 0, th, 0, 0.20f, 216, true, "A-trigger", &ok, &cases);
+
+    /* B: moving/high G, stop with residual high G, G low then fresh rise. */
+    perf_trig_reset(&t);
+    perftrig_check(&t, true, 0, th, 15, 0.20f, 0, false, "B-moving1", &ok, &cases);
+    perftrig_check(&t, true, 0, th, 15, 0.20f, 100, false, "B-moving2", &ok, &cases);
+    perftrig_check(&t, true, 0, th, 0, 0.20f, 200, false, "B-stop-high1", &ok, &cases);
+    perftrig_check(&t, true, 0, th, 0, 0.20f, 300, false, "B-stop-high2", &ok, &cases);
+    perftrig_check(&t, true, 0, th, 0, 0.20f, 400, false, "B-stop-high3", &ok, &cases);
+    perftrig_check(&t, true, 0, th, 0, 0.20f, 500, false, "B-old-high", &ok, &cases);
+    perftrig_check(&t, true, 0, th, 0, 0.05f, 516, false, "B-baseline", &ok, &cases);
+    perftrig_check(&t, true, 0, th, 0, 0.20f, 532, true, "B-trigger", &ok, &cases);
+
+    /* C: speed leaves zero -> reset, old high G cannot trigger after re-stop. */
+    perf_trig_reset(&t);
+    perftrig_check(&t, true, 0, th, 0, 0.20f, 0, false, "C-stop-high", &ok, &cases);
+    perftrig_check(&t, true, 0, th, 0, 0.20f, 100, false, "C-stop-high2", &ok, &cases);
+    perftrig_check(&t, true, 0, th, 1, 0.20f, 150, false, "C-move1", &ok, &cases);
+    if (t.phase != PERF_TRIG_WAIT_SPEED) { printf("PERFTRIGTEST fail C-reset phase=%s\n", perf_trig_phase_name(t.phase)); ok = false; }
+    perftrig_check(&t, true, 0, th, 0, 0.20f, 166, false, "C-restop", &ok, &cases);
+    perftrig_check(&t, true, 0, th, 0, 0.20f, 300, false, "C-old-high1", &ok, &cases);
+    perftrig_check(&t, true, 0, th, 0, 0.20f, 366, false, "C-old-high2", &ok, &cases);
+    perftrig_check(&t, true, 0, th, 0, 0.20f, 400, false, "C-old-high3", &ok, &cases);
+    perftrig_check(&t, true, 0, th, 0, 0.05f, 416, false, "C-baseline", &ok, &cases);
+    perftrig_check(&t, true, 0, th, 0, 0.20f, 432, true, "C-trigger", &ok, &cases);
+
+    /* D: G high during debounce does not trigger at confirmation; speed
+     *    jitter 0.4 km/h stays still, 0.6 km/h resets. */
+    perf_trig_reset(&t);
+    perftrig_check(&t, true, 0, th, 0, 0.05f, 0, false, "D-low0", &ok, &cases);
+    perftrig_check(&t, true, 0, th, 0, 0.20f, 100, false, "D-high-debounce", &ok, &cases);
+    perftrig_check(&t, true, 0, th, 0, 0.20f, 200, false, "D-high-confirm1", &ok, &cases);
+    perftrig_check(&t, true, 0, th, 0, 0.20f, 216, false, "D-high-confirm2", &ok, &cases);
+    perftrig_check(&t, true, 0, th, 0, 0.05f, 232, false, "D-low-after", &ok, &cases);
+    perftrig_check(&t, true, 0, th, 0, 0.20f, 248, true, "D-trigger", &ok, &cases);
+
+    perf_trig_reset(&t);
+    perftrig_check(&t, true, 0, th, 0.4f, 0.05f, 0, false, "D-jit-still", &ok, &cases);
+    perftrig_check(&t, true, 0, th, 0.4f, 0.05f, 200, false, "D-jit-confirm", &ok, &cases);
+    if (t.phase != PERF_TRIG_READY) { printf("PERFTRIGTEST fail D-jit phase=%s\n", perf_trig_phase_name(t.phase)); ok = false; }
+    perftrig_check(&t, true, 0, th, 0.6f, 0.20f, 216, false, "D-jit-reset", &ok, &cases);
+    perftrig_check(&t, true, 0, th, 0, 0.20f, 232, false, "D-restop-high", &ok, &cases);
+    perftrig_check(&t, true, 0, th, 0, 0.20f, 432, false, "D-restop-old", &ok, &cases);
+    perftrig_check(&t, true, 0, th, 0, 0.05f, 448, false, "D-restop-base", &ok, &cases);
+    perftrig_check(&t, true, 0, th, 0, 0.20f, 464, true, "D-restop-trig", &ok, &cases);
+
+    /* E: 100-0 symmetric: brake G triggers only after start speed hold. */
+    perf_trig_reset(&t);
+    perftrig_check(&t, false, 100, th, 120, 0.05f, 0, false, "E-hold0", &ok, &cases);
+    perftrig_check(&t, false, 100, th, 120, 0.05f, 100, false, "E-hold100", &ok, &cases);
+    perftrig_check(&t, false, 100, th, 120, 0.05f, 200, false, "E-confirm", &ok, &cases);
+    if (t.phase != PERF_TRIG_READY) { printf("PERFTRIGTEST fail E-phase=%s\n", perf_trig_phase_name(t.phase)); ok = false; }
+    perftrig_check(&t, false, 100, th, 120, -0.20f, 216, true, "E-trigger", &ok, &cases);
+
+    /* F: below start speed never triggers; stale negative G ignored until
+     *    start speed re-held and G crosses down freshly. */
+    perf_trig_reset(&t);
+    perftrig_check(&t, false, 100, th, 80, -0.20f, 0, false, "F-slow1", &ok, &cases);
+    if (t.phase != PERF_TRIG_WAIT_SPEED) { printf("PERFTRIGTEST fail F-wait phase=%s\n", perf_trig_phase_name(t.phase)); ok = false; }
+    perftrig_check(&t, false, 100, th, 120, -0.20f, 100, false, "F-fast-high", &ok, &cases);
+    perftrig_check(&t, false, 100, th, 120, -0.20f, 300, false, "F-old-neg1", &ok, &cases);
+    perftrig_check(&t, false, 100, th, 120, -0.20f, 350, false, "F-old-neg2", &ok, &cases);
+    perftrig_check(&t, false, 100, th, 99.4f, -0.20f, 366, false, "F-drop-reset", &ok, &cases);
+    if (t.phase != PERF_TRIG_WAIT_SPEED) { printf("PERFTRIGTEST fail F-reset phase=%s\n", perf_trig_phase_name(t.phase)); ok = false; }
+    perftrig_check(&t, false, 100, th, 120, 0.05f, 400, false, "F-rehold0", &ok, &cases);
+    perftrig_check(&t, false, 100, th, 120, 0.05f, 600, false, "F-rehold-confirm", &ok, &cases);
+    perftrig_check(&t, false, 100, th, 120, -0.20f, 616, true, "F-trigger", &ok, &cases);
+
+    /* G: custom accelerating 20-100 holds the configured start speed; speed 0
+     *    or far from 20 must not trigger/reset, then hold + low->high G does. */
+    perf_trig_reset(&t);
+    perftrig_check(&t, true, 20, th, 20, 0.05f, 0, false, "G-custom-hold0", &ok, &cases);
+    perftrig_check(&t, true, 20, th, 20, 0.05f, 200, false, "G-confirm", &ok, &cases);
+    if (t.phase != PERF_TRIG_READY) { printf("PERFTRIGTEST fail G-phase=%s\n", perf_trig_phase_name(t.phase)); ok = false; }
+    perftrig_check(&t, true, 20, th, 20, 0.20f, 216, true, "G-trigger", &ok, &cases);
+
+    perf_trig_reset(&t);
+    perftrig_check(&t, true, 20, th, 0, 0.20f, 0, false, "G-zero-start", &ok, &cases);
+    if (t.phase != PERF_TRIG_WAIT_SPEED) { printf("PERFTRIGTEST fail G-zero-phase=%s\n", perf_trig_phase_name(t.phase)); ok = false; }
+    perftrig_check(&t, true, 20, th, 20, 0.20f, 16, false, "G-hold-high", &ok, &cases);
+    perftrig_check(&t, true, 20, th, 20, 0.20f, 216, false, "G-old-high1", &ok, &cases);
+    perftrig_check(&t, true, 20, th, 22, 0.20f, 232, false, "G-far-reset", &ok, &cases);
+    if (t.phase != PERF_TRIG_WAIT_SPEED) { printf("PERFTRIGTEST fail G-far-phase=%s\n", perf_trig_phase_name(t.phase)); ok = false; }
+    perftrig_check(&t, true, 20, th, 20, 0.05f, 248, false, "G-rehold0", &ok, &cases);
+    perftrig_check(&t, true, 20, th, 20, 0.05f, 448, false, "G-rehold-confirm", &ok, &cases);
+    perftrig_check(&t, true, 20, th, 20, 0.20f, 464, true, "G-rehold-trig", &ok, &cases);
+
+    printf("PERFTRIGTEST ok=%d cases=%d zero_kmh=%.1f accel_tol_kmh=%.1f decel_tol_kmh=%.1f debounce_ms=%d\n",
+           ok ? 1 : 0, cases, (double)PERF_ZERO_KMH,
+           (double)PERF_ACCEL_START_TOL_KMH, (double)PERF_DECEL_START_TOL_KMH,
+           PERF_STILL_DEBOUNCE_MS);
 }
 
 static void cmd_time(void) {
@@ -2107,6 +2227,10 @@ static void dispatch(char *cmd) {
     }
     if (!strcmp(cmd, "gt0test")) {
         cmd_gt0test();
+        return;
+    }
+    if (!strcmp(cmd, "perftrigtest")) {
+        cmd_perftrigtest();
         return;
     }
     if (!strcmp(cmd, "time")) {

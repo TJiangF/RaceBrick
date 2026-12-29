@@ -1,5 +1,6 @@
 #include "perf.h"
 #include <string.h>
+#include <math.h>
 
 static perf_frame_t s_last;
 static int     s_frames;
@@ -66,4 +67,82 @@ void perf_accumulate(int64_t now_us, int render_us, int flush_us, int bytes)
     s_sum_render_us += render_us;
     s_sum_flush_us += flush_us;
     s_sum_bytes += bytes;
+}
+
+void perf_trig_reset(perf_trig_t *t)
+{
+    if (!t) return;
+    t->phase = PERF_TRIG_WAIT_SPEED;
+    t->still_since_ms = 0;
+}
+
+bool perf_trig_start_ok(bool accel, float start_kmh, float speed_kmh)
+{
+    /* 0-100 (and custom ranges starting at 0) require a true standstill.
+     * Custom accelerating ranges with start>0 must hold the configured start
+     * speed (small tolerance); braking ranges must be at/above the start. */
+    if (accel) {
+        if (start_kmh <= 0.0f) return speed_kmh <= PERF_ZERO_KMH;
+        return fabsf(speed_kmh - start_kmh) <= PERF_ACCEL_START_TOL_KMH;
+    }
+    return speed_kmh >= start_kmh - PERF_DECEL_START_TOL_KMH;
+}
+
+static bool perf_trig_low(bool accel, float th, float gfwd)
+{
+    /* Baseline G below the trigger threshold in the trigger direction.
+     * Forward acceleration is positive (app_imu_axes/IMU_GM_LONG_SIGN):
+     * accelerating triggers on +th, braking on -th. */
+    return accel ? (gfwd < th) : (gfwd > -th);
+}
+
+static bool perf_trig_high(bool accel, float th, float gfwd)
+{
+    if (!isfinite(gfwd)) return false;
+    return accel ? (gfwd >= th) : (gfwd <= -th);
+}
+
+bool perf_trig_step(perf_trig_t *t, bool accel, float start_kmh, float th,
+                    float speed_kmh, float gfwd, int64_t now_ms)
+{
+    if (!t) return false;
+    if (!perf_trig_start_ok(accel, start_kmh, speed_kmh)) {
+        perf_trig_reset(t);
+        return false;
+    }
+    if (t->phase == PERF_TRIG_WAIT_SPEED) {
+        t->phase = PERF_TRIG_STILL;
+        t->still_since_ms = now_ms;
+    }
+    if (t->phase == PERF_TRIG_STILL) {
+        /* Do not trigger during debounce, and never trigger on a high G that
+         * was already present when the vehicle stopped. Once the start speed
+         * has been held long enough, require a fresh low sample to establish
+         * the baseline before arming the crossing detector. */
+        if (now_ms - t->still_since_ms >= PERF_STILL_DEBOUNCE_MS &&
+            perf_trig_low(accel, th, gfwd)) {
+            t->phase = PERF_TRIG_READY;
+        }
+        return false;
+    }
+    /* READY: the previous accepted sample was below threshold. */
+    bool low = perf_trig_low(accel, th, gfwd);
+    bool high = perf_trig_high(accel, th, gfwd);
+    if (!low && high) {
+        perf_trig_reset(t);
+        return true;
+    }
+    /* High samples without a fresh crossing (e.g. still high after entering
+     * READY cannot happen) or NaN keep waiting for a low baseline. */
+    if (!low) t->phase = PERF_TRIG_STILL;
+    return false;
+}
+
+const char *perf_trig_phase_name(int phase)
+{
+    switch (phase) {
+    case PERF_TRIG_STILL: return "STILL";
+    case PERF_TRIG_READY: return "READY";
+    default: return "WAIT";
+    }
 }
