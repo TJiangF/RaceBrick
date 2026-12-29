@@ -114,6 +114,7 @@ static void cmd_help(void) {
            "      racebigsave <laps> <samples_per_lap>\n"
            "      time | timesync | cloud time\n"
            "      tracklen [all|slot] | tracklentest\n"
+           "      trackdetail <slot> [0|1] | tdir <0|1> | trackdetail restore\n"
            "      cloud status|register|state|upload <slot>|build <slot>|enqueue <slot>|retry|clear [all]|route [auto|wifi|4g]|pause [0|1]|mark <slot> <0-3|uploaded|pending|failed>\n"
            "      powersave [0|1] | wifi status | 4g status | sys | heapcheck\n");
 }
@@ -810,6 +811,53 @@ static void cmd_tracklentest(void) {
     if (e4 >= 1.0f) ok = false;   /* mixed trace intentionally perturbed */
     printf("TRACKLENTEST ok=%d\n", ok ? 1 : 0);
     free(a); free(b); free(mix);
+}
+
+static track_t *dbg_find_track_slot(int slot) {
+    for (int i = 0; i < g.ntracks; i++)
+        if (g.tracks[i].store_slot == slot) return &g.tracks[i];
+    return NULL;
+}
+
+static track_t *s_td_saved_track;
+static bool s_td_saved_valid;
+static int s_td_mod_slot = -1;
+static int s_td_mod_old_rev;
+
+static void cmd_trackdetail_sel(int slot, int rev_mode) {
+    track_t *t = dbg_find_track_slot(slot);
+    if (!t) { printf("TRACKDETAIL slot=%d not found\n", slot); return; }
+    if (rev_mode >= 0) {
+        if (s_td_mod_slot >= 0) {
+            track_t *prev = dbg_find_track_slot(s_td_mod_slot);
+            if (prev) prev->reverse = s_td_mod_old_rev;
+        }
+        s_td_mod_slot = slot;
+        s_td_mod_old_rev = t->reverse;
+        t->reverse = rev_mode ? 1 : 0;
+    }
+    if (!s_td_saved_valid) {
+        s_td_saved_track = g.engine.track;
+        s_td_saved_valid = true;
+    }
+    g.engine.track = t;
+    app_go(SC_TRACK_DETAIL, 1);
+    printf("TRACKDETAIL slot=%d name='%s' reverse=%d (RAM only)\n",
+           slot, t->name, t->reverse ? 1 : 0);
+}
+
+static void cmd_trackdetail_restore(void) {
+    if (s_td_mod_slot >= 0) {
+        track_t *prev = dbg_find_track_slot(s_td_mod_slot);
+        if (prev) prev->reverse = s_td_mod_old_rev;
+        s_td_mod_slot = -1;
+    }
+    if (s_td_saved_valid) {
+        g.engine.track = s_td_saved_track;
+        s_td_saved_valid = false;
+    }
+    app_go(SC_HOME, 1);
+    printf("TRACKDETAIL restore\n");
 }
 
 static void cmd_gt0test(void) {
@@ -2530,6 +2578,25 @@ static void dispatch(char *cmd) {
             screens_dbg_slate(1, a);
             printf("SLATE code=%s\n", a);
         }
+        return;
+    }
+    if (!strcmp(cmd, "trackdetail")) {
+        char *a = strtok(NULL, " \t");
+        if (a && !strcmp(a, "restore")) {
+            cmd_trackdetail_restore();
+            return;
+        }
+        int slot = a ? atoi(a) : -1;
+        char *b = strtok(NULL, " \t");
+        cmd_trackdetail_sel(slot, b ? atoi(b) : -1);
+        return;
+    }
+    if (!strcmp(cmd, "tdir")) {
+        char *a = strtok(NULL, " \t");
+        if (!g.engine.track) { printf("TDIR no engine track\n"); return; }
+        if (a) g.engine.track->reverse = atoi(a) ? 1 : 0;  /* RAM only */
+        printf("TDIR reverse=%d name='%s' (RAM only)\n",
+               g.engine.track->reverse ? 1 : 0, g.engine.track->name);
         return;
     }
     if (!strcmp(cmd, "tracklen")) {

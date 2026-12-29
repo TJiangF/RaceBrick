@@ -83,6 +83,7 @@ static bool  s_start_edit;
 static bool  s_track_edit_from_menu;
 static bool  s_color_edit;
 static int   s_color_old_black = 50, s_color_old_near = 40;
+static void fit_text_width(char *out, int cap, const char *src, int max_w, int scale);
 static bool  s_sound_edit;
 static int   s_sound_old;
 static bool    s_race_save_ui_active;
@@ -2700,8 +2701,6 @@ static void render_track_detail(void) {
         gfx_text(6, 4, nm, PAL.cyan, 1);
     }
     gfx_text(rx, 22, "BEST", PAL.dim, 0);
-    gfx_text(rx + 38, 22, "CW", PAL.green, 0);
-    gfx_text_right(CW - 8, 22, "CCW", PAL.orange, 0);
     float best[VEH_COUNT][2];
     for (int v = 0; v < VEH_COUNT; v++) { best[v][0] = -1; best[v][1] = -1; }
     for (int i = 0; i < g.nlog; i++) {
@@ -2709,27 +2708,110 @@ static void render_track_detail(void) {
         if (strcmp(r->trackName, t->name) != 0) continue;
         int v = vehicle_of(r->vehicle);
         if (v < 0 || v >= VEH_COUNT) continue;
-        bool rev = (r->vehicle & VEH_REVERSE_FLAG) ? true : (t->reverse != 0);
+        /* Direction belongs to the historical log itself: legacy/CW logs have
+         * no reverse flag and must never fall back to the track's current
+         * direction. */
+        bool rev = vehicle_reverse(r->vehicle);
         for (int k = 0; k < r->lapCount && r->lapTime; k++) {
             if (r->lapTime[k] <= 0) continue;
             if (best[v][rev ? 1 : 0] < 0 || r->lapTime[k] < best[v][rev ? 1 : 0])
                 best[v][rev ? 1 : 0] = r->lapTime[k];
         }
     }
-    const int vstep = (CH - 38 - 76) / VEH_COUNT;
+    typedef struct { uint8_t v; uint8_t rev; float t; } best_row_t;
+    best_row_t rows[VEH_COUNT * 2];
+    int nrows = 0;
     for (int v = 0; v < VEH_COUNT; v++) {
-        int y = 38 + v * vstep;
-        gfx_fill(rx, y, 30, 19, vehicle_dark(v));
-        gfx_rect(rx, y, 30, 19, VEH_COLORS[v]);
-        gfx_text_center(rx + 15, y + 4, v == 0 ? "200" : VEH_NAMES[v], VEH_COLORS[v], 0);
-        if (best[v][0] > 0) {
-            u_fmt_time(b, sizeof b, best[v][0]);
-            gfx_text(rx + 38, y + 4, b, PAL.green, 0);
-        } else gfx_text(rx + 38, y + 4, "--", PAL.dim, 0);
-        if (best[v][1] > 0) {
-            u_fmt_time(b, sizeof b, best[v][1]);
-            gfx_text_right(CW - 8, y + 4, b, PAL.orange, 0);
-        } else gfx_text_right(CW - 8, y + 4, "--", PAL.dim, 0);
+        for (int d = 0; d < 2; d++) {
+            if (best[v][d] > 0) {
+                rows[nrows].v = (uint8_t)v;
+                rows[nrows].rev = (uint8_t)d;
+                rows[nrows].t = best[v][d];
+                nrows++;
+            }
+        }
+    }
+    const int list_top = 36;
+    const int list_bottom = CH - 76;
+    const int list_w = CW - rx - 8;
+    if (nrows == 0) {
+        gfx_text_center(rx + list_w / 2, list_top + 18, "NO BEST LAP", PAL.dim, 0);
+    } else {
+        int avail = list_bottom - list_top;
+        int row_h = (nrows <= 4) ? 28 : (avail / nrows);
+        if (row_h < 8) row_h = 8;
+        int box_h = (row_h >= 24) ? row_h - 4 : (row_h >= 16 ? row_h - 2 : row_h - 1);
+        int old_f1 = gfx_font_is_f1();
+        int th = old_f1 ? (UI_W > 320 ? 13 : 9) : 7;
+        bool switched_font = false;
+        if (old_f1 && box_h < th + 2) {
+            gfx_set_font(0);   /* compact fallback for 10-12 rows */
+            switched_font = true;
+            th = 7;
+        }
+        const int pad_x = 3;
+        const int dir_gap = 5;
+        const int min_gap = 8;
+        const int time_r = rx + list_w - pad_x;
+        const char *labels[VEH_COUNT * 2];
+        int max_lbl_w = 0;
+        int max_time_w = 0;
+        for (int i = 0; i < nrows; i++) {
+            labels[i] = VEH_NAMES[rows[i].v];
+            int lw = gfx_text_w(labels[i], 0);
+            if (lw > max_lbl_w) max_lbl_w = lw;
+            u_fmt_time(b, sizeof b, rows[i].t);
+            int tw = gfx_text_w(b, 0);
+            if (tw > max_time_w) max_time_w = tw;
+        }
+        int max_dir_w = gfx_text_w("cw", 0);
+        int ccw_w = gfx_text_w("ccw", 0);
+        if (ccw_w > max_dir_w) max_dir_w = ccw_w;
+        int fixed = dir_gap + max_dir_w + min_gap + max_time_w;
+        int avail_badge = list_w - 2 * pad_x - fixed;
+        int badge_w = max_lbl_w + 8;
+        if (badge_w > avail_badge) {
+            /* 480/F1 + Chinese pixel mode: shorten 200CC to 200 first */
+            for (int i = 0; i < nrows; i++)
+                if (rows[i].v == 0) labels[i] = "200";
+            max_lbl_w = 0;
+            for (int i = 0; i < nrows; i++) {
+                int lw = gfx_text_w(labels[i], 0);
+                if (lw > max_lbl_w) max_lbl_w = lw;
+            }
+            badge_w = max_lbl_w + 8;
+        }
+        if (badge_w > avail_badge) badge_w = avail_badge;
+        if (badge_w < 16) badge_w = 16;
+        int dir_x = rx + pad_x + badge_w + dir_gap;
+        for (int i = 0; i < nrows; i++) {
+            int y = list_top + i * row_h;
+            uint8_t v = rows[i].v;
+            bool rev = rows[i].rev != 0;
+            uint16_t vc = vehicle_color((int)v);
+            uint16_t dc = rev ? PAL.orange : PAL.green;
+            if (box_h >= 14) {
+                gfx_pxbox(rx, y, list_w, box_h, PAL.line, 1, PAL.surface);
+            } else {
+                gfx_fill(rx, y, list_w, box_h, PAL.surface);
+                gfx_hline(rx, y + box_h - 1, list_w, PAL.line2);
+            }
+            int badge_x = rx + pad_x;
+            int badge_h = box_h >= 14 ? box_h - 4 : box_h - 2;
+            int badge_y = y + (box_h - badge_h) / 2;
+            gfx_fill(badge_x, badge_y, badge_w, badge_h, vehicle_dark((int)v));
+            if (badge_h >= 12) gfx_rect(badge_x, badge_y, badge_w, badge_h, vc);
+            int ty = y + (box_h - th) / 2;
+            char lbl[16];
+            fit_text_width(lbl, sizeof lbl, labels[i], badge_w - 6, 0);
+            gfx_text_center(badge_x + badge_w / 2, ty, lbl, vc, 0);
+            /* lowercase bypasses the CW/CCW i18n dictionary so the compact
+             * direction tag stays CW/CCW (not wide Chinese words) in list rows */
+            gfx_text(dir_x, ty, rev ? "ccw" : "cw", dc, 0);
+            u_fmt_time(b, sizeof b, rows[i].t);
+            gfx_text_right(time_r, ty, b, PAL.white, 0);
+        }
+        if (switched_font) gfx_set_font(old_f1);
     }
     float start_pct = 0.0f;
     if (t->geo && t->nscale > 1e-9f) {
