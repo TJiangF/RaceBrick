@@ -2,7 +2,7 @@
 
 - task-id: 2026-12-29-perf-trigger-fix
 - 允许修改范围: `/Users/tf/Documents/PlatformIO/Projects/RaceBrick/firmware/`（仅此目录）
-- 状态: partial（代码/增量编译/主机自检完成；PERFTRIGTEST ok=1 cases=56；0-100 严格零速≤0.5+200ms去抖+低G基线+新鲜上升沿；custom 加速 start>0 ±1km/h；brake 对称；G 符号审计正前负刹；移除阻塞循环；USB 设备当前离线，待烧录真机 perftrigtest/回归）
+- 状态: done（代码已提交 fbd7f9b；增量编译/烧录 -st7796-dbg 成功；真机 PERFTRIGTEST ok=1 cases=56 zero_kmh=0.5 accel_tol_kmh=1.0 decel_tol_kmh=0.5 debounce_ms=200；0-100 严格零速≤0.5+200ms去抖+低G基线+新鲜上升沿；custom 加速 start>0 ±1km/h；brake 对称；G 符号审计正前负刹；perfake/slate/music verify/storinfo/heapcheck/tracklen/tracklentest 回归通过；设备最终 HOME/IMU 已校准、WiFi+4G 在线；无 GPS fix 未真机 arm 文案验证）
 - 基线: main `6fae550`；设备 `-st7796-dbg`，USB `/dev/cu.usbmodem1101`（在线则烧录；WiFi 可能 not-connected、4G ONLINE）；保留 NVS/现有数据（SPEAKER/vol100/LED20/brightness50/浅色/F1/EN/cloud admin/11 tracks/16 race/22 logs）。
 
 ## 用户反馈/期望逻辑
