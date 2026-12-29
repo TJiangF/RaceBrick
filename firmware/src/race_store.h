@@ -134,6 +134,23 @@ void race_store_sample_g(double lat, double lon, float speed_kmh, int lap, bool 
 void race_store_mark_t0(uint64_t fix_us);
 void race_store_end(const engine_t *e);
 void race_store_end_newtrack(int lap_count, const float *lap_times, float duration_s);
+/* Incremental save job (main-loop driven for progress UI / no long block).
+ * race_store_end_begin: 1 = job running, 0 = no active session, -1 = failed
+ * immediately (staging/pending semantics preserved, active session cleared). */
+int  race_store_end_begin(const engine_t *e);
+bool race_store_save_step(void);     /* true while still running */
+bool race_store_save_in_progress(void);
+typedef struct {
+    bool     active;
+    bool     has_result;
+    bool     ok;
+    uint32_t percent;
+    uint32_t samples;
+    uint32_t bytes_done;
+    uint32_t bytes_total;
+    uint8_t  phase;
+} race_save_info_t;
+bool race_store_save_get_info(race_save_info_t *out);
 bool race_store_active(void);
 int  race_store_current_slot(void);
 /* Stable UUID of the currently active (in-progress) session. Returns false

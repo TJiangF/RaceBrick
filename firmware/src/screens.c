@@ -85,6 +85,11 @@ static bool  s_color_edit;
 static int   s_color_old_black = 50, s_color_old_near = 40;
 static bool  s_sound_edit;
 static int   s_sound_old;
+static bool    s_race_save_ui_active;
+static bool    s_race_save_ui_prompt;
+static int64_t s_race_save_ui_t0_us;
+static int     s_race_save_ui_logged_pct = -1;
+static void screens_race_save_tick(void);
 static float s_edit_old_f, s_edit_old_width, s_edit_old_offset;
 static bool  s_edit_old_reverse;
 
@@ -4154,9 +4159,30 @@ static void render_color_tune(void) {
                         : "ROTATE SELECT - PUSH EDIT - BACK", HINT_Y);
 }
 
+/* Full-screen Race Log save progress (inputs ignored by app_dispatch). */
+static void render_race_saving(void) {
+    race_save_info_t info;
+    race_store_save_get_info(&info);
+    uint32_t pct = info.percent > 100 ? 100 : info.percent;
+    char b[48];
+    gfx_fill(0, 0, CW, CH, PAL.stage);
+    gfx_text_center(CW / 2, 44, "SAVING RACE LOG", PAL.cyan, 2);
+    const int bx = 36, by = 96, bw = CW - 72, bh = 22;
+    gfx_pxbox(bx, by, bw, bh, PAL.line, 1, PAL.surface);
+    int iw = bw - 6;
+    int fw = (int)((uint32_t)iw * pct / 100u);
+    if (fw > 0) gfx_fill(bx + 3, by + 3, fw, bh - 6, PAL.cyan);
+    snprintf(b, sizeof b, "%u%%", (unsigned)pct);
+    gfx_text_center(CW / 2, by + bh + 8, b, PAL.white, 3);
+    snprintf(b, sizeof b, "%u SAMPLES", (unsigned)info.samples);
+    gfx_text_center(CW / 2, 174, b, PAL.text, 1);
+    gfx_text_center(CW / 2, 200, "DO NOT POWER OFF", PAL.dim, 1);
+}
+
 /* ================= dispatch ================= */
 void screens_render(void) {
     if (screens_slate_active()) { render_clap_slate(); return; }
+    if (s_race_save_ui_active) { render_race_saving(); return; }
     switch (g.cur) {
     case SC_HOME: render_home(); break;
     case SC_RACE_MENU: render_race_menu(); break;
@@ -4404,6 +4430,7 @@ void screens_enter(scid_t id) {
 /* ================= update ================= */
 void screens_update(float dt) {
     engine_t *e = &g.engine;
+    if (s_race_save_ui_active) { screens_race_save_tick(); return; }
     if (g.cur == SC_SPORTS_MENU || g.cur == SC_ROWING_MENU || g.cur == SC_ROWING_TRAIN ||
         g.cur == SC_ROWING_RECORDS || g.cur == SC_ROWING_RECORD_DETAIL) {
         row_ui_update(dt);
@@ -4833,6 +4860,66 @@ static void start_upload_prompt_after_save(bool nav_confirm) {
     } else {
         saved_prompt_finish(false);
     }
+}
+
+bool screens_save_busy(void) { return s_race_save_ui_active; }
+
+static void screens_race_save_tick(void) {
+    if (!s_race_save_ui_active) return;
+    bool more = race_store_save_step();
+    race_save_info_t info;
+    race_store_save_get_info(&info);
+    int pct = (int)info.percent;
+    if (pct > 100) pct = 100;
+    if (pct / 25 != s_race_save_ui_logged_pct / 25) {
+        s_race_save_ui_logged_pct = pct;
+        ESP_LOGI("racesave", "RACEBIGSAVE progress=%d%% bytes=%u/%u",
+                 pct, (unsigned)info.bytes_done, (unsigned)info.bytes_total);
+    }
+    if (more) {
+        /* Explicitly yield after every save step so IDLE/WDT is fed even if
+         * the progress percentage/LCD flush happens not to change this tick. */
+        vTaskDelay(1);
+        return;
+    }
+    bool ok = info.ok;
+    int64_t elapsed_ms = (esp_timer_get_time() - s_race_save_ui_t0_us) / 1000;
+    s_race_save_ui_active = false;
+    s_race_save_ui_logged_pct = -1;
+    g.engine.logged = true;
+    app_reload_logs();
+    if (ok) {
+        ESP_LOGI("racesave", "RACEBIGSAVE done ok=1 elapsed_ms=%lld samples=%u",
+                 (long long)elapsed_ms, (unsigned)info.samples);
+        if (s_race_save_ui_prompt) start_upload_prompt_after_save(true);
+    } else {
+        ESP_LOGW("racesave", "RACEBIGSAVE done ok=0 elapsed_ms=%lld", (long long)elapsed_ms);
+        app_toast("SAVE FAILED");
+    }
+}
+
+int screens_race_save_begin(int mode) {
+    (void)mode;
+    if (s_race_save_ui_active) return 1;
+    if (!g.engine_valid || g.engine.logged) return 0;
+    int vcode = (g.sessionVehicle & 0x0F) |
+                ((g.engine.track && g.engine.track->reverse) ? VEH_REVERSE_FLAG : 0);
+    race_store_set_active_vehicle(vcode);
+    int r = race_store_end_begin(&g.engine);
+    if (r == 1) {
+        s_race_save_ui_active = true;
+        s_race_save_ui_prompt = true;
+        s_race_save_ui_t0_us = esp_timer_get_time();
+        s_race_save_ui_logged_pct = -1;
+        return 1;
+    }
+    if (r < 0) {
+        g.engine.logged = true;
+        app_reload_logs();
+        app_toast("SAVE FAILED");
+        return -1;
+    }
+    return 0;
 }
 
 static void cb_history_upload_yes(void) {
@@ -5756,8 +5843,13 @@ void screens_handle(const event_t *ev) {
             if (s_vehicle_after == VEH_AFTER_NAMING) app_go(SC_TRACK_NAMING, 1);
             else if (s_vehicle_after == VEH_AFTER_RACE) app_go(g.raceTarget, 1);
             else if (s_vehicle_after == VEH_AFTER_SAVE_LOG) {
-                app_record_race(s_save_race_mode);
-                start_upload_prompt_after_save(true);
+                int r = screens_race_save_begin(s_save_race_mode);
+                if (r == 0) {
+                    app_record_race(s_save_race_mode);
+                    start_upload_prompt_after_save(true);
+                } else if (r < 0) {
+                    app_go(SC_RACE_MENU, 1);
+                }
             }
             else { rec_make_log(); start_upload_prompt_after_save(false); }
         } else if (ev->button == BTN_BACK) app_back();

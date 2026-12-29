@@ -110,6 +110,8 @@ static void cmd_help(void) {
            "      music play|stop|status|verify | music upload <bytes> <crc32>\n"
            "      outmode [headphone|speaker] | ledbright [0..100] | arttest | artdemo [96|192|off] | uistyle [0|1] | lang [0|1]\n"
            "      slate [preview|off|<8hex>] | gt0test | perftrigtest | perfui <0|1|2|3>\n"
+           "      racebigtest <laps> <samples_per_lap> [delete] | racebigtest del <slot>\n"
+           "      racebigsave <laps> <samples_per_lap>\n"
            "      time | timesync | cloud time\n"
            "      tracklen [all|slot] | tracklentest\n"
            "      cloud status|register|state|upload <slot>|build <slot>|enqueue <slot>|retry|clear [all]|route [auto|wifi|4g]|pause [0|1]|mark <slot> <0-3|uploaded|pending|failed>\n"
@@ -1028,6 +1030,237 @@ static void cmd_perftrigtest(void) {
            ok ? 1 : 0, cases, (double)PERF_ZERO_KMH,
            (double)PERF_ACCEL_START_TOL_KMH, (double)PERF_DECEL_START_TOL_KMH,
            PERF_STILL_DEBOUNCE_MS);
+}
+
+static float *s_bigsave_lt = NULL;
+static int *s_bigsave_li = NULL;
+static float *s_bigsave_old_lt;
+static int *s_bigsave_old_li;
+static int s_bigsave_old_n, s_bigsave_old_cap;
+static bool s_bigsave_old_valid, s_bigsave_old_logged;
+static float s_bigsave_old_time;
+
+static void racebigsave_restore_engine(void) {
+    if (!s_bigsave_lt && !s_bigsave_li) return;
+    free(s_bigsave_lt);
+    free(s_bigsave_li);
+    s_bigsave_lt = NULL;
+    s_bigsave_li = NULL;
+    g.engine.lapLogTime = s_bigsave_old_lt;
+    g.engine.lapLogIndex = s_bigsave_old_li;
+    g.engine.lapLogN = s_bigsave_old_n;
+    g.engine.lapLogCap = s_bigsave_old_cap;
+    g.engine.time = s_bigsave_old_time;
+    g.engine.logged = s_bigsave_old_logged;
+    g.engine_valid = s_bigsave_old_valid;
+}
+
+static void cmd_racebigsave(int laps, int spl) {
+    if (race_store_active() || screens_save_busy()) {
+        printf("RACEBIGSAVE busy active/saving\n");
+        return;
+    }
+    if (laps < 1) laps = 1;
+    if (laps > 500) laps = 500;
+    if (spl < 1) spl = 1;
+    if (spl > 2000) spl = 2000;
+    long long total = (long long)laps * (long long)spl;
+    if (total > 300000) { printf("RACEBIGSAVE too many samples\n"); return; }
+    uint32_t expect_bytes = (uint32_t)(total * RACE_SAMPLE_V4_SIZE);
+    if (race_store_free_bytes() < expect_bytes + 2u * 1024u * 1024u) {
+        printf("RACEBIGSAVE not enough free (%u KB)\n",
+               (unsigned)(race_store_free_bytes() / 1024u));
+        return;
+    }
+    racebigsave_restore_engine();
+    if (!race_store_begin(0, "TESTBIG", 1, NULL, NULL, 0)) {
+        printf("RACEBIGSAVE begin failed\n");
+        return;
+    }
+    int slot = race_store_current_slot();
+    int64_t t0 = esp_timer_get_time();
+    uint64_t t_us = 3600000000ULL;
+    uint32_t seq = 1;
+    for (int i = 0; i < (int)total; i++) {
+        if (i > 0) t_us += 60000ULL;
+        int lap = i / spl + 1;
+        float ph = (float)i * 0.01f;
+        double lat = 31.2000 + (double)(i % 997) * 0.00001;
+        double lon = 121.4000 + (double)(i % 991) * 0.00001;
+        float spd = 30.0f + 20.0f * sinf(ph);
+        int16_t glat = (int16_t)(600.0f * sinf(ph * 0.7f));
+        int16_t glon = (int16_t)(1000.0f * sinf(ph * 0.5f));
+        race_store_sample_g(lat, lon, spd, lap, true, seq++, t_us,
+                            1.5f, 12, 2, glat, glon);
+        if ((i & 63) == 63) vTaskDelay(1);
+    }
+    int64_t gen_ms = (esp_timer_get_time() - t0) / 1000;
+    float *lt = (float *)heap_caps_calloc((size_t)laps, sizeof(float),
+                                          MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    int *li = (int *)heap_caps_calloc((size_t)laps, sizeof(int),
+                                      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!lt || !li) {
+        free(lt); free(li);
+        race_store_abort();
+        printf("RACEBIGSAVE oom engine lap arrays\n");
+        return;
+    }
+    float lap_s = (float)spl * 0.060f;
+    for (int i = 0; i < laps; i++) { lt[i] = lap_s; li[i] = i; }
+    s_bigsave_old_lt = g.engine.lapLogTime;
+    s_bigsave_old_li = g.engine.lapLogIndex;
+    s_bigsave_old_n = g.engine.lapLogN;
+    s_bigsave_old_cap = g.engine.lapLogCap;
+    s_bigsave_old_time = g.engine.time;
+    s_bigsave_old_logged = g.engine.logged;
+    s_bigsave_old_valid = g.engine_valid;
+    s_bigsave_lt = lt;
+    s_bigsave_li = li;
+    g.engine.lapLogTime = lt;
+    g.engine.lapLogIndex = li;
+    g.engine.lapLogN = laps;
+    g.engine.lapLogCap = laps;
+    g.engine.time = (float)total * 0.060f;
+    g.engine.logged = false;
+    g.engine_valid = true;
+    int r = screens_race_save_begin(1);
+    if (r != 1) {
+        printf("RACEBIGSAVE start failed r=%d slot=%d gen_ms=%lld\n",
+               r, slot, (long long)gen_ms);
+        if (race_store_active()) race_store_abort();
+        racebigsave_restore_engine();
+        return;
+    }
+    printf("RACEBIGSAVE start laps=%d spl=%d samples=%d bytes=%u slot=%d gen_ms=%lld async=1\n",
+           laps, spl, (int)total, (unsigned)expect_bytes, slot, (long long)gen_ms);
+}
+
+static bool racebig_is_test_slot(int slot, race_hdr_t *out) {
+    race_hdr_t h;
+    if (slot < 0 || !race_store_info(slot, &h)) return false;
+    if (strcmp(h.track_name, "TESTBIG") != 0) return false;
+    if (out) *out = h;
+    return true;
+}
+
+static void racebig_print_stage(const char *tag, int slot, int64_t extra_ms) {
+    uint8_t pool = 0;
+    uint16_t st = 0;
+    uint32_t stbytes = 0;
+    staging_state(&pool, &st, &stbytes);
+    printf("RACEBIGTEST %s slot=%d race=%d logs=%d pending=%d used_kb=%u free_kb=%u "
+           "stg_state=%u stg_bytes=%u ms=%lld\n",
+           tag, slot, race_store_count(), g.nlog,
+           race_store_has_pending() ? 1 : 0,
+           (unsigned)(race_store_used_bytes() / 1024u),
+           (unsigned)(race_store_free_bytes() / 1024u),
+           (unsigned)st, (unsigned)stbytes, (long long)extra_ms);
+}
+
+static void cmd_racebig_del(int slot) {
+    race_hdr_t h;
+    bool is_test = racebig_is_test_slot(slot, &h);
+    bool ok = is_test && race_store_delete(slot);
+    if (ok) app_reload_logs();
+    if (ok) racebigsave_restore_engine();
+    printf("RACEBIGTEST del slot=%d test=%d ok=%d race=%d logs=%d used_kb=%u free_kb=%u pending=%d\n",
+           slot, is_test ? 1 : 0, ok ? 1 : 0, race_store_count(), g.nlog,
+           (unsigned)(race_store_used_bytes() / 1024u),
+           (unsigned)(race_store_free_bytes() / 1024u),
+           race_store_has_pending() ? 1 : 0);
+}
+
+static void cmd_racebigtest(int laps, int spl, bool del) {
+    if (race_store_active()) { printf("RACEBIGTEST busy active\n"); return; }
+    if (laps < 1) laps = 1;
+    if (laps > 500) laps = 500;
+    if (spl < 1) spl = 1;
+    if (spl > 2000) spl = 2000;
+    long long total = (long long)laps * (long long)spl;
+    if (total > 300000) {
+        printf("RACEBIGTEST too many samples=%lld (max 300000)\n", total);
+        return;
+    }
+    uint32_t expect_bytes = (uint32_t)(total * RACE_SAMPLE_V4_SIZE);
+    if (race_store_free_bytes() < expect_bytes + 2u * 1024u * 1024u) {
+        printf("RACEBIGTEST not enough free (%u KB free, need %u KB)\n",
+               (unsigned)(race_store_free_bytes() / 1024u),
+               (unsigned)((expect_bytes + 2u * 1024u * 1024u) / 1024u));
+        return;
+    }
+    int before_race = race_store_count();
+    int before_logs = g.nlog;
+    if (!race_store_begin(0, "TESTBIG", 1, NULL, NULL, 0)) {
+        printf("RACEBIGTEST begin failed\n");
+        return;
+    }
+    int slot = race_store_current_slot();
+    float *times = (float *)calloc((size_t)laps, sizeof(float));
+    if (!times) {
+        race_store_abort();
+        printf("RACEBIGTEST oom times\n");
+        return;
+    }
+    int64_t t0 = esp_timer_get_time();
+    uint64_t t_us = 3600000000ULL;
+    uint32_t seq = 1;
+    const float lap_s = (float)spl * 0.060f;
+    for (int l = 1; l <= laps; l++) times[l - 1] = lap_s;
+    for (int i = 0; i < (int)total; i++) {
+        if (i > 0) t_us += 60000ULL;
+        int lap = i / spl + 1;
+        float ph = (float)i * 0.01f;
+        double lat = 31.2000 + (double)(i % 997) * 0.00001;
+        double lon = 121.4000 + (double)(i % 991) * 0.00001;
+        float spd = 30.0f + 20.0f * sinf(ph);
+        int16_t glat = (int16_t)(600.0f * sinf(ph * 0.7f));
+        int16_t glon = (int16_t)(1000.0f * sinf(ph * 0.5f));
+        race_store_sample_g(lat, lon, spd, lap, true, seq++, t_us,
+                            1.5f, 12, 2, glat, glon);
+        if ((i & 63) == 63) vTaskDelay(1);
+    }
+    int64_t gen_ms = (esp_timer_get_time() - t0) / 1000;
+    printf("RACEBIGTEST gen laps=%d spl=%d samples=%d bytes=%u gen_ms=%lld "
+           "slot=%d before_race=%d before_logs=%d\n",
+           laps, spl, (int)total, (unsigned)expect_bytes, (long long)gen_ms,
+           slot, before_race, before_logs);
+    racebig_print_stage("gen_state", slot, gen_ms);
+
+    int64_t t1 = esp_timer_get_time();
+    race_store_end_newtrack(laps, times, (float)total * 0.060f);
+    int64_t end_ms = (esp_timer_get_time() - t1) / 1000;
+    free(times);
+    race_hdr_t h;
+    memset(&h, 0, sizeof(h));
+    bool info = race_store_info(slot, &h);
+    printf("RACEBIGTEST end_ms=%lld info=%d hdr_samples=%u hdr_span=%u hdr_laps=%u "
+           "sample_size=%u pending=%d race=%d\n",
+           (long long)end_ms, info ? 1 : 0, (unsigned)h.sample_count,
+           (unsigned)h.record_span, (unsigned)h.lap_count,
+           (unsigned)h.sample_size, race_store_has_pending() ? 1 : 0,
+           race_store_count());
+    racebig_print_stage("end_state", slot, end_ms);
+
+    int64_t t2 = esp_timer_get_time();
+    app_reload_logs();
+    int64_t reload_ms = (esp_timer_get_time() - t2) / 1000;
+    printf("RACEBIGTEST reload_ms=%lld race=%d logs=%d pending=%d\n",
+           (long long)reload_ms, race_store_count(), g.nlog,
+           race_store_has_pending() ? 1 : 0);
+
+    if (del) {
+        bool is_test = racebig_is_test_slot(slot, &h);
+        bool del_ok = is_test && race_store_delete(slot);
+        if (del_ok) app_reload_logs();
+        printf("RACEBIGTEST cleanup del=%d test=%d race=%d logs=%d used_kb=%u free_kb=%u pending=%d\n",
+               del_ok ? 1 : 0, is_test ? 1 : 0, race_store_count(), g.nlog,
+               (unsigned)(race_store_used_bytes() / 1024u),
+               (unsigned)(race_store_free_bytes() / 1024u),
+               race_store_has_pending() ? 1 : 0);
+        racebig_print_stage("clean_state", slot, 0);
+    } else {
+        printf("RACEBIGTEST kept slot=%d (use racebigtest del %d)\n", slot, slot);
+    }
 }
 
 static void cmd_time(void) {
@@ -2231,6 +2464,27 @@ static void dispatch(char *cmd) {
     }
     if (!strcmp(cmd, "perftrigtest")) {
         cmd_perftrigtest();
+        return;
+    }
+    if (!strcmp(cmd, "racebigtest")) {
+        char *a = strtok(NULL, " \t");
+        if (a && !strcmp(a, "del")) {
+            char *b = strtok(NULL, " \t");
+            cmd_racebig_del(b ? atoi(b) : -1);
+            return;
+        }
+        int laps = a ? atoi(a) : 24;
+        char *b = strtok(NULL, " \t");
+        int spl = b ? atoi(b) : 983;
+        char *c = strtok(NULL, " \t");
+        bool del = c && !strcmp(c, "delete");
+        cmd_racebigtest(laps, spl, del);
+        return;
+    }
+    if (!strcmp(cmd, "racebigsave")) {
+        char *a = strtok(NULL, " \t");
+        char *b = strtok(NULL, " \t");
+        cmd_racebigsave(a ? atoi(a) : 24, b ? atoi(b) : 983);
         return;
     }
     if (!strcmp(cmd, "perfui")) {

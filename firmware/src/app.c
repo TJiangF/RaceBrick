@@ -486,6 +486,7 @@ static bool home_nav_blocked(void) {
 void app_dispatch(const event_t *ev) {
     if (netcfg_transfer_active()) return;
     if (screens_slate_active()) return;
+    if (screens_save_busy()) return;   /* ignore all input incl. HOME while saving */
     if (input_boot_locked()) {
         if (ev->type == EV_PRESS || ev->type == EV_LONG || ev->type == EV_DOUBLE ||
             ev->type == EV_TRIPLE)
@@ -1083,6 +1084,16 @@ static void render_overlay(void) {
 static uint32_t static_screen_key(scid_t id, bool *cacheable) {
     uint32_t h = 2166136261u;
     #define KH(v) do { h ^= (uint32_t)(v); h *= 16777619u; } while (0)
+    if (screens_save_busy()) {
+        /* Save progress page only needs a full redraw when the percentage or
+         * theme changes; skipping unchanged frames keeps the save loop fast. */
+        race_save_info_t si;
+        race_store_save_get_info(&si);
+        *cacheable = true;
+        KH(g.theme_light); KH(g.ui_style); KH(g.set_lang);
+        KH(si.percent / 4); KH(si.samples); KH(id);
+        return h;
+    }
     if (id == SC_SETTINGS) {
         *cacheable = true;
         KH(app_chrome_key());
@@ -1166,7 +1177,7 @@ static uint32_t static_screen_key(scid_t id, bool *cacheable) {
     return 0;
 }
 
-void app_render(void) {
+bool app_render(void) {
     static scid_t last_screen = SC_COUNT;
     static bool s_static_valid;
     static scid_t s_static_id = SC_COUNT;
@@ -1192,11 +1203,13 @@ void app_render(void) {
         app_perf_clear_ms = 0;
         app_perf_screens_ms = 0;
         app_perf_chrome_ms = 0;
-        return;
+        return true;
     }
     bool had_toast = (g.toastT > 0 && g.toastMsg[0]);
+    bool saving = screens_save_busy();
     bool home_static = (g.cur == SC_HOME && last_screen == SC_HOME &&
                         screens_home_cache_valid() &&
+                        !saving &&
                         !g.overlay_active && !s_static_overlay_prev &&
                         !had_toast && !s_static_toast_prev);
     bool key_ok = false;
@@ -1258,15 +1271,18 @@ void app_render(void) {
         gfx_text_center(bx + bw / 2, by + 24, "PLEASE WAIT", PAL.white, 1);
     }
     bool phone_img = (g.cur == SC_PHONE && g.entered && btmap_has_frame());
-    if (!phone_img) {
-        render_status_overlay();
-        render_battery();
+    if (!saving) {
+        if (!phone_img) {
+            render_status_overlay();
+            render_battery();
+        }
+        render_toast();
     }
-    render_toast();
     gfx_reset_view();
     ledfx_update();
     app_perf_chrome_ms = (int)((esp_timer_get_time() - t2) / 1000);
     last_screen = g.cur;
+    return !static_skip;
 }
 
 /* ================= persistent settings (NVS) ================= */

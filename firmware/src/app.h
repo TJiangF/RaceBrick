@@ -354,6 +354,8 @@ void screens_handle_racing_common(const event_t *ev);
 void screens_update(float dt);
 void screens_render(void);
 bool screens_slate_active(void);   /* race-start clap slate or debug preview */
+bool screens_save_busy(void);      /* async Race Log save progress page active */
+int  screens_race_save_begin(int mode); /* 1 started, 0 no active raw, -1 failed */
 bool screens_home_cache_valid(void);
 void screens_chrome(void);
 void screens_dbg_map(char *out, int cap);
@@ -368,5 +370,5 @@ void app_migrate_records_once(void);
 void app_recover_logs_once(void);
 void app_dispatch(const event_t *ev);
 void app_update(float dt);
-void app_render(void);
+bool app_render(void);
 void app_autopilot(float dt);

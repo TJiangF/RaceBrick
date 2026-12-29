@@ -245,10 +245,10 @@ void app_main(void) {
         app_update(dt);
         if (!g_ui_freeze) {
             int64_t render_start = esp_timer_get_time();
-            app_render();
+            bool screen_rendered = app_render();
             render_us = esp_timer_get_time() - render_start;
             render_ms = (int)(render_us / 1000);
-            if (!screens_slate_active()) {
+            if (!screens_slate_active() && !screens_save_busy()) {
                 char fps_buf[16];
                 snprintf(fps_buf, sizeof fps_buf, "%d", fps_value);
                 int old_font = gfx_font_is_f1();
@@ -266,7 +266,10 @@ void app_main(void) {
             static bool last_media_live;
             bool cover_hold = (g.cur == SC_COVER_TEST);
             bool media_live = (g.cur == SC_MEDIA && g.entered);
-            if (cover_hold) {
+            bool save_no_redraw = screens_save_busy() && !screen_rendered;
+            if (save_no_redraw) {
+                /* Progress percentage unchanged: framebuffer already current. */
+            } else if (cover_hold) {
                 if (!cover_hold_flushed) {
                     int64_t f0 = esp_timer_get_time();
                     lcd_flush(gfx_fb());
