@@ -160,6 +160,54 @@ static int64_t s_last_prune_us;
 #define CLOUD_BUILD_STACK 6144
 static uint32_t s_nvs_dirty;
 
+/* ---- Track revision sync cache/job state (API_V2.md 11.7) ---- */
+#define CLOUD_TRACK_MAX 64
+#define CLOUD_TRACK_PTS_MAX 2048
+#define CLOUD_TRACK_TIMEOUT_MS 30000
+#define CLOUD_TRACK_BACKOFF_MIN 30
+#define CLOUD_TRACK_BACKOFF_MAX 300
+
+typedef struct {
+    rb_uuid_t id;
+    rb_uuid_t rev_id;
+    uint32_t version;
+    int local_id;
+    char name[48];
+} cloud_state_track_t;
+
+static cloud_state_track_t *s_ctracks;
+static int s_ctracks_n;
+static bool s_ctracks_valid;
+static char *s_track_pending_buf;
+static bool s_track_pending;
+static bool s_track_pending_force;
+static bool s_track_pending_manual;
+static rb_uuid_t s_track_pending_id;
+static rb_uuid_t s_track_pending_rev;
+static uint32_t s_track_pending_ver;
+static bool s_track_job;
+static rb_uuid_t s_track_job_id;
+static rb_uuid_t s_track_job_rev;
+static uint32_t s_track_job_ver;
+static bool s_track_job_force;
+static bool s_track_job_manual;
+static bool s_track_syncing_valid;
+static rb_uuid_t s_track_syncing_id;
+static int64_t s_track_next_us;
+static int s_track_backoff_s = CLOUD_TRACK_BACKOFF_MIN;
+static bool s_track_scan_needed;
+static bool s_track_manual;
+static bool s_track_manual_need_state;
+static bool s_track_manual_err;
+static bool s_track_force_mode;
+static int s_track_manual_updates;
+static bool s_track_fail_skip_valid;
+static rb_uuid_t s_track_fail_skip_id;
+static uint32_t s_track_ui_gen;
+static int next_backoff(int cur);
+static bool cloud_scan_queue_job(void);
+static void track_manual_finish(bool err, const char *err_msg);
+
 /* ------------------------------------------------------------------ */
 /* identity + persistent queue                                         */
 /* ------------------------------------------------------------------ */
@@ -965,6 +1013,654 @@ static bool json_str_key(const char *json, const char *key, char *out,
 }
 
 /* ------------------------------------------------------------------ */
+/* Track revision sync (Device API v2 §11.7)                           */
+/* ------------------------------------------------------------------ */
+
+static bool json_num_key(const char *json, const char *key, double *out);
+
+static bool json_bool_or_num_key(const char *json, const char *key, bool *out) {
+    if (json_bool_key(json, key, out)) return true;
+    double v = 0;
+    if (json_num_key(json, key, &v)) {
+        if (out) *out = (v != 0.0);
+        return true;
+    }
+    return false;
+}
+
+static bool json_num_key(const char *json, const char *key, double *out) {
+    if (!json || !key) return false;
+    char pat[48];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(json, pat);
+    if (!p) return false;
+    p += strlen(pat);
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != ':') return false;
+    p++;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (!strchr("-+0123456789.", *p)) return false;
+    char *end = NULL;
+    double v = strtod(p, &end);
+    if (end == p || !isfinite(v)) return false;
+    if (out) *out = v;
+    return true;
+}
+
+static const char *json_array_start(const char *json, const char *key) {
+    if (!json || !key) return NULL;
+    char pat[48];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(json, pat);
+    if (!p) return NULL;
+    p += strlen(pat);
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != ':') return NULL;
+    p++;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != '[') return NULL;
+    return p + 1;
+}
+
+static int json_float_array(const char *json, const char *key, float *out, int max) {
+    const char *p = json_array_start(json, key);
+    if (!p) return -1;
+    int n = 0;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ',') p++;
+        if (*p == ']') return n;
+        char *end = NULL;
+        double v = strtod(p, &end);
+        if (end == p) return -1;
+        if (!isfinite(v)) return -1;
+        if (n < max) out[n++] = (float)v;
+        p = end;
+    }
+    return n;
+}
+
+static int json_points_array(const char *json, const char *key, pt_t *out, int max) {
+    const char *p = json_array_start(json, key);
+    if (!p) return -1;
+    int n = 0;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' ||
+               *p == ',' || *p == '[') p++;
+        if (*p == ']' || !*p) break;
+        char *e1 = NULL;
+        double x = strtod(p, &e1);
+        if (e1 == p) return -1;
+        p = e1;
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ',') p++;
+        char *e2 = NULL;
+        double y = strtod(p, &e2);
+        if (e2 == p) return -1;
+        p = e2;
+        if (!isfinite(x) || !isfinite(y)) return -1;
+        if (n < max) { out[n].x = (float)x; out[n].y = (float)y; }
+        n++;
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+        if (*p == ']') p++;    /* close pair */
+        if (n >= max) break;
+    }
+    return n;
+}
+
+static const char *json_obj_end(const char *p) {
+    if (!p || *p != '{') return NULL;
+    int depth = 0;
+    bool in_str = false, esc = false;
+    for (; *p; p++) {
+        char c = *p;
+        if (in_str) {
+            if (esc) esc = false;
+            else if (c == '\\') esc = true;
+            else if (c == '"') in_str = false;
+            continue;
+        }
+        if (c == '"') { in_str = true; continue; }
+        if (c == '{') depth++;
+        else if (c == '}') {
+            depth--;
+            if (depth == 0) return p;
+        }
+    }
+    return NULL;
+}
+
+static int parse_state_tracks(const char *js, cloud_state_track_t *out, int max) {
+    if (!out || max <= 0) return 0;
+    const char *p = strstr(js, "\"tracks\"");
+    if (!p) return 0;
+    const char *c = strchr(p, ':');
+    if (!c) return 0;
+    p = c + 1;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != '[') return 0;
+    p++;
+    int n = 0;
+    while (*p && n < max) {
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ',') p++;
+        if (*p == ']' || !*p) break;
+        if (*p != '{') { p++; continue; }
+        const char *e = json_obj_end(p);
+        if (!e) break;
+        size_t len = (size_t)(e - p + 1);
+        char obj[512];
+        if (len < sizeof(obj)) {
+            memcpy(obj, p, len);
+            obj[len] = 0;
+            char us[40] = "", rs[40] = "", ns[48] = "";
+            bool nul = false;
+            bool hu = json_str_key(obj, "track_uuid", us, sizeof us, &nul);
+            bool hr = json_str_key(obj, "revision_id", rs, sizeof rs, &nul);
+            uint32_t ver = 0;
+            bool hv = json_u32_key(obj, "version", &ver);
+            json_str_key(obj, "name", ns, sizeof ns, &nul);
+            rb_uuid_t id, rev;
+            if (hu && hr && hv && ver > 0 &&
+                rb_uuid_parse(us, &id) && rb_uuid_parse(rs, &rev) &&
+                !rb_uuid_is_zero(&id) && !rb_uuid_is_zero(&rev)) {
+                cloud_state_track_t *ct = &out[n++];
+                memset(ct, 0, sizeof(*ct));
+                ct->id = id;
+                ct->rev_id = rev;
+                ct->version = ver;
+                snprintf(ct->name, sizeof(ct->name), "%s", ns);
+                uint32_t lid = 0;
+                if (json_u32_key(obj, "local_id", &lid)) ct->local_id = (int)lid;
+            }
+        }
+        p = e + 1;
+    }
+    return n;
+}
+
+static void track_ui_bump_locked(void) {
+    s_track_ui_gen++;
+}
+
+static bool track_find_cloud_locked(const rb_uuid_t *id, cloud_state_track_t *out) {
+    if (!id || !s_ctracks) return false;
+    for (int i = 0; i < s_ctracks_n; i++) {
+        if (rb_uuid_equal(&s_ctracks[i].id, id)) {
+            if (out) *out = s_ctracks[i];
+            return true;
+        }
+    }
+    return false;
+}
+
+const char *cloud_sync_track_state_name(cloud_track_state_t st) {
+    switch (st) {
+    case CLOUD_TRACK_SYNCED: return "SYNCED";
+    case CLOUD_TRACK_UPDATE: return "UPDATE";
+    case CLOUD_TRACK_SYNCING: return "SYNCING";
+    case CLOUD_TRACK_LOCAL_ONLY: return "LOCAL";
+    case CLOUD_TRACK_LOCAL_NEWER: return "LOCAL NEWER";
+    default: return "UNKNOWN";
+    }
+}
+
+cloud_track_state_t cloud_sync_track_state(const track_t *t) {
+    if (!t) return CLOUD_TRACK_UNKNOWN;
+    cloud_track_state_t st = CLOUD_TRACK_UNKNOWN;
+    if (!s_mtx) return CLOUD_TRACK_UNKNOWN;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    if (s_track_syncing_valid && rb_uuid_equal(&s_track_syncing_id, &t->id)) {
+        st = CLOUD_TRACK_SYNCING;
+    } else if (!s_bound_known || !s_bound || !s_ctracks_valid) {
+        st = CLOUD_TRACK_UNKNOWN;
+    } else {
+        cloud_state_track_t ct;
+        if (!track_find_cloud_locked(&t->id, &ct)) {
+            st = CLOUD_TRACK_LOCAL_ONLY;
+        } else if (rb_uuid_equal(&ct.rev_id, &t->rev_id)) {
+            st = CLOUD_TRACK_SYNCED;
+        } else if (ct.version < t->revision) {
+            st = CLOUD_TRACK_LOCAL_NEWER;
+        } else {
+            st = CLOUD_TRACK_UPDATE;
+        }
+    }
+    xSemaphoreGive(s_mtx);
+    return st;
+}
+
+uint32_t cloud_sync_track_ui_gen(void) {
+    if (!s_mtx) return 0;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    uint32_t v = s_track_ui_gen;
+    xSemaphoreGive(s_mtx);
+    return v;
+}
+
+bool cloud_sync_track_sync_busy(void) {
+    if (!s_mtx) return false;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    bool b = s_track_manual || s_track_job || s_track_pending || s_track_syncing_valid;
+    xSemaphoreGive(s_mtx);
+    return b;
+}
+
+bool cloud_sync_track_sync_pending(void) {
+    if (!s_mtx) return false;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    bool b = s_track_pending || s_track_job;
+    xSemaphoreGive(s_mtx);
+    return b;
+}
+
+void cloud_sync_request_track_sync(bool force) {
+    if (!s_inited || !s_mtx) return;
+    if (g.power_save) { queue_toast("POWER SAVE"); return; }
+    bool net = netcfg_connected() || ml307c_online();
+    if (!net) { queue_toast("NO NETWORK"); return; }
+    if (cloud_sync_bound_known() && !cloud_sync_bound()) {
+        queue_toast("NOT BOUND");
+        return;
+    }
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    s_track_manual = true;
+    s_track_force_mode = force;
+    s_track_manual_need_state = true;
+    s_track_manual_err = false;
+    s_track_manual_updates = 0;
+    s_track_next_us = 0;
+    s_track_backoff_s = CLOUD_TRACK_BACKOFF_MIN;
+    s_track_scan_needed = true;
+    s_track_fail_skip_valid = false;
+    s_reg_next_us = 0;
+    s_reg_backoff_s = CLOUD_BACKOFF_MIN;
+    s_state_next_us = 0;
+    s_state_backoff_s = CLOUD_BACKOFF_MIN;
+    track_ui_bump_locked();
+    xSemaphoreGive(s_mtx);
+    queue_toast("SYNCING TRACKS...");
+    if (s_task) xTaskNotifyGive(s_task);
+}
+
+static bool track_apply_blocked(void) {
+    switch (g.cur) {
+    case SC_RACING:
+    case SC_RACING_RECORDED:
+    case SC_NEW_TRACK_MARK_START:
+    case SC_TRACK_START:
+    case SC_SECTION_MARKING:
+    case SC_REC_LAP_SELECT:
+    case SC_REC_PREVIEW:
+        return true;
+    default:
+        break;
+    }
+    if (g.engine_valid && g.engine.running) return true;
+    if (race_store_active()) return true;
+    return false;
+}
+
+static int op_track_http_get(const char *what, const char *path, const char *xh,
+                             char *rx, int rxcap, int *route_out) {
+    int route = s_route;
+    *route_out = 0;
+    if (rx && rxcap > 0) rx[0] = 0;
+    s_cancel_req = false;
+    int code = -1;
+    int64_t http_date = 0;
+    if (route == 1) {
+        code = wifi_http("GET", path, xh, NULL, 0, rx, rxcap,
+                         CLOUD_TRACK_TIMEOUT_MS, &http_date);
+        if (code > 0) *route_out = 1;
+    } else if (route == 2) {
+        code = cell_http("GET", path, xh, NULL, 0, rx, rxcap,
+                         CLOUD_TRACK_TIMEOUT_MS, &http_date);
+        if (code > 0) *route_out = 2;
+    } else {
+        /* Track payload ~15-20KB: prefer WiFi STA when connected, else 4G. */
+        if (netcfg_connected()) {
+            code = wifi_http("GET", path, xh, NULL, 0, rx, rxcap,
+                             CLOUD_TRACK_TIMEOUT_MS, &http_date);
+            if (code > 0) *route_out = 1;
+        }
+        if (code < 0 && ml307c_online()) {
+            int64_t cdate = 0;
+            code = cell_http("GET", path, xh, NULL, 0, rx, rxcap,
+                             CLOUD_TRACK_TIMEOUT_MS, &cdate);
+            if (code > 0) { *route_out = 2; http_date = cdate; }
+        }
+    }
+    if (code > 0 && http_date >= CLOUD_TIME_VALID_MIN)
+        apply_http_date(http_date, *route_out == 2 ? "4g" : "wifi");
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    s_last_http = code > 0 ? code : 0;
+    s_last_route = *route_out;
+    xSemaphoreGive(s_mtx);
+    ESP_LOGI(TAG, "%s -> HTTP %d via %s", what, code,
+             *route_out == 1 ? "wifi" : *route_out == 2 ? "4g" : "-");
+    return code;
+}
+
+static int op_download_track(const rb_uuid_t *id, char *rx, int rxcap, int *route_out) {
+    char idbuf[40], path[160], xh[96];
+    rb_uuid_format(id, idbuf, sizeof idbuf);
+    snprintf(path, sizeof(path), "/api/device/v2/devices/%s/tracks/%s", s_uid, idbuf);
+    snprintf(xh, sizeof(xh), "X-Device-Secret: %s\r\n", s_secret);
+    return op_track_http_get("track", path, xh, rx, rxcap, route_out);
+}
+
+/* Main-task apply: validate/parse downloaded track JSON and write in place. */
+static bool apply_cloud_track_payload(const char *js, const rb_uuid_t *req_id,
+                                      const rb_uuid_t *req_rev, uint32_t req_ver,
+                                      char *name_out, size_t name_cap) {
+    if (!js) return false;
+    bool okb = true;
+    if (json_bool_key(js, "ok", &okb) && !okb) return false;
+
+    char uid_s[40] = "", rev_s[40] = "", parent_s[40] = "", name[48] = "";
+    bool nul = false;
+    if (!json_str_key(js, "track_uuid", uid_s, sizeof uid_s, &nul)) return false;
+    if (!json_str_key(js, "revision_id", rev_s, sizeof rev_s, &nul)) return false;
+    json_str_key(js, "name", name, sizeof name, &nul);
+    uint32_t ver = 0;
+    if (!json_u32_key(js, "version", &ver) || ver == 0) return false;
+    rb_uuid_t id, rev_uuid, parent;
+    rb_uuid_clear(&parent);
+    if (!rb_uuid_parse(uid_s, &id) || !rb_uuid_parse(rev_s, &rev_uuid) ||
+        rb_uuid_is_zero(&id) || rb_uuid_is_zero(&rev_uuid)) return false;
+    if (!rb_uuid_equal(&id, req_id) || !rb_uuid_equal(&rev_uuid, req_rev) || ver != req_ver)
+        return false;
+    if (json_str_key(js, "parent_revision_id", parent_s, sizeof parent_s, &nul) &&
+        parent_s[0]) {
+        if (!rb_uuid_parse(parent_s, &parent)) return false;
+    }
+    const char *payload = strstr(js, "\"payload\"");
+    if (!payload) return false;
+    char p_uid[40] = "", p_rev[40] = "";
+    if (json_str_key(payload, "uuid", p_uid, sizeof p_uid, &nul) && p_uid[0]) {
+        rb_uuid_t pu;
+        if (!rb_uuid_parse(p_uid, &pu) || !rb_uuid_equal(&pu, &id)) return false;
+    }
+    if (json_str_key(payload, "revision_id", p_rev, sizeof p_rev, &nul) && p_rev[0]) {
+        rb_uuid_t pr;
+        if (!rb_uuid_parse(p_rev, &pr) || !rb_uuid_equal(&pr, &rev_uuid)) return false;
+    }
+
+    track_t *old = (track_t *)heap_caps_calloc(1, sizeof(track_t),
+                                                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    track_t *nt = (track_t *)heap_caps_calloc(1, sizeof(track_t),
+                                               MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    pt_t *pts = NULL;
+    bool ret = false;
+    if (!old || !nt) goto done;
+    int slot = tstore_find_slot_by_uuid(&id, old);
+    if (slot < 0) {
+        ESP_LOGW(TAG, "cloud track uuid not local; skipping");
+        goto done;
+    }
+
+    bool geo = false;
+    json_bool_or_num_key(payload, "geo", &geo);
+    double glat0 = old->glat0, glon0 = old->glon0, nscale = old->nscale, nox = old->nox, noy = old->noy;
+    bool h_glat = json_num_key(payload, "glat0", &glat0);
+    bool h_glon = json_num_key(payload, "glon0", &glon0);
+    bool h_nscale = json_num_key(payload, "nscale", &nscale);
+    bool h_nox = json_num_key(payload, "nox", &nox);
+    bool h_noy = json_num_key(payload, "noy", &noy);
+    if (geo) {
+        if (!h_glat || !h_glon || !h_nscale || !h_nox || !h_noy) goto done;
+        if (!isfinite(glat0) || !isfinite(glon0) || fabs(glat0) > 90.0 || fabs(glon0) > 180.0)
+            goto done;
+        if (!isfinite(nscale) || nscale <= 1e-9 || !isfinite(nox) || !isfinite(noy)) goto done;
+    } else {
+        if (!isfinite(glat0)) glat0 = old->glat0;
+        if (!isfinite(glon0)) glon0 = old->glon0;
+        if (!isfinite(nscale) || nscale <= 0) nscale = old->nscale;
+        if (!isfinite(nox)) nox = old->nox;
+        if (!isfinite(noy)) noy = old->noy;
+    }
+
+    double width = old->widthM > 0 ? old->widthM : 5.0;
+    if (json_num_key(payload, "width", &width) && isfinite(width)) {
+        if (width < 1.0) width = 1.0;
+        if (width > 50.0) width = 50.0;
+    } else width = old->widthM > 0 ? old->widthM : 5.0;
+    double sw = old->start_width > 0 ? old->start_width : width;
+    if (json_num_key(payload, "start_width", &sw) && isfinite(sw)) {
+        if (sw < 1.0) sw = 1.0;
+        if (sw > 50.0) sw = 50.0;
+    } else sw = old->start_width > 0 ? old->start_width : width;
+    double soff = old->start_offset;
+    if (json_num_key(payload, "start_offset", &soff) && isfinite(soff)) {
+        if (soff < -50.0) soff = -50.0;
+        if (soff > 50.0) soff = 50.0;
+    } else soff = old->start_offset;
+    bool rev_dir = old->reverse != 0;
+    json_bool_or_num_key(payload, "reverse", &rev_dir);
+
+    double lengthm = 0;
+    bool has_len = json_num_key(payload, "length_m", &lengthm);
+    if (!isfinite(lengthm) || lengthm <= 0) has_len = false;
+    double sf = 0;
+    bool has_sf = json_num_key(payload, "start_f", &sf);
+    if (has_sf) {
+        if (!isfinite(sf)) { has_sf = false; }
+        else {
+            sf = fmod(sf, 1.0);
+            if (sf < 0) sf += 1.0;
+        }
+    }
+    double line_lat = 0, line_lon = 0, line_hdg = 0;
+    bool has_line = json_num_key(payload, "line_lat", &line_lat) &&
+                    json_num_key(payload, "line_lon", &line_lon) &&
+                    json_num_key(payload, "line_hdg", &line_hdg) &&
+                    isfinite(line_lat) && isfinite(line_lon) && isfinite(line_hdg) &&
+                    fabs(line_lat) <= 90.0 && fabs(line_lon) <= 180.0 && fabs(line_hdg) < 100.0;
+
+    float secs[MAX_SECTIONS];
+    memcpy(secs, old->sections, sizeof secs);
+    int nsec = json_float_array(payload, "sections", secs, MAX_SECTIONS);
+    if (nsec < 0) {
+        nsec = old->nsec;
+        if (nsec < 0) nsec = 0;
+        if (nsec > MAX_SECTIONS) nsec = MAX_SECTIONS;
+    } else {
+        if (nsec > MAX_SECTIONS) nsec = MAX_SECTIONS;
+        for (int i = 0; i < nsec; i++) {
+            if (!isfinite(secs[i]) || secs[i] < 0.0f || secs[i] > 1.0f) goto done;
+        }
+    }
+
+    pts = (pt_t *)heap_caps_malloc(sizeof(pt_t) * CLOUD_TRACK_PTS_MAX,
+                                   MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!pts) goto done;
+    int npts = json_points_array(payload, "points", pts, CLOUD_TRACK_PTS_MAX);
+    if (npts < 4 || npts > CLOUD_TRACK_PTS_MAX) goto done;
+    float minx = 1e30f, maxx = -1e30f, miny = 1e30f, maxy = -1e30f;
+    for (int i = 0; i < npts; i++) {
+        if (!isfinite(pts[i].x) || !isfinite(pts[i].y) ||
+            fabsf(pts[i].x) > 1e6f || fabsf(pts[i].y) > 1e6f)
+            goto done;
+        if (pts[i].x < minx) minx = pts[i].x;
+        if (pts[i].x > maxx) maxx = pts[i].x;
+        if (pts[i].y < miny) miny = pts[i].y;
+        if (pts[i].y > maxy) maxy = pts[i].y;
+    }
+    if (maxx - minx <= 1e-7f && maxy - miny <= 1e-7f) goto done;
+
+    *nt = *old;
+    nt->N = TRK_N;
+    if (name[0]) snprintf(nt->name, sizeof nt->name, "%s", name);
+    nt->geo = geo;
+    if (name[0] && name_out && name_cap) snprintf(name_out, name_cap, "%s", name);
+    else if (name_out && name_cap) snprintf(name_out, name_cap, "%s", nt->name);
+    nt->vehicle = old->vehicle;
+    nt->best = old->best;
+    nt->hasBest = old->hasBest;
+    nt->lapTarget = old->lapTarget > 0 ? old->lapTarget : 30.0f;
+    nt->maxSpeed = old->maxSpeed;
+    nt->widthM = (float)width;
+    nt->start_width = (float)sw;
+    nt->start_offset = (float)soff;
+    nt->reverse = rev_dir ? 1 : 0;
+    nt->glat0 = glat0; nt->glon0 = glon0;
+    nt->nscale = (float)nscale; nt->nox = (float)nox; nt->noy = (float)noy;
+    nt->id = id;
+    nt->rev_id = rev_uuid;
+    nt->parent_rev_id = parent;
+    nt->revision = ver;
+    nt->store_slot = slot;
+    nt->nsec = nsec;
+    for (int i = 0; i < MAX_SECTIONS; i++)
+        nt->sections[i] = i < nsec ? secs[i] : 0.0f;
+    for (int i = 0; i < TRK_N; i++) {
+        double f = (double)i * (double)npts / (double)TRK_N;
+        int i0 = (int)f;
+        int i1 = (i0 + 1) % npts;
+        float tt = (float)(f - (double)i0);
+        nt->points[i].x = pts[i0].x + (pts[i1].x - pts[i0].x) * tt;
+        nt->points[i].y = pts[i0].y + (pts[i1].y - pts[i0].y) * tt;
+    }
+    free(pts);
+    pts = NULL;
+
+    if (has_line) {
+        nt->line_lat = line_lat;
+        nt->line_lon = line_lon;
+        nt->line_hdg = (float)line_hdg;
+    } else {
+        double sfv = 0.0;
+        if (has_sf) sfv = sf;
+        else if (nt->geo && fabs(old->line_lat) <= 90.0 && fabs(old->line_lon) <= 180.0 &&
+                 old->line_lat != 0.0 && old->line_lon != 0.0) {
+            geo_ref_t gr = { nt->glat0, nt->glon0 };
+            float mx, my, sd, dd;
+            geo_meters(&gr, old->line_lat, old->line_lon, &mx, &my);
+            pt_t q = { mx * nt->nscale + nt->nox, my * nt->nscale + nt->noy };
+            if (track_project(nt, q, &sd, &dd)) {
+                sfv = sd / (float)nt->N;
+            }
+        }
+        sfv = fmod(sfv, 1.0);
+        if (sfv < 0) sfv += 1.0;
+        pt_t q = track_point_at(nt, (float)sfv);
+        pt_t a = track_point_at(nt, (float)sfv - 0.004f);
+        pt_t b = track_point_at(nt, (float)sfv + 0.004f);
+        float hdg = atan2f(b.y - a.y, b.x - a.x);
+        if (nt->reverse) hdg += (float)M_PI;
+        float offn = nt->start_offset * nt->nscale;
+        q.x += sinf(hdg) * offn;
+        q.y += -cosf(hdg) * offn;
+        nt->line_hdg = hdg;
+        if (nt->geo && nt->nscale > 1e-9f) {
+            geo_ref_t gr = { nt->glat0, nt->glon0 };
+            double lat, lon;
+            geo_from_meters(&gr, (q.x - nt->nox) / nt->nscale,
+                            (q.y - nt->noy) / nt->nscale, &lat, &lon);
+            nt->line_lat = lat;
+            nt->line_lon = lon;
+        } else {
+            nt->line_lat = old->line_lat;
+            nt->line_lon = old->line_lon;
+        }
+    }
+
+    track_finalize(nt);
+    if (has_len) nt->lengthM = (float)lengthm;
+    else if (nt->geo) {
+        float geom = track_geometry_perimeter(nt);
+        nt->lengthM = geom > 1.0f ? geom : (old->lengthM > 0 ? old->lengthM : 1.0f);
+    } else if (old->lengthM > 0) nt->lengthM = old->lengthM;
+    if (!isfinite(nt->lengthM) || nt->lengthM <= 0) nt->lengthM = 1.0f;
+
+    if (!tstore_save(slot, nt)) {
+        ESP_LOGW(TAG, "cloud track save slot=%d failed", slot);
+        goto done;
+    }
+    for (int i = 0; i < g.ntracks; i++) {
+        if (g.tracks[i].store_slot == slot || rb_uuid_equal(&g.tracks[i].id, &id))
+            g.tracks[i] = *nt;
+    }
+    if (g.engine_valid && g.engine.track &&
+        (g.engine.track->store_slot == slot || rb_uuid_equal(&g.engine.track->id, &id)))
+        *g.engine.track = *nt;
+    screens_tracks_changed();
+    ESP_LOGI(TAG, "cloud track applied '%s' slot=%d rev=%u", nt->name, slot,
+             (unsigned)nt->revision);
+    ret = true;
+done:
+    if (pts) free(pts);
+    if (nt) free(nt);
+    if (old) free(old);
+    return ret;
+}
+
+static void track_fail_locked(int code, const rb_uuid_t *id) {
+    s_track_job = false;
+    s_track_syncing_valid = false;
+    if (code == 404 && id) {
+        s_track_fail_skip_valid = true;
+        s_track_fail_skip_id = *id;
+    }
+    int b = s_track_backoff_s;
+    s_track_backoff_s = next_backoff(b);
+    s_track_next_us = esp_timer_get_time() + (int64_t)b * 1000000LL;
+    s_track_scan_needed = true;
+    if (s_track_manual) {
+        s_track_manual_err = true;
+        s_track_manual_need_state = false;
+    }
+    track_ui_bump_locked();
+}
+
+static bool cloud_scan_queue_job(void) {
+    bool queued = false;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    if (!s_track_pending && !s_track_job && s_ctracks_valid && s_bound_known && s_bound) {
+        bool force = s_track_manual && s_track_force_mode;
+        for (int i = 0; i < g.ntracks; i++) {
+            track_t *t = &g.tracks[i];
+            if (s_track_fail_skip_valid && rb_uuid_equal(&s_track_fail_skip_id, &t->id))
+                continue;
+            cloud_state_track_t ct;
+            if (!track_find_cloud_locked(&t->id, &ct)) continue;
+            if (rb_uuid_equal(&ct.rev_id, &t->rev_id)) continue;
+            bool need = (ct.version < t->revision) ? force : true;
+            if (!need) continue;
+            s_track_job = true;
+            s_track_job_id = ct.id;
+            s_track_job_rev = ct.rev_id;
+            s_track_job_ver = ct.version;
+            s_track_job_force = force;
+            s_track_job_manual = s_track_manual;
+            s_track_syncing_valid = true;
+            s_track_syncing_id = ct.id;
+            s_track_scan_needed = false;
+            queued = true;
+            track_ui_bump_locked();
+            break;
+        }
+        if (!queued) s_track_scan_needed = false;
+    }
+    xSemaphoreGive(s_mtx);
+    if (queued && s_task) xTaskNotifyGive(s_task);
+    return queued;
+}
+
+static void track_manual_finish(bool err, const char *err_msg) {
+    int updates = 0;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    updates = s_track_manual_updates;
+    s_track_manual = false;
+    s_track_manual_need_state = false;
+    s_track_manual_err = false;
+    s_track_force_mode = false;
+    s_track_manual_updates = 0;
+    track_ui_bump_locked();
+    xSemaphoreGive(s_mtx);
+    if (err) queue_toast(err_msg && *err_msg ? err_msg : "TRACK SYNC FAILED");
+    else queue_toast(updates > 0 ? "CLOUD TRACKS SYNCED" : "TRACKS UP TO DATE");
+}
+
+/* ------------------------------------------------------------------ */
 /* HTTP operations: register / state / upload                          */
 /* ------------------------------------------------------------------ */
 
@@ -1135,6 +1831,32 @@ static int op_state(void) {
             p = e + 1;
         }
         (void)rec_changed;
+        xSemaphoreTake(s_mtx, portMAX_DELAY);
+        if (have_bound && bound) {
+            int nt = parse_state_tracks(js, s_ctracks, CLOUD_TRACK_MAX);
+            s_ctracks_n = nt;
+            s_ctracks_valid = true;
+            s_track_scan_needed = true;
+            s_track_next_us = 0;
+            s_track_backoff_s = CLOUD_TRACK_BACKOFF_MIN;
+            s_track_fail_skip_valid = false;
+            if (s_track_manual && s_track_manual_need_state)
+                s_track_manual_need_state = false;
+            track_ui_bump_locked();
+        } else if (have_bound && !bound) {
+            s_ctracks_n = 0;
+            s_ctracks_valid = false;
+            s_track_job = false;
+            s_track_pending = false;
+            s_track_syncing_valid = false;
+            s_track_scan_needed = false;
+            if (s_track_manual) {
+                s_track_manual_err = true;
+                s_track_manual_need_state = false;
+            }
+            track_ui_bump_locked();
+        }
+        xSemaphoreGive(s_mtx);
         set_status_msg("STATE OK");
     } else if (code == 401) {
         xSemaphoreTake(s_mtx, portMAX_DELAY);
@@ -1151,6 +1873,15 @@ static int op_state(void) {
         s_last_err = CLOUD_ERR_NET;
         xSemaphoreGive(s_mtx);
         set_status_msg("STATE NO NETWORK");
+    }
+    if (code != 200) {
+        xSemaphoreTake(s_mtx, portMAX_DELAY);
+        if (s_track_manual && s_track_manual_need_state) {
+            s_track_manual_need_state = false;
+            s_track_manual_err = true;
+            track_ui_bump_locked();
+        }
+        xSemaphoreGive(s_mtx);
     }
     return code;
 }
@@ -2046,6 +2777,11 @@ static void cloud_task(void *arg) {
                     int b = s_reg_backoff_s;
                     s_reg_next_us = esp_timer_get_time() + (int64_t)b * 1000000LL;
                     s_reg_backoff_s = next_backoff(b);
+                    if (!s_reg_ok && s_track_manual && s_track_manual_need_state) {
+                        s_track_manual_need_state = false;
+                        s_track_manual_err = true;
+                        track_ui_bump_locked();
+                    }
                 }
                 xSemaphoreGive(s_mtx);
             }
@@ -2103,6 +2839,67 @@ static void cloud_task(void *arg) {
                 }
             }
         }
+
+        /* Track payload download job: worker only does HTTP into PSRAM;
+         * validation/apply runs in cloud_sync_poll() on the main task. */
+        {
+            bool job = false;
+            rb_uuid_t jid, jrev;
+            uint32_t jver = 0;
+            bool jforce = false, jmanual = false;
+            xSemaphoreTake(s_mtx, portMAX_DELAY);
+            if (s_track_job && !s_track_pending) {
+                if (s_ctracks_valid && s_bound_known && s_bound) {
+                    job = true;
+                    jid = s_track_job_id;
+                    jrev = s_track_job_rev;
+                    jver = s_track_job_ver;
+                    jforce = s_track_job_force;
+                    jmanual = s_track_job_manual;
+                } else {
+                    s_track_job = false;
+                    s_track_syncing_valid = false;
+                    s_track_scan_needed = true;
+                    track_ui_bump_locked();
+                }
+            }
+            xSemaphoreGive(s_mtx);
+            if (job && xSemaphoreTake(s_op_mtx, pdMS_TO_TICKS(500)) == pdTRUE) {
+                int route = 0;
+                int code = op_download_track(&jid, s_track_pending_buf, CLOUD_RX_CAP, &route);
+                char errbody[96];
+                errbody[0] = 0;
+                if (code != 200 && s_track_pending_buf)
+                    snprintf(errbody, sizeof errbody, "%.95s", s_track_pending_buf);
+                xSemaphoreGive(s_op_mtx);
+                if (code == 200) {
+                    xSemaphoreTake(s_mtx, portMAX_DELAY);
+                    s_track_job = false;
+                    s_track_pending = true;
+                    s_track_pending_force = jforce;
+                    s_track_pending_manual = jmanual;
+                    s_track_pending_id = jid;
+                    s_track_pending_rev = jrev;
+                    s_track_pending_ver = jver;
+                    s_last_err = CLOUD_ERR_NONE;
+                    track_ui_bump_locked();
+                    xSemaphoreGive(s_mtx);
+                } else {
+                    bool not_bound = (code == 409 && strstr(errbody, "device_not_bound") != NULL);
+                    xSemaphoreTake(s_mtx, portMAX_DELAY);
+                    if (code == 401) s_last_err = CLOUD_ERR_AUTH;
+                    else if (code == 409) s_last_err = CLOUD_ERR_NOT_BOUND;
+                    else if (code > 0) s_last_err = CLOUD_ERR_HTTP;
+                    else s_last_err = CLOUD_ERR_NET;
+                    track_fail_locked(code, &jid);
+                    xSemaphoreGive(s_mtx);
+                    if (not_bound) set_bound_state(true, false);
+                    set_status_msg(code == 404 ? "TRACK 404" :
+                                   (code == 401 ? "TRACK AUTH FAILED" :
+                                    (not_bound ? "NOT BOUND" : "TRACK SYNC FAILED")));
+                }
+            }
+        }
     }
 }
 
@@ -2111,11 +2908,16 @@ void cloud_sync_init(void) {
     s_mtx = xSemaphoreCreateMutex();
     s_op_mtx = xSemaphoreCreateMutex();
     s_rx = (uint8_t *)heap_caps_malloc(CLOUD_RX_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!s_mtx || !s_op_mtx || !s_rx) {
+    s_ctracks = (cloud_state_track_t *)heap_caps_calloc(
+        CLOUD_TRACK_MAX, sizeof(cloud_state_track_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_track_pending_buf = (char *)heap_caps_malloc(CLOUD_RX_CAP,
+                                                    MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!s_mtx || !s_op_mtx || !s_rx || !s_ctracks || !s_track_pending_buf) {
         ESP_LOGE(TAG, "cloud init alloc failed");
         return;
     }
     s_rx[0] = 0;
+    s_track_pending_buf[0] = 0;
     identity_load();
     s_inited = true;
     prune_missing_records();
@@ -2139,6 +2941,113 @@ void cloud_sync_poll(void) {
         prune_missing_records();
     }
     flush_nvs_dirty();
+
+    /* 1. Apply a downloaded cloud track on the main task (tstore/NVS/g.tracks). */
+    bool pending = false, pmanual = false;
+    rb_uuid_t pid, prev;
+    uint32_t pver = 0;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    if (s_track_pending) {
+        pending = true;
+        pmanual = s_track_pending_manual;
+        pid = s_track_pending_id;
+        prev = s_track_pending_rev;
+        pver = s_track_pending_ver;
+    }
+    xSemaphoreGive(s_mtx);
+    if (pending) {
+        if (track_apply_blocked()) {
+            /* Keep pending download; apply after race/recording/editing ends. */
+        } else {
+            char updated[48] = "";
+            bool ok = apply_cloud_track_payload(s_track_pending_buf, &pid, &prev, pver,
+                                                updated, sizeof updated);
+            xSemaphoreTake(s_mtx, portMAX_DELAY);
+            s_track_pending = false;
+            s_track_job = false;
+            s_track_syncing_valid = false;
+            s_track_scan_needed = true;
+            bool manual_active = s_track_manual || pmanual;
+            if (ok) {
+                s_last_err = CLOUD_ERR_NONE;
+                s_track_next_us = 0;
+                if (s_track_manual || pmanual) s_track_manual_updates++;
+            } else {
+                s_last_err = CLOUD_ERR_HTTP;
+                int b = s_track_backoff_s;
+                s_track_backoff_s = next_backoff(b);
+                s_track_next_us = esp_timer_get_time() + (int64_t)b * 1000000LL;
+                if (s_track_manual || pmanual) {
+                    s_track_manual_err = true;
+                    s_track_manual_need_state = false;
+                }
+            }
+            s_track_pending_force = false;
+            s_track_pending_manual = false;
+            track_ui_bump_locked();
+            xSemaphoreGive(s_mtx);
+            if (ok) {
+                if (!manual_active) {
+                    char tmsg[48];
+                    snprintf(tmsg, sizeof tmsg, "CLOUD TRACK UPDATED: %.20s",
+                             updated[0] ? updated : "TRACK");
+                    queue_toast(tmsg);
+                }
+                if (s_task) xTaskNotifyGive(s_task);
+            }
+        }
+    }
+
+    /* 2. Manual sync checks/finish and automatic candidate scan. */
+    bool manual = false, manual_need = false, manual_err = false;
+    bool scan = false, bound_known = false, bound = false, ctvalid = false;
+    bool pend2 = false, job2 = false;
+    int64_t next_us = 0;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    manual = s_track_manual;
+    manual_need = s_track_manual_need_state;
+    manual_err = s_track_manual_err;
+    scan = s_track_scan_needed;
+    bound_known = s_bound_known;
+    bound = s_bound;
+    ctvalid = s_ctracks_valid;
+    pend2 = s_track_pending;
+    job2 = s_track_job;
+    next_us = s_track_next_us;
+    xSemaphoreGive(s_mtx);
+
+    if (manual) {
+        if (g.power_save || (!netcfg_connected() && !ml307c_online())) {
+            track_manual_finish(true, "NO NETWORK");
+            return;
+        }
+        if (bound_known && !bound) {
+            track_manual_finish(true, "NOT BOUND");
+            return;
+        }
+        if (manual_err) {
+            const char *em = "TRACK SYNC FAILED";
+            xSemaphoreTake(s_mtx, portMAX_DELAY);
+            int le = s_last_err;
+            xSemaphoreGive(s_mtx);
+            if (le == CLOUD_ERR_NOT_BOUND) em = "NOT BOUND";
+            else if (le == CLOUD_ERR_AUTH) em = "AUTH FAILED";
+            else if (le == CLOUD_ERR_NET) em = "NO NETWORK";
+            else if (le == CLOUD_ERR_HTTP) em = "TRACK NOT FOUND";
+            track_manual_finish(true, em);
+            return;
+        }
+        if (!manual_need && !pend2 && !job2 && ctvalid && now >= next_us) {
+            if (!cloud_scan_queue_job()) {
+                track_manual_finish(false, NULL);
+            }
+            return;
+        }
+    }
+    if (!manual && scan && !pend2 && !job2 && bound_known && bound && ctvalid &&
+        now >= next_us) {
+        cloud_scan_queue_job();
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -2176,6 +3085,93 @@ void cloud_sync_dbg_status(char *out, int cap) {
         (unsigned)s_last_size, (unsigned long)s_rate4g, (unsigned long)s_ratewifi,
         tsrc);
     xSemaphoreGive(s_mtx);
+}
+
+int cloud_sync_dbg_trackstatus(char *out, int cap) {
+    if (!out || cap <= 0) return -1;
+    out[0] = 0;
+    size_t n = 0;
+    bool valid = false, bound_known = false, bound = false, manual = false, busy = false;
+    int nct = 0, back = 0;
+    bool pnd = false, job = false;
+    if (s_mtx) {
+        xSemaphoreTake(s_mtx, portMAX_DELAY);
+        valid = s_ctracks_valid;
+        nct = s_ctracks_n;
+        bound_known = s_bound_known;
+        bound = s_bound;
+        manual = s_track_manual;
+        busy = s_track_manual || s_track_job || s_track_pending || s_track_syncing_valid;
+        back = s_track_backoff_s;
+        pnd = s_track_pending;
+        job = s_track_job;
+        xSemaphoreGive(s_mtx);
+    }
+    n += (size_t)snprintf(out + n, cap > (int)n ? (size_t)cap - n : 0,
+        "TRACKSYNC uid=%s bound=%s%s ctracks_valid=%d ctracks=%d manual=%d busy=%d pending=%d job=%d backoff=%ds\n",
+        s_uid, bound_known ? "" : "?", bound_known ? (bound ? "1" : "0") : "-",
+        valid ? 1 : 0, nct, manual ? 1 : 0, busy ? 1 : 0, pnd ? 1 : 0, job ? 1 : 0, back);
+    for (int i = 0; i < nct && n + 160 < (size_t)cap; i++) {
+        cloud_state_track_t ct;
+        xSemaphoreTake(s_mtx, portMAX_DELAY);
+        ct = s_ctracks[i];
+        xSemaphoreGive(s_mtx);
+        char ub[40], rb[40];
+        rb_uuid_format(&ct.id, ub, sizeof ub);
+        rb_uuid_format(&ct.rev_id, rb, sizeof rb);
+        n += (size_t)snprintf(out + n, (size_t)cap - n,
+            "  cloud[%d] uuid=%s ver=%u rev=%s name='%s' local_id=%d\n",
+            i, ub, (unsigned)ct.version, rb, ct.name, ct.local_id);
+    }
+    for (int i = 0; i < g.ntracks && n + 180 < (size_t)cap; i++) {
+        const track_t *t = &g.tracks[i];
+        char ub[40], rb[40];
+        rb_uuid_format(&t->id, ub, sizeof ub);
+        rb_uuid_format(&t->rev_id, rb, sizeof rb);
+        cloud_track_state_t st = cloud_sync_track_state(t);
+        n += (size_t)snprintf(out + n, (size_t)cap - n,
+            "  local[%d] slot=%d uuid=%s ver=%u rev=%s name='%s' state=%s\n",
+            i, t->store_slot, ub, (unsigned)t->revision, rb, t->name,
+            cloud_sync_track_state_name(st));
+    }
+    return 0;
+}
+
+int cloud_sync_dbg_synctracks(bool force, char *msg, int cap) {
+    if (!s_inited || !s_mtx) {
+        if (msg && cap) snprintf(msg, (size_t)cap, "not init");
+        return -1;
+    }
+    cloud_sync_request_track_sync(force);
+    int waited = 0;
+    while (cloud_sync_track_sync_busy() && waited < 60000) {
+        cloud_sync_poll();
+        vTaskDelay(pdMS_TO_TICKS(50));
+        waited += 50;
+    }
+    cloud_sync_poll();
+    int synced = 0, update = 0, syncing = 0, local_only = 0, local_newer = 0, unknown = 0;
+    for (int i = 0; i < g.ntracks; i++) {
+        switch (cloud_sync_track_state(&g.tracks[i])) {
+        case CLOUD_TRACK_SYNCED: synced++; break;
+        case CLOUD_TRACK_UPDATE: update++; break;
+        case CLOUD_TRACK_SYNCING: syncing++; break;
+        case CLOUD_TRACK_LOCAL_ONLY: local_only++; break;
+        case CLOUD_TRACK_LOCAL_NEWER: local_newer++; break;
+        default: unknown++; break;
+        }
+    }
+    bool busy = cloud_sync_track_sync_busy();
+    if (msg && cap > 0) {
+        xSemaphoreTake(s_mtx, portMAX_DELAY);
+        int le = s_last_err;
+        xSemaphoreGive(s_mtx);
+        snprintf(msg, (size_t)cap,
+            "force=%d busy=%d waited=%dms synced=%d update=%d syncing=%d local=%d local_newer=%d unknown=%d err=%s",
+            force ? 1 : 0, busy ? 1 : 0, waited, synced, update, syncing,
+            local_only, local_newer, unknown, cloud_sync_last_error_name(le));
+    }
+    return busy ? -1 : 0;
 }
 
 int cloud_sync_dbg_register(char *msg, int cap) {

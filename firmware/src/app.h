@@ -365,6 +365,7 @@ void screens_dbg_upload_prompt(void);
 void screens_dbg_slate(int mode, const char *code);
 void screens_dbg_history(int log_idx, int lap_no, int analysis);
 #endif
+void screens_tracks_changed(void);   /* invalidate map/history caches after cloud track update */
 
 void app_init(void);
 void app_migrate_records_once(void);

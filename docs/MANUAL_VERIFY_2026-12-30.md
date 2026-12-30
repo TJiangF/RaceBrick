@@ -116,3 +116,49 @@
 - Race Log 对比选择是页面内存状态，刷新/重开浏览器会清空，这是预期。
 - Track 编辑保存会改变云端赛道 payload 并重算该赛道 Race Log 显示坐标（CSV/原始圈速保留）；测试后若不想保留可在编辑器再次改回，或从备份恢复对应文件/数据库。
 - 设备端如发现 2x PUSH 被识别成单击/长按：请确认两次按下间隔尽量短（`MULTI_CLICK_MS` 窗口内），不要按住；长按上传仍是按住不放。
+
+---
+
+## E. Track 云端修改同步（服务器网页编辑 → 设备自动/手动同步；App 刷新）
+
+> 新契约见 `docs/API_V2.md` §11.7。网页保存 Track 会生成新 `version`/`revision_id`/`parent_revision_id`（`uploaded_via='web'`）；设备开机/联网自动比对 `/state` tracks revision，自动下载应用；App 走云端只读 snapshot 刷新。
+> 当前线上状态：验证期间对 `C` 做过多次**同值网页编辑**（几何/日志未变），现在 C 已同步到 version 7，设备 `C=SYNCED`；设备 `Lisu` 本地 version 14 高于线上 version 13，显示 `LOCAL NEWER`（自动不会降级）；当你在网页再次保存 Lisu（即使不改字段也会 version→14+ 新 revision），设备就会把它识别为 UPDATE 并同步。设备目前 WiFi 可能未连接但 4G ONLINE 可正常同步；若要用家中 WiFi 可先在 Settings 连接 `ZTE-102`。
+
+### E1. 网页编辑一个 Track 并保存
+- [ ] 电脑浏览器强刷 `https://racebrick.tfworks.cn/`，登录 admin，进入 `RaceBrick 774ED0` → Track → 选择 `Lisu`（或其它测试 track）→ “编辑赛道”。
+- [ ] 做一次可识别的修改（例如把某段曲线拉伸/平移一点、或改 `start_width`/`start_offset`/`reverse`/`name`；如果只想验证同步链路可只改一个不会影响实际使用的小参数），点“保存”。
+- [ ] 预期：toast 保存成功，卡片地图刷新；用 `GET /api/tracks` 或重新打开编辑器/查看 Track 列表可见 `version`/`revision_id` 变化（服务器还会记录 `track_revisions`，`uploaded_via=web`）。
+- [ ] 若做了几何修改，打开该 track 的 Race Log 确认轨迹 summary 已按新轨道重算且与原 CSV 数据对齐。
+
+### E2. 设备端自动同步（无感）
+- [ ] 设备保持在线（4G 或 WiFi 均可）并处于非比赛/非录制界面（HOME / Track List / ACCOUNT 等）。
+- [ ] 等待设备开机/网络恢复自动校验，或最多 ~2 分钟 `/state` 周期检查（也可以重启设备验证开机自动校验；重启后等 `IMU CALIBRATED`）：
+  - 预期日志/串口出现 `state -> HTTP 200`、`track -> HTTP 200`、`cloud track applied '<name>' slot=... rev=...`；
+  - 预期 toast `CLOUD TRACK UPDATED: <name>`；
+  - 设备 Track List 该 track 的同步标志从 `UPDATE`（黄）/`LOCAL NEWER`（橙）变成 `SYNCED`（绿）；Track Detail 显示 `CLOUD: SYNCED`；
+  - 设备地图/起点线/名称/方向与网页修改一致；track slot 不变，Race Log 条数/圈速/记录未丢失。
+- [ ] 打开 `Lisu` 若尚未在网页重新保存：应显示 `LOCAL NEWER`（设备本地 version 14 > 云端 13），自动同步**不会**把它降级；在网页保存一次 Lisu 后（云端 version 升到 >=14）再同步应变为 `SYNCED`。
+- [ ] ACCOUNT 页 TRACKS 行显示当前状态计数（如 `1 LOCAL NEWER` / `11 SYNCED` / `1 UPDATE` / `SYNCING...`）；可在设备端 `cloud trackstatus` 查看每条 cloud/local uuid、version、revision_id、state。
+- [ ] 在比赛/录制中（RACING/新赛道录制）不要应用云端更新；结束后回到安全页面再应用（可选验证）。
+
+### E3. 设备端手动同步（force=false，不降级本地较新）
+- [ ] 场景 A（有云端新修改）：在网页再次保存一个 track 修改后，尽量在自动 120s 轮询之前到设备：
+  - [ ] 在 ACCOUNT 页按 PUSH（hint `PUSH: SYNC`），或在 Track List / Track Detail 长按 PUSH（hint `HOLD SYNC`）：应 toast `SYNCING TRACKS...` → 日志 `state/track HTTP 200` + `cloud track applied ...` → 更新完成后 `CLOUD TRACKS SYNCED` / `CLOUD TRACK UPDATED`，标志变 `SYNCED`；
+  - [ ] 若在操作前已被自动同步抢先，则手动 PUSH 应 toast `TRACKS UP TO DATE`，不改变任何 track。
+- [ ] 场景 B（无待同步）：ACCOUNT PUSH / Track List 长按 PUSH → `TRACKS UP TO DATE`；`Lisu` 仍 `ver=14 LOCAL NEWER` 不被降级（UI 手动同步只同步云端版本 >= 本地的更新；`force=true` 仅供调试命令且不要对含 Lisu 的设备使用）。
+- [ ] 调试确认（可选）：`cloud synctracks` 应输出 `rc=0`；`cloud trackstatus` 中 C / 已编辑 track 状态为 `SYNCED`，Lisu 保持 `LOCAL NEWER`（除非网页重新保存过 Lisu）。
+
+### E4. 设备同步 UI 检查
+- [ ] Track List 卡片底部标志：`SYNCED` 绿、`UPDATE` 黄、`SYNCING` 黄、`LOCAL` 灰、`LOCAL NEWER` 橙、`UNKNOWN` 暗；底部 hint `ROTATE PUSH HOLD SYNC BACK`（编辑页 `ROTATE PUSH EDIT HOLD SYNC`）在 480/320 都不与页码/FPS 重叠。
+- [ ] Track Detail 显示 `CLOUD: <状态>`、`PUSH EDIT - HOLD SYNC - BACK`，不遮挡 BEST 列表/START/PUSH EDIT。
+- [ ] ACCOUNT 5 行（含 TRACKS）在 480/320、浅/深主题可读。
+
+### E5. App 端同步确认（无需设备 HTTP/手机中继）
+- [ ] Android：打开 RACE 页会自动拉取 `/snapshot`（或点页面“刷新云端数据”/Sync 页“刷新云端数据（只读拉取）”）；刷新后 Track 轨迹/长度/起点等应与服务器最新 `version/revision_id` 一致，Race Log 轨迹与新 track 对齐（服务器已用新 georef 重算 summary）。
+- [ ] iOS：进入设备详情或下拉刷新会重新读取 `/api/platform/devices/{uid}`，Track 地图/属性显示服务器最新版本；无写入设备 HTTP 行为。
+- [ ] 网页/设备/App 三方对同一个 Track 的 version/revision/几何显示一致。
+
+### E6. 设备数据与状态确认
+- [ ] `storinfo` 保持 `tracks 11/1008`、`race 19`、`logs 25`、`used 3216KB`、`perf 0/1452`、staging empty/pending 0；slot18 Lisu 24 圈 hash `95b15cfa…` 未变。
+- [ ] `cloud status` 仍 `bound=1 account='admin' queue=0 uploaded=4`；无 panic/WDT；最终可回 HOME/IMU 已校准；NVS 设置保持。
+- [ ] 服务器备份：本次云端 Track 同步后端部署前备份在 `/opt/sat2pixel-backups/20261230-154216/`（仅 `racebrick_platform.py`；如出现异常可按备份恢复）。

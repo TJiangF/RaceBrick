@@ -116,7 +116,7 @@ static void cmd_help(void) {
            "      time | timesync | cloud time\n"
            "      tracklen [all|slot] | tracklentest\n"
            "      trackdetail <slot> [0|1] | tdir <0|1> | trackdetail restore\n"
-           "      cloud status|register|state|upload <slot>|build <slot>|enqueue <slot>|retry|clear [all]|route [auto|wifi|4g]|pause [0|1]|mark <slot> <0-3|uploaded|pending|failed>\n"
+           "      cloud status|trackstatus|synctracks [force]|register|state|upload <slot>|build <slot>|enqueue <slot>|retry|clear [all]|route [auto|wifi|4g]|pause [0|1]|mark <slot> <0-3|uploaded|pending|failed>\n"
            "      powersave [0|1] | wifi status | 4g status | sys | heapcheck\n");
 }
 
@@ -2633,6 +2633,22 @@ static void dispatch(char *cmd) {
         if (!sub || !strcmp(sub, "status")) {
             cloud_sync_dbg_status(out, sizeof out);
             printf("CLOUD %s\n", out);
+            return;
+        }
+        if (!strcmp(sub, "trackstatus")) {
+            char *buf = (char *)heap_caps_malloc(8192, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (!buf) { printf("CLOUD trackstatus oom\n"); return; }
+            buf[0] = 0;
+            cloud_sync_dbg_trackstatus(buf, 8192);
+            printf("%s", buf);
+            free(buf);
+            return;
+        }
+        if (!strcmp(sub, "synctracks")) {
+            char *a = strtok(NULL, " \t");
+            bool force = a && (!strcmp(a, "force") || !strcmp(a, "1"));
+            int rc = cloud_sync_dbg_synctracks(force, out, sizeof out);
+            printf("CLOUD synctracks rc=%d %s\n", rc, out);
             return;
         }
         if (!strcmp(sub, "register")) {

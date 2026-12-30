@@ -980,3 +980,72 @@ Error codes: `400 invalid_payload`, `401 device_auth_failed`, `403 forbidden`,
 - The existing crossing LED lap flash is reused as the visual t0 anchor; no extra
   start-line flash/marker is added. The start-screen clap slate still identifies the
   session code; `start_epoch + t0_offset_ms` gives the coarse absolute t0 time.
+
+
+### 11.7 Cloud Track Edit Sync (Web → Server → Device; App cloud-pull)
+
+Track geometry/start-line edits made in the account web (`PATCH /api/platform/devices/{uid}/tracks/{local_id}`)
+are authoritative cloud revisions and must be discoverable by the device without an
+inbound connection:
+
+- **Revision marker**: every successful web edit increments the track's
+  `version` (`track_version`) by 1, assigns a new `revision_id` UUID with
+  `parent_revision_id = previous revision_id`, writes the same `uuid/version/
+  revision_id/parent_revision_id` into `payload`, inserts a `track_revisions` row
+  (`created_by='web'`), and sets `tracks.uploaded_via='web'`. The payload also
+  contains computed WGS84 start-line fields `line_lat`, `line_lon` (degrees) and
+  `line_hdg` (radians, includes `reverse` and `start_offset`), plus optional `start`.
+- **Cloud state**: `GET /api/device/v2/devices/{uid}/state` keeps its shape and
+  extends each entry in `tracks` to:
+  `{"track_uuid":"…","local_id":17,"version":14,"revision_id":"…","name":"Lisu"}`.
+  `revision_id` is the modification marker the device compares with its local
+  track revision UUID. `local_id` is informational only (device store slots may
+  differ; always match by `track_uuid`).
+- **Track fetch**:
+  `GET /api/device/v2/devices/{uid}/tracks/{track_uuid}` with `X-Device-Secret`
+  (same auth as state; bound required → unbound `409 device_not_bound`; missing or
+  deleted `404 not_found`). Response `200`:
+  ```json
+  {"ok": true, "track": {
+    "local_id": 17, "track_uuid": "…", "name": "Lisu",
+    "version": 14, "revision_id": "…", "parent_revision_id": "…",
+    "content_hash": "sha256-hex", "updated_at": 1798560000,
+    "payload": {
+      "id": 17, "uuid": "…", "version": 14, "revision_id": "…",
+      "parent_revision_id": "…", "name": "Lisu", "geo": true,
+      "length_m": 443.2, "width": 5.0, "start_width": 14.2,
+      "start_f": 0.219, "start_offset": 1.4, "reverse": false,
+      "glat0": 31.1875, "glon0": 121.5013, "nscale": 0.009631008,
+      "nox": 0.803393, "noy": 0.493793,
+      "line_lat": 31.1875123, "line_lon": 121.5013456, "line_hdg": 1.2345,
+      "sections": [], "points": [[0.8153, 0.5061], "…"]
+    }
+  }}
+  ```
+  The payload is the canonical normalized track (`points` cyclic, ~480 points)
+  enriched with `line_lat/line_lon/line_hdg` if not already present. Body stays
+  below the device 64 KiB RX buffer (~15–20 KB per track).
+- **Device auto sync** (no user action): on boot / network-online and whenever
+  `/state` succeeds (existing 120 s bound poll), the device compares each cloud
+  `revision_id` with its local track `rev_id` (matched by `track_uuid`):
+  - equal → `SYNCED`;
+  - different and `cloud.version > local.revision` or (`cloud.version == local.revision`
+    and revision differs) → `UPDATE` (cloud wins) → download payload and apply;
+  - `cloud.version < local.revision` → `LOCAL_NEWER` (do not auto-downgrade local
+    track);
+  - no matching cloud `track_uuid` → `LOCAL_ONLY`;
+  - before a state response / unbound → `UNKNOWN`.
+  Applying a downloaded track preserves the local store slot (race logs reference
+  `track_slot`), local best/hasBest/lapTarget when absent, validates points/georef/
+  UUID/revision, updates flash track in place, refreshes `g.tracks[]` / current
+  engine track and map, and defers while a race/new-track recording is active.
+- **Manual sync**: account page PUSH triggers state+track sync; track list/detail
+  long-press PUSH triggers a manual force sync (downloads changed tracks even if
+  cloud version is lower; explicit user action). Track list/detail shows a sync
+  badge/status (`SYNCED`/`UPDATE`/`LOCAL`/`LOCAL NEWER`/`SYNCING`/`UNKNOWN`).
+- **Web edit authority**: direct device session uploads include a track snapshot
+  (`track`), but must not overwrite an existing cloud track with `uploaded_via='web'`
+  (web-edited geometry stays authoritative; session upload still succeeds).
+  `/api/phone/v1/devices/{uid}/snapshot` returns the updated track payload and
+  revision; Android's read-only snapshot refresh and iOS device load/pull-to-refresh
+  pick up the new track without any device HTTP call.

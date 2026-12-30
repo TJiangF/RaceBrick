@@ -9,6 +9,7 @@
 #define CLOUD_SYNC_ACCOUNT_MAX 40
 #include <stdint.h>
 #include "rb_uuid.h"
+#include "sim.h"
 
 enum {
     CLOUD_ST_UNSYNCED = 0,
@@ -57,6 +58,23 @@ void cloud_sync_request_register(void);
 void cloud_sync_retry_now(void);
 bool cloud_sync_take_toast(char *out, int cap);
 
+/* ---- Track revision sync (API_V2.md section 11.7) ---- */
+typedef enum {
+    CLOUD_TRACK_UNKNOWN = 0,
+    CLOUD_TRACK_SYNCED,
+    CLOUD_TRACK_UPDATE,
+    CLOUD_TRACK_SYNCING,
+    CLOUD_TRACK_LOCAL_ONLY,
+    CLOUD_TRACK_LOCAL_NEWER,
+} cloud_track_state_t;
+
+cloud_track_state_t cloud_sync_track_state(const track_t *t);
+const char *cloud_sync_track_state_name(cloud_track_state_t st);
+void cloud_sync_request_track_sync(bool force);
+bool cloud_sync_track_sync_busy(void);
+bool cloud_sync_track_sync_pending(void);
+uint32_t cloud_sync_track_ui_gen(void);
+
 /* Debug/bench helpers (used by dbgcon under ROW_DEBUG; never log secrets or
  * CSV/JSON bodies). */
 void cloud_sync_dbg_status(char *out, int cap);
@@ -73,3 +91,5 @@ void cloud_sync_dbg_set_pause(bool pause, char *msg, int cap);
 int  cloud_sync_dbg_mark(int raw_slot, int state, char *msg, int cap);
 int  cloud_sync_dbg_posttest(int bytes, int use_login, char *msg, int cap);
 void cloud_sync_dbg_set_prompt_net(int net, char *msg, int cap);
+int  cloud_sync_dbg_trackstatus(char *out, int cap);
+int  cloud_sync_dbg_synctracks(bool force, char *msg, int cap);

@@ -1134,6 +1134,7 @@ static uint32_t static_screen_key(scid_t id, bool *cacheable) {
         for (const char *p = acct; p && *p; p++) KH((uint8_t)*p);
         KH((int64_t)cloud_sync_last_sync_time());
         KH(cloud_sync_pending_count());
+        KH(cloud_sync_track_ui_gen());
         KH(netcfg_connected() ? 1 : 0);
         KH(ml307c_online() ? 1 : 0);
         return h;
@@ -1163,6 +1164,7 @@ static uint32_t static_screen_key(scid_t id, bool *cacheable) {
         KH(g.ntracks); KH(tstore_count()); KH(tstore_capacity());
         KH(g.theme_light); KH(g.ui_style); KH(g.set_lang);
         KH(track_img_generation());
+        KH(cloud_sync_track_ui_gen());
         for (int i = 0; i < g.ntracks; i++) {
             const track_t *t = &g.tracks[i];
             KH(t->store_slot); KH(t->revision);

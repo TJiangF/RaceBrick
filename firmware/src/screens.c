@@ -84,6 +84,7 @@ static bool  s_track_edit_from_menu;
 static bool  s_color_edit;
 static int   s_color_old_black = 50, s_color_old_near = 40;
 static void fit_text_width(char *out, int cap, const char *src, int max_w, int scale);
+static const char *cloud_track_ui_label(const track_t *t, uint16_t *col);
 static bool  s_sound_edit;
 static int   s_sound_old;
 static bool    s_race_save_ui_active;
@@ -1142,13 +1143,21 @@ static void render_track_grid(const char *title, int sel, bool edit_mode,
         gfx_text(tx, ty + 24, line, on ? PAL.text : PAL.dim, 2);
         gfx_text(tx, ty + 46, t->reverse ? "CCW" : "CW",
                  on ? PAL.text : PAL.dim, 2);
+        {
+            uint16_t sc = PAL.dim;
+            const char *sl = cloud_track_ui_label(t, &sc);
+            char fb[32];
+            fit_text_width(fb, sizeof fb, sl, CW - 12 - tx, 0);
+            gfx_text(tx, ty + 64, fb, sc, 0);
+        }
         if (on) gfx_text_right(CW - 14, y + (ph - 11) / 2, ">", PAL.cyan, 1);
     }
     /* Compact bottom strip: dim hints on the left, page + scroll marks right.
      * Keep the right side clear of the fixed bench FPS counter at the very
      * bottom-right corner (debug builds; 44 px on 480, same logical ratio). */
     const int by = CH - 15;
-    gfx_text(6, by, edit_mode ? "ROTATE  PUSH EDIT  BACK" : "ROTATE  PUSH OPEN  BACK",
+    gfx_text(6, by, edit_mode ? "ROTATE PUSH EDIT HOLD SYNC"
+                              : "ROTATE PUSH HOLD SYNC BACK",
              PAL.dim, 0);
     char page[16];
     snprintf(page, sizeof page, "%d/%d", sel + 1, g.ntracks);
@@ -1566,22 +1575,55 @@ static void render_account(void) {
         ccol = PAL.orange;
     }
 
-    const char *keys[4] = { "ACCOUNT", "DEVICE ID", "LAST SYNC", "CLOUD" };
-    const char *vals[4] = { status, cloud_sync_uid(), syncbuf, cl };
-    uint16_t vcols[4] = { scol, PAL.white, PAL.white, ccol };
-    const int y0 = (UI_W > 320) ? 34 : 30;
-    const int row_h = (UI_W > 320) ? 40 : 38;
-    for (int i = 0; i < 4; i++) {
+    int n_synced = 0, n_update = 0, n_syncing = 0, n_local = 0, n_newer = 0, n_unknown = 0;
+    for (int i = 0; i < g.ntracks; i++) {
+        switch (cloud_sync_track_state(&g.tracks[i])) {
+        case CLOUD_TRACK_SYNCED: n_synced++; break;
+        case CLOUD_TRACK_UPDATE: n_update++; break;
+        case CLOUD_TRACK_SYNCING: n_syncing++; break;
+        case CLOUD_TRACK_LOCAL_ONLY: n_local++; break;
+        case CLOUD_TRACK_LOCAL_NEWER: n_newer++; break;
+        default: n_unknown++; break;
+        }
+    }
+    char tr[40];
+    uint16_t tcol = PAL.dim;
+    if (cloud_sync_track_sync_busy() || n_syncing > 0) {
+        snprintf(tr, sizeof tr, "SYNCING...");
+        tcol = PAL.yellow;
+    } else if (n_update > 0) {
+        snprintf(tr, sizeof tr, "%d UPDATE", n_update);
+        tcol = PAL.yellow;
+    } else if (n_newer > 0) {
+        snprintf(tr, sizeof tr, "%d LOCAL NEWER", n_newer);
+        tcol = PAL.orange;
+    } else if (n_local > 0) {
+        snprintf(tr, sizeof tr, "%d LOCAL", n_local);
+        tcol = PAL.dim;
+    } else if (n_unknown > 0 || g.ntracks == 0) {
+        snprintf(tr, sizeof tr, "--");
+        tcol = PAL.dim;
+    } else {
+        snprintf(tr, sizeof tr, "%d SYNCED", n_synced);
+        tcol = PAL.green;
+    }
+
+    const char *keys[5] = { "ACCOUNT", "DEVICE ID", "LAST SYNC", "CLOUD", "TRACKS" };
+    const char *vals[5] = { status, cloud_sync_uid(), syncbuf, cl, tr };
+    uint16_t vcols[5] = { scol, PAL.white, PAL.white, ccol, tcol };
+    const int y0 = (UI_W > 320) ? 24 : 22;
+    const int row_h = 34;
+    for (int i = 0; i < 5; i++) {
         int y = y0 + i * row_h;
         int ph = row_h - 4;
         panel_box(10, y, CW - 20, ph, false, false);
-        gfx_text(20, y + 4, keys[i], PAL.dim, 0);
-        if (i == 2) gfx_text_right(CW - 18, y + 4, "UTC+8", PAL.dim, 0);
+        gfx_text(20, y + 2, keys[i], PAL.dim, 0);
+        if (i == 2) gfx_text_right(CW - 18, y + 2, "UTC+8", PAL.dim, 0);
         char vbuf[80];
         fit_text_width(vbuf, sizeof vbuf, vals[i], CW - 40, 1);
-        gfx_text(20, y + 17, vbuf, vcols[i], 1);
+        gfx_text(20, y + 16, vbuf, vcols[i], 1);
     }
-    hint_c("PUSH: REFRESH  BACK: EXIT", HINT_Y);
+    hint_c("PUSH: SYNC  BACK: EXIT", HINT_Y);
 }
 
 /* ================= FLASH MAP ================= */
@@ -2588,6 +2630,22 @@ static uint16_t vehicle_dark(int stored) {
     return v >= 0 && v < VEH_COUNT ? VEH_DARK[v] : PAL.panel;
 }
 
+static const char *cloud_track_ui_label(const track_t *t, uint16_t *col) {
+    cloud_track_state_t st = cloud_sync_track_state(t);
+    uint16_t c = PAL.dim;
+    switch (st) {
+    case CLOUD_TRACK_SYNCED: c = PAL.green; break;
+    case CLOUD_TRACK_UPDATE: c = PAL.yellow; break;
+    case CLOUD_TRACK_SYNCING: c = PAL.yellow; break;
+    case CLOUD_TRACK_LOCAL_ONLY: c = PAL.dim; break;
+    case CLOUD_TRACK_LOCAL_NEWER: c = PAL.orange; break;
+    default: c = PAL.dim; break;
+    }
+    if (col) *col = c;
+    return cloud_sync_track_state_name(st);
+}
+
+
 static void vehicle_logo(int x, int y, int w, int h, int type, bool on) {
     (void)on;
     if (type < 0 || type >= VEH_COUNT || w <= 0 || h <= 0) return;
@@ -2732,13 +2790,15 @@ static void render_track_detail(void) {
         }
     }
     const int list_top = 36;
-    const int list_bottom = CH - 76;
+    const int status_y = CH - 94;
+    const int list_bottom = status_y - 2;
     const int list_w = CW - rx - 8;
     if (nrows == 0) {
         gfx_text_center(rx + list_w / 2, list_top + 18, "NO BEST LAP", PAL.dim, 0);
     } else {
         int avail = list_bottom - list_top;
-        int row_h = (nrows <= 4) ? 28 : (avail / nrows);
+        int row_h = (nrows <= 4) ? (avail / nrows) : (avail / nrows);
+        if (row_h > 28) row_h = 28;
         if (row_h < 8) row_h = 8;
         int box_h = (row_h >= 24) ? row_h - 4 : (row_h >= 16 ? row_h - 2 : row_h - 1);
         int old_f1 = gfx_font_is_f1();
@@ -2821,12 +2881,20 @@ static void render_track_detail(void) {
         pt_t q = { mx * t->nscale + t->nox, my * t->nscale + t->noy };
         if (track_project(t, q, &sd, &dd)) start_pct = sd / (float)t->N;
     }
+    {
+        uint16_t cc = PAL.dim;
+        const char *cl = cloud_track_ui_label(t, &cc);
+        char raw[40], fb[40];
+        snprintf(raw, sizeof raw, "CLOUD: %s", cl);
+        fit_text_width(fb, sizeof fb, raw, CW - rx - 8, 0);
+        gfx_text(rx, status_y, fb, cc, 0);
+    }
     char startbuf[40];
     snprintf(startbuf, sizeof startbuf, "START %.1f%%  %s", start_pct * 100.0f,
              t->reverse ? "CCW" : "CW");
     gfx_text(rx, CH - 72, startbuf, PAL.dim, 0);
     blink_box(rx, CH - 54, CW - rx - 8, 20, "PUSH EDIT", PAL.cyan);
-    gfx_text_center(CW / 2, HINT_Y, "BACK EXIT", PAL.dim, 0);
+    gfx_text_center(CW / 2, HINT_Y, "PUSH EDIT - HOLD SYNC - BACK", PAL.dim, 0);
 }
 
 /* ================= START LINE EDIT ================= */
@@ -3097,6 +3165,11 @@ static pt_t s_hist_fit_pts[HIST_PREVIEW_PTS * 2];
 static pt_t s_hist_fb_trace[HIST_PREVIEW_PTS];
 static int s_hist_fb_n;
 static bool s_hist_fb_valid;
+
+void screens_tracks_changed(void) {
+    s_map_ready = false;
+    s_hist_prev_rec = -1;
+}
 
 static int hist_best_array_index(histrec_t *r) {
     if (!r || r->lapCount <= 0 || !r->lapTime) return -1;
@@ -6234,6 +6307,10 @@ void screens_handle(const event_t *ev) {
         break;
 
     case SC_TRACK_LIST:
+        if (ev->type == EV_LONG && (ev->button == BTN_PUSH || ev->button == BTN_OK)) {
+            cloud_sync_request_track_sync(false);
+            return;
+        }
         if ((d || lr) && g.ntracks) { track_grid_move(&g.cursor, g.ntracks, d, lr); return; }
         if (ev->type != EV_PRESS) return;
         if (ev->button == BTN_PUSH) {
@@ -6252,6 +6329,10 @@ void screens_handle(const event_t *ev) {
         break;
 
     case SC_TRACK_DETAIL:
+        if (ev->type == EV_LONG && (ev->button == BTN_PUSH || ev->button == BTN_OK)) {
+            cloud_sync_request_track_sync(false);
+            return;
+        }
         if (ev->type != EV_PRESS) return;
         if (ev->button == BTN_PUSH) app_go(SC_TRACK_START, 1);
         else if (ev->button == BTN_BACK) app_back();
@@ -6527,7 +6608,7 @@ void screens_handle(const event_t *ev) {
         if (ev->button == BTN_PUSH || ev->button == BTN_OK) {
             cloud_sync_request_register();
             cloud_sync_request_state();
-            app_toast("REFRESHING...");
+            cloud_sync_request_track_sync(false);
         } else if (ev->button == BTN_BACK) {
             app_back();
         }
