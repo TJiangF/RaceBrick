@@ -3,7 +3,7 @@
 - task-id: `2026-12-31-icm42670`
 - 主 session: `ses_d7c600d00ffeVQX5LRgfUBdWmk`
 - 允许修改范围：`/Users/tf/Documents/PlatformIO/Projects/RaceBrick/firmware/`（仅此目录；README 可改）
-- 状态: blocked（代码/编译/烧录完成；新板 ICM-42670-P 无 I2C ACK：0x08–0x77 全扫描、10k/100k/400k、bit-bang 正常/交换引脚均无任何 ACK，ESP I2C 空闲高电平且 bus reset 正常；硬件需检查 U1 是否贴装/供电 3V3/SCL(IO6)/SDA(IO5) 焊接；EC801E 回归全通过，`imu_ok=0 imu_chip=none` 待硬件恢复后复测）
+- 状态: done（更换 U1 ICM-42670-P 后真机验证通过：`ICM-42670 found @0x68 (WHO_AM_I=0x67)`/`ready`，boot zero `|a|=1.020g`，`calibrated`、`IMU CALIBRATED`、`screen=1 HOME`；`imu` `chip=ICM-42670 ok=1`，avg `|a|=1.021g`、gyro ~0.6dps、temp 34.5°C、cfg `±2g/±250dps`；默认 `IMU_ICM_*` 轴映射下重力≈+Z；`sys` `imu_ok=1 imu_chip=ICM-42670 phase=1 stable=1 ns=24`；原 U1 无 ACK 确认为单颗芯片/贴装问题）
 - 基线：main `4e3b8c3` + 本任务目录 `2026-12-31-ec801e-4g` 未提交改动（`ml307c.c/.h`、`dbgcon.c`、`app.c` 等，属本次新板 bring-up，保留并继续在此基础上改）
 - 新板：EC801E 4G + **ICM-42670-P IMU**；旧设备仍为 MPU6050 + ML307C。USB `/dev/cu.usbmodem1101`（用前先确认存在；若新板已烧录 2026-12-31 的固件）
 - **不切 Mac WiFi/不连 RaceBrick AP；不 git commit/push；不嵌套 subagent；只增量编译 `esp32-s3-devkitm-1-st7796-dbg`（保留调试日志：`SDKCONFIG_DEFAULTS=sdkconfig.debug.defaults`）**。
