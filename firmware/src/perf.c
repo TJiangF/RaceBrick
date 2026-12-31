@@ -78,11 +78,13 @@ void perf_trig_reset(perf_trig_t *t)
 
 bool perf_trig_start_ok(bool accel, float start_kmh, float speed_kmh)
 {
-    /* 0-100 (and custom ranges starting at 0) require a true standstill.
+    /* 0-100 (and custom ranges starting at 0) require standstill within
+     * +/-1.0 km/h (inclusive; >1.0 resets to WAIT_SPEED). GPS stationary
+     * jitter around 0/0.x/1 no longer breaks the arm state.
      * Custom accelerating ranges with start>0 must hold the configured start
      * speed (small tolerance); braking ranges must be at/above the start. */
     if (accel) {
-        if (start_kmh <= 0.0f) return speed_kmh <= PERF_ZERO_KMH;
+        if (start_kmh <= 0.0f) return fabsf(speed_kmh) <= PERF_ZERO_KMH;
         return fabsf(speed_kmh - start_kmh) <= PERF_ACCEL_START_TOL_KMH;
     }
     return speed_kmh >= start_kmh - PERF_DECEL_START_TOL_KMH;

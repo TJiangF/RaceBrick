@@ -25,7 +25,7 @@ void perf_snapshot_avg(perf_frame_t *out);
 /* Performance (0-100 / 100-0 / custom) launch trigger state machine.
  * Timing is supplied by the caller in milliseconds so the same code runs in
  * the UI frame loop and in the deterministic dbgcon perftrigtest self-test. */
-#define PERF_ZERO_KMH             0.5f
+#define PERF_ZERO_KMH             1.0f   /* accel start=0 tolerance: |speed| <= 1.0 km/h */
 #define PERF_ACCEL_START_TOL_KMH  1.0f
 #define PERF_DECEL_START_TOL_KMH  0.5f
 #define PERF_STILL_DEBOUNCE_MS    200

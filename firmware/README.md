@@ -51,7 +51,7 @@ pio device monitor -p /dev/cu.usbmodem* -b 115200         # USB 控制台日志�
 - 设置持久化（NVS）：主题/亮度/LED/声音/GPS 速率/省电模式（`psave`）等。
 - Debug 页：GPS 实时页（2 页，LEFT/RIGHT 切换，第 2 页按 SNR 排序卫星）、IMU DEBUG。
 - 性能测试页（RACE 菜单进入，旋转选择 0-100 / 100-0 / CUSTOM，PUSH 进入）：**0-100 km/h** 与 **100-0 km/h** 计时，GPS 速度判定完成。无 GPS fix 时无法 arm，会提示并可直接跳到 GPS 调试页。
-  - **触发规则**：0-100 与 custom `start=0` 加速类 arm 后必须 `spd <= 0.5 km/h` 连续保持 200ms 去抖，并采到前向 G 低于阈值（`gfwd < th`）的静止基线，之后前向 G **新鲜地**从 `< th` 跨到 `>= th`（上升沿，如 `0.05g → 0.20g`）才触发；速度一旦 `> 0.5 km/h`（如 1 km/h）立即重置等待/G 基线。custom 加速（`start>0`，如 20-100）要求速度保持在 start 附近 `±1.0 km/h`，同样保持 200ms + 低 G 基线 + 新鲜跨越阈值；速度离开容差即重置（停车 0 不会误触发）。减速类（100-0、custom `start>end`）对称：需 `spd >= start - 0.5 km/h` 连续保持 200ms、基线 `gfwd > -th`，再新鲜跌到 `<= -th` 触发；掉到起始速度以下即重置。移动中/停下瞬间残留的高 G（刹车残余）不会触发。
+  - **触发规则**：0-100 与 custom `start=0` 加速类 arm 后必须 `|spd| <= 1.0 km/h`（含 1.0 边界）连续保持 200ms 去抖，并采到前向 G 低于阈值（`gfwd < th`）的静止基线，之后前向 G **新鲜地**从 `< th` 跨到 `>= th`（上升沿，如 `0.05g → 0.20g`）才触发；速度一旦 `> 1.0` 或 `< -1.0 km/h`（如 1.1/1.2 km/h）立即重置等待/G 基线。custom 加速（`start>0`，如 20-100）要求速度保持在 start 附近 `±1.0 km/h`，同样保持 200ms + 低 G 基线 + 新鲜跨越阈值；速度离开容差即重置（停车 0 不会误触发）。减速类（100-0、custom `start>end`）对称：需 `spd >= start - 0.5 km/h` 连续保持 200ms、基线 `gfwd > -th`，再新鲜跌到 `<= -th` 触发；掉到起始速度以下即重置。移动中/停下瞬间残留的高 G（刹车残余）不会触发。
   - 前向 G 使用 `app_imu_axes` 车辆坐标系，**加速为正、刹车为负**，与 G meter FWD/REV 及 `IMU_GM_LONG_SIGN` 一致；PERF 页显示带符号实时 `G %+.2f / 阈值` 与 ARMED 子状态（`WAIT 0 KM/H` / `STILL` / `ACCEL!` / `WAIT START` / `HOLD SPEED` / `BRAKE!`）。同文件末尾“Performance 触发状态机修复”有完整常量与 `perftrigtest` 自检。
   - 没有防抖：单次采样超过阈值即触发（阈值可在 Settings → LAUNCH G 调整，如 0.10G）。
 - WiFi 配网（Settings → **WIFI SETUP**）：ESP32 常开 SoftAP `RaceBrick-xxxx`（密码 `racebrick`），手机连上后浏览器打开 `http://192.168.4.1`。
@@ -224,6 +224,13 @@ pio device monitor -p /dev/cu.usbmodem* -b 115200         # USB 控制台日志�
 - **轴映射**：`mpu6050_read()` 对 ICM 使用 `config.h` 新增的 `IMU_ICM_SIGN_X/Y/Z`、`IMU_ICM_SWAP_XY/XZ`（默认与 MPU6050 的 `IMU_SIGN_*`/`IMU_SWAP_*` 相同），MPU 仍用原 `IMU_SIGN_*`/`IMU_SWAP_*`；下游 `IMU_BUB_*`/`IMU_GM_*`、开机零点、G-meter、Performance 触发、race v4 G 采样和 rowing 均不变。若新板 ICM 封装朝向与旧板 MPU 不同，只调 `IMU_ICM_*` 即可，不影响旧板。
 - **UI/日志**：驱动启动日志 `mpu6050: MPU6050 found @0x68 (WHO_AM_I=0x68)` 或 `ICM-42670 found @0x68 (WHO_AM_I=0x67)`、`ICM-42670 ready (...)`；`app.c` 打印 `imu: IMU sensor: chip=ICM-42670 ok=1`；IMU CALIB 副标题动态显示 `ICM-42670 - 6-AXIS` / `MPU6050 - 6-AXIS`（中文 `ICM-42670 - 六轴`/`MPU6050 - 六轴`）；IMU DEBUG 页与 `g.status` 显示 `ICM-42670 OK / NOT FOUND`（旧板 `MPU6050 OK`；未检测到任何芯片时显示 `IMU NOT FOUND`）；`i18n.c` 增加 ICM-42670 / IMU 中英文条目；`rowing` 日志显示当前芯片名。
 - **调试命令**：`imu` 首行新增 `chip=ICM-42670|MPU6050`（保留 raw/avg/cfg/boot_ref 等字段；`cfg accel=0x.. (±2g ok)`、`cfg gyro=0x.. (±250dps ok)` 对两芯片均正确）；`sys` 的 imu 行新增 `imu_chip=ICM-42670|MPU6050|none`（保留 `imu_ok/frame_ok/boot_ref` 等）；`goto imu` 进入 IMU DEBUG 页。
+
+## Performance 加速起始容差 ±1 km/h（perf-accel-zero-tol 任务，2026-12-31）
+
+- `perf.h`：`PERF_ZERO_KMH` 由 `0.5f` 改为 `1.0f`（start=0 加速类起始容差）；`PERF_ACCEL_START_TOL_KMH=1.0f`（custom start>0）、`PERF_DECEL_START_TOL_KMH=0.5f`（减速类）、`PERF_STILL_DEBOUNCE_MS=200` 保持不变。
+- `perf.c`：`perf_trig_start_ok()` 加速 `start_kmh <= 0` 分支改为 `fabsf(speed_kmh) <= PERF_ZERO_KMH`（±1.0 km/h 内有效，含 1.0 边界；>1.0 或 <-1.0 立即 `WAIT_SPEED` 复位）。200ms 去抖、低 G 基线（`gfwd < th`）与新鲜跨越阈值触发逻辑不变；UI 预置文案 `ARMED - WAIT 0 KM/H` 保留。
+- `dbgcon perftrigtest`：C-move 改用 1.2 km/h 复位；D-jit 改为 0.9/1.0 km/h 保持 READY、1.1 km/h 复位；新增 H 用例覆盖 0/0.9/1.0/-0.9/-1.0 有效可触发与 1.1/-1.1 保持 WAIT_SPEED；A–G 其余用例保持。输出 `PERFTRIGTEST ok=1 cases=76 zero_kmh=1.0 accel_tol_kmh=1.0 decel_tol_kmh=0.5 debounce_ms=200`。
+- 现场验证：仅真机 `perftrigtest` 覆盖边界；若 GPS 无 fix 无法实车验证真实加速触发（见任务汇报）。
 
 ## 计时精度
 - MCU 侧：`esp_timer` **1 µs** 分辨率、单调递增，时间戳足够精确。
@@ -725,13 +732,13 @@ lat/lon ──geo_meters()──▶ 局部米制 (x=东, y=北)
 ## Performance 触发状态机修复（perf-trigger-fix 任务，2026-12-29）
 
 - **可测试状态机**：`perf.h`/`perf.c` 新增 `perf_trig_t` + `perf_trig_reset()` / `perf_trig_start_ok()` / `perf_trig_step(t, accel, start_kmh, th, speed_kmh, gfwd, now_ms)`；`screens.c` 的 `perf_update` 每帧只调用一次（去掉原 `speed_ready` 内 `for k<8` + `vTaskDelay(2)` 阻塞循环），只使用本帧刚读取的 `live_fwd`，不沿用历史 G。
-- **常量**：`PERF_ZERO_KMH = 0.5f`（start=0 加速类严格零速，>0.5 即移动）、`PERF_ACCEL_START_TOL_KMH = 1.0f`（custom 加速 `start>0` 的起始速度容差 `|spd-start| <= 1.0`）、`PERF_DECEL_START_TOL_KMH = 0.5f`（减速类起始速度容差）、`PERF_STILL_DEBOUNCE_MS = 200`（150–250ms 范围）。
+- **常量**：`PERF_ZERO_KMH = 1.0f`（start=0 加速类起始容差 `|speed| <= 1.0 km/h`，含 1.0 边界；>1.0 即移动重置，2026-12-31 perf-accel-zero-tol 由 0.5 调整）、`PERF_ACCEL_START_TOL_KMH = 1.0f`（custom 加速 `start>0` 的起始速度容差 `|spd-start| <= 1.0`）、`PERF_DECEL_START_TOL_KMH = 0.5f`（减速类起始速度容差）、`PERF_STILL_DEBOUNCE_MS = 200`（150–250ms 范围）。
 - **规则**：
-  - 加速类：`start==0` 时 `spd <= 0.5`，`start>0` 时 `|spd-start| <= 1.0` → 进入 `PERF_TRIG_STILL` 并计时；连续满足 200ms 且当前 `gfwd < th` 才进入 `PERF_TRIG_READY`（低 G 基线）；之后仅在 `gfwd >= th` 时触发一次并复位。若确认时/等待中 G 仍高（残留刹车 G），一直停在 `STILL`，必须等 G 先回到 `< th` 基线，再新一次升到 `>= th` 才触发。任何时刻速度满足条件失败立即 `WAIT_SPEED` 复位（计时与基线清空），重新满足需完整重走确认。
+  - 加速类：`start==0` 时 `|spd| <= 1.0`（含 1.0 边界；>1.0 复位），`start>0` 时 `|spd-start| <= 1.0` → 进入 `PERF_TRIG_STILL` 并计时；连续满足 200ms 且当前 `gfwd < th` 才进入 `PERF_TRIG_READY`（低 G 基线）；之后仅在 `gfwd >= th` 时触发一次并复位。若确认时/等待中 G 仍高（残留刹车 G），一直停在 `STILL`，必须等 G 先回到 `< th` 基线，再新一次升到 `>= th` 才触发。任何时刻速度满足条件失败立即 `WAIT_SPEED` 复位（计时与基线清空），重新满足需完整重走确认。
   - 减速类：`spd >= start - 0.5` 保持 200ms 且 `gfwd > -th` 建立基线 → `READY`；`gfwd <= -th` 触发；速度低于 `start - 0.5` 立即复位。
   - G 符号审计：`app_imu_axes` 的 forward = 车辆前向比力（加速为正、刹车为负），与 `IMU_GM_LONG_SIGN (+1, accelerating = +)`、G meter `gLong` FWD/REV 及 v4 race sample `g_long_mg` 一致；`perf_read_g2` 未反向，触发按加速 `+th` / 刹车 `-th` 判定。
 - **UI/重置**：`render_perf` ARMED 文案按 phase 显示：0-100/start=0 的 `ARMED - WAIT 0 KM/H` / `ARMED - STILL` / `ARMED - ACCEL!`；custom 加速 start>0 的 `ARMED - WAIT START` / `ARMED - HOLD SPEED` / `ARMED - ACCEL!`；减速 `WAIT START` / `HOLD SPEED` / `BRAKE!`（READY 绿色，其余黄色）；G 行改为带符号 `G %+.2f / 阈值`。进入/离开 `SC_PERF`、arm、cancel、完成、30s 超时、切换模式均 `perf_trig_reset`；`perfadd`/`perfake`/记录存储格式不变。
-- **自检**：`dbgcon perftrigtest`（ROW_DEBUG，help 已更新）用固定时间步覆盖 56 个样本：A 静止低 G 0.05→0.20 触发；B 15 km/h 高 G 不触发/停车残留 0.20 不触发/G 降 0.05 再升 0.20 触发；C 静止→1 km/h 重置且旧高 G 不得触发/重停基线后触发；D 去抖期内高 G 不触发、0.4 km/h 仍算静止、0.6 km/h 重置；E 100-0 在 120 km/h 保持后 -0.20 触发；F 80 km/h / 99.4 km/h 不触发并复位、重新保持 120 km/h 后 -0.20 触发；G custom 加速 20-100：保持 20 km/h 去抖+低 G 基线后 0.20 触发，speed=0 或 22 km/h 不触发并重置。输出 `PERFTRIGTEST ok=1 cases=56 zero_kmh=0.5 accel_tol_kmh=1.0 decel_tol_kmh=0.5 debounce_ms=200`（主机 harness 已验证）。
+- **自检**：`dbgcon perftrigtest`（ROW_DEBUG，help 已更新）用固定时间步覆盖：A 静止低 G 0.05→0.20 触发；B 15 km/h 高 G 不触发/停车残留 0.20 不触发/G 降 0.05 再升 0.20 触发；C 静止→1.2 km/h 重置且旧高 G 不得触发/重停基线后触发；D 去抖期内高 G 不触发、0.9/1.0 km/h 仍算静止（READY）、1.1 km/h 重置；E 100-0 在 120 km/h 保持后 -0.20 触发；F 80 km/h / 99.4 km/h 不触发并复位、重新保持 120 km/h 后 -0.20 触发；G custom 加速 20-100：保持 20 km/h 去抖+低 G 基线后 0.20 触发，speed=0 或 22 km/h 不触发并重置；H 加速 start=0 边界：0/0.9/1.0/-0.9/-1.0 km/h 均 READY 并可触发，1.1/-1.1 km/h 保持 WAIT_SPEED 并复位。输出 `PERFTRIGTEST ok=1 cases=76 zero_kmh=1.0 accel_tol_kmh=1.0 decel_tol_kmh=0.5 debounce_ms=200`（具体 cases 数以实机输出为准）。
 - **验证状态**：仅增量构建 `esp32-s3-devkitm-1-st7796-dbg`（SUCCESS，RAM 46.3% / Flash 73.1%，3,067,411 B，无 warning）。本轮构建时 `/dev/cu.usbmodem*` 未枚举（USB 设备不在线），尚未烧录真机；待设备在线后烧录 `/dev/cu.usbmodem1101` 并运行 `perftrigtest`/`sys`/`music verify`/`storinfo`/`heapcheck`/`slate preview` 及最终 HOME、保留 NVS 数据。
 
 ## Performance 页面 UI 优化（perf-ui 任务，2026-12-29）
@@ -746,7 +753,7 @@ lat/lon ──geo_meters()──▶ 局部米制 (x=东, y=北)
   - `perf_state==0/3`、cancel (PUSH)、30s 超时、完成 2→3、离开/重进 `SC_PERF` 恢复 `PAL.stage`。
 - **调试命令**：`dbgcon perfui <0|1|2|3>`（仅 ROW_DEBUG，RAM-only）：强制 `g.perf_state`（1/2/3 时置 `g.entered=true`；state2 设置 `perf_t0_us=now`，state3 设示例 `perf_time=12.345/dist=318`），不写 NVS/不新增 perf records；配合 `goto perf` 截图，`perfui 0` 恢复 state0。真实 GPS arm 逻辑/`perftrigtest` 未改。
 - **验证（`-st7796-dbg` 烧录 `/dev/cu.usbmodem1101` 等 IMU CALIBRATED；为 320×240 截图临时增量构建/烧录 `esp32-s3-devkitm-1-debug` 后已烧回 `-st7796-dbg`；未切 Mac WiFi/未连设备 AP）**：
-  - `perftrigtest` → `PERFTRIGTEST ok=1 cases=56 zero_kmh=0.5 accel_tol_kmh=1.0 decel_tol_kmh=0.5 debounce_ms=200`；
+  - `perftrigtest` → `PERFTRIGTEST ok=1 cases=76 zero_kmh=1.0 accel_tol_kmh=1.0 decel_tol_kmh=0.5 debounce_ms=200`（2026-12-31 零速容差改为 ±1.0 km/h 后用例扩展；旧基线为 cases=56/zero_kmh=0.5）；
   - 回归：`screen=1` HOME、`toast='IMU CALIBRATED'`；`POWER save=0 brightness=40(saved=40) led=20(saved=20)`；`out=SPEAKER saved_outmode=1`；`UISTYLE 1`/`LANG 0`/浅色；`cloud bound=1 account='admin' uploaded=4 net=wifi`；`VOL set=10`；`music verify ok=1 bytes=2112000 crc=3ed7d72a`；`storinfo` tracks 11/1008、race 19、logs 25、perf 0/1452；`heapcheck ok=1 int_free=9031 psram_free=5360888`；`tracklentest ok=1`；`slate preview` 正常（`/tmp/rb-song-shots/perfui_final_slate.png`）；无 panic/assert/WDT/BLE malloc。
   - 截图（`/tmp/rb-song-shots/`）：
     - 480×320 浅色 F1 EN：`perfui_light_f1_en_idle.png`、`perfui_light_f1_en_armed.png`、`perfui_light_f1_en_running.png`、`perfui_light_f1_en_done.png`、`perfui_light_f1_en_cancel_restored.png`；
