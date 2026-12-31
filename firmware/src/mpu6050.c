@@ -41,8 +41,8 @@ static bool icm_raw_read(int16_t *rax, int16_t *ray, int16_t *raz,
 }
 
 static bool icm_configure(void) {
-    /* Soft reset (SIGNAL_PATH_RESET bit4), wait >=10 ms. */
-    if (!wr(0x11, 0x10)) return false;
+    /* Soft reset (SIGNAL_PATH_RESET 0x02 bit4), wait >=10 ms. */
+    if (!wr(0x02, 0x10)) return false;
     vTaskDelay(pdMS_TO_TICKS(20));
     /* PWR_MGMT0: GYRO_MODE=3 (LN), ACCEL_MODE=3 (LN) -> 0x0F. */
     if (!wr(0x1F, 0x0F)) return false;

@@ -5,7 +5,7 @@
 
 ## 构建 / 烧录（USB Serial/JTAG）
 
-6.0 单板通过 ESP32-S3 原生 **USB Serial/JTAG**（`/dev/cu.usbmodem*`，端口重新枚举时编号会变）烧录与输出控制台日志；**UART0（IO43/IO44）专供 ML307C 4G 模块**，不再用于烧录/日志。`platformio.ini` 的 `upload_port`/`monitor_port` 留空自动探测，也可用 `/dev/cu.usbmodem*` 通配或实际端口。
+6.0 单板通过 ESP32-S3 原生 **USB Serial/JTAG**（`/dev/cu.usbmodem*`，端口重新枚举时编号会变）烧录与输出控制台日志；**UART0（IO43/IO44）专供 4G 模块（ML307C / Quectel EC801E-CN）**，不再用于烧录/日志。`platformio.ini` 的 `upload_port`/`monitor_port` 留空自动探测，也可用 `/dev/cu.usbmodem*` 通配或实际端口。
 
 ```bash
 cd firmware
@@ -30,7 +30,7 @@ pio device monitor -p /dev/cu.usbmodem* -b 115200         # USB 控制台日志�
 | IMU INT | 未接（`PIN_MPU_INT=-1`） |
 | GNSS NEO-M9N：ESP TX / ESP RX / TP(1PPS) | 9 / 10 / 18（`NEO-RX`=ESP TX，`NEO-TX`=ESP RX） |
 | RF 天线开关 U7 XAPE4259-S63 CTRL | 8（`RF_SWITCH`，0=内置天线，1=外接天线；默认 `RF_SWITCH_DEFAULT=0`） |
-| ML307C 4G 模块（UART0） | TX=43 / RX=44（115200 8N1） |
+| 4G 模块 ML307C / EC801E-CN（UART0） | TX=43 / RX=44（115200 8N1） |
 | 蜂鸣器 / NS8002 SOUND | 42（`PIN_BEE`；6.0 无 MCU mute，`PIN_MUTE=-1`） |
 | WS2812 LED_DI | 48（**14 颗** LED） |
 | VBAT 检测使能 / ADC | 47 / 2（使能拉高采样，ADC1_CH1，读数 ×2） |
@@ -217,7 +217,7 @@ pio device monitor -p /dev/cu.usbmodem* -b 115200         # USB 控制台日志�
 
 - **自动识别**：`mpu6050_init()` 在 I2C（`I2C_NUM_0`，SCL=IO6 / SDA=IO5，400 kHz）依次探测 0x68/0x69，读 `WHO_AM_I`（reg 0x75）：
   - `0x68` → **MPU6050**：原初始化/唤醒/100 ms 等待/8 帧丢弃流程完全保留；
-  - `0x67` → **TDK ICM-42670-P**：软复位 `SIGNAL_PATH_RESET(0x11)=0x10`（等 20 ms）→ `PWR_MGMT0(0x1F)=0x0F`（Gyro/Accel 低噪声，等 50 ms）→ `GYRO_CONFIG0(0x20)=0x69`（±250 dps，100 Hz）→ `ACCEL_CONFIG0(0x21)=0x69`（±2 g，100 Hz）→ 回读校验（失败重配一次）→ 等 8 帧（10 ms/帧）并校验加速度模长（0.25–4 g，防 0/饱和/异常）；
+  - `0x67` → **TDK ICM-42670-P**：软复位 `SIGNAL_PATH_RESET(0x02)=0x10`（等 20 ms）→ `PWR_MGMT0(0x1F)=0x0F`（Gyro/Accel 低噪声，等 50 ms）→ `GYRO_CONFIG0(0x20)=0x69`（±250 dps，100 Hz）→ `ACCEL_CONFIG0(0x21)=0x69`（±2 g，100 Hz）→ 回读校验（失败重配一次）→ 等 8 帧（10 ms/帧）并校验加速度模长（0.25–4 g，防 0/饱和/异常）；
   - 都未命中：记录两个地址的 `WHO_AM_I`，返回 false（`mpu6050_chip_name()="none"`）。
 - **数据/单位**：ICM 一次 burst 读 0x09 共 14 字节（大端）：`temp(2) + accel(6) + gyro(6)`（顺序与 MPU6050 0x3B 的 accel,temp,gyro 不同）；加速度 ±2 g = 16384 LSB/g、陀螺 ±250 dps = 131 LSB/dps（与 MPU6050 一致）；温度：MPU `raw/340+36.53`，ICM `raw/128+25`。
 - **API 兼容**：`mpu6050_init/present/read/read_raw_counts/get_accel_config/get_gyro_config` 签名/语义不变；`get_accel_config/get_gyro_config` 对 ICM 返回归一化的 MPU 风格 FS_SEL 字节（bits[4:3]：±2g→0/±4g→1/±8g→2/±16g→3；±250→0/±500→1/±1000→2/±2000→3），`dbgcon` 现有量程解析与显示保持正确。新增 `mpu6050_chip_name()`（`"MPU6050"`/`"ICM-42670"`/`"none"`）与 `mpu6050_chip()`（枚举 `MPU_CHIP_NONE/MPU_CHIP_MPU6050/MPU_CHIP_ICM42670`）。
