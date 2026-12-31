@@ -3,7 +3,7 @@
 - task-id: `2026-12-31-perf-accel-zero-tol`
 - 主 session: `ses_d7c600d00ffeVQX5LRgfUBdWmk`
 - 允许修改范围：`/Users/tf/Documents/PlatformIO/Projects/RaceBrick/firmware/`（仅此目录；README 可改）
-- 状态: partial（代码/README/增量编译/宿主机边界 harness 通过；烧录新板时 USB 端口消失导致真机验证待补；预期 `PERFTRIGTEST ok=1 cases=76 zero_kmh=1.0`、`sys` HOME/IMU CALIBRATED、`heapcheck ok=1`、`4g status` EC801E ONLINE）
+- 状态: done（2027-01-01 已随 newyear-boot-fx 构建烧录新板真机验证：`PERFTRIGTEST ok=1 cases=76 zero_kmh=1.0 accel_tol_kmh=1.0 decel_tol_kmh=0.5 debounce_ms=200`；`sys` `screen=1 HOME`/`toast='IMU CALIBRATED'`/`imu_ok=1 imu_chip=ICM-42670`；`heapcheck ok=1`；`4g status` `ONLINE model=EC801E baud=460800`；无 panic/WDT/BLE malloc）
 - 基线：main `a202dc5`；新板 `/dev/cu.usbmodem1101`（ICM-42670 已验证 `imu_chip=ICM-42670`/IMU CALIBRATED；EC801E 4G 正常；编码器 auto/4 边沿；不要改这些模块）
 - **不切 Mac WiFi/不连 RaceBrick AP；不 git commit/push；不嵌套 subagent；只增量编译 `esp32-s3-devkitm-1-st7796-dbg`（`SDKCONFIG_DEFAULTS=sdkconfig.debug.defaults` 保留日志）**。
 

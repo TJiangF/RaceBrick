@@ -23,6 +23,7 @@
 #include "cloud_sync.h"
 #include "discovery.h"
 #include "boot_logo.h"
+#include "splash_fx.h"
 #include "perf.h"
 #ifdef ROW_DEBUG
 #include "dbgcon.h"
@@ -64,10 +65,20 @@ static void selftest(void) {
 }
 #endif
 
-static void boot_splash(int brightness) {
+static void boot_splash(int brightness, bool boot_ps) {
     gfx_reset_view();
     gfx_set_offset(0, 0);
     gfx_set_scale(UI_SCALE);
+    /* New Year limited fireworks: only on normal boot when the local UTC+8
+     * date is Dec 31 .. Jan 2 (valid RTC required). Power-save boot and
+     * out-of-window dates keep the original static splash. */
+    if (!boot_ps && splash_fx_newyear_active()) {
+        lcd_set_brightness(brightness);
+        splash_fx_play();
+        return;
+    }
+    if (boot_ps) ESP_LOGI("splashfx", "skip (power-save boot)");
+    else ESP_LOGI("splashfx", "skip (date/time inactive)");
     gfx_clear(0);
     int lx = (UI_W - BOOT_LOGO_W) / 2;
     int ly = UI_H / 2 - 30 - BOOT_LOGO_H - 14;
@@ -89,7 +100,7 @@ void app_main(void) {
     bool boot_ps = app_power_save_boot_pref();
     lcd_init();
     gfx_init();
-    boot_splash(boot_ps ? POWER_SAVE_BRIGHTNESS : START_BRIGHTNESS);
+    boot_splash(boot_ps ? POWER_SAVE_BRIGHTNESS : START_BRIGHTNESS, boot_ps);
 #if LCD_SELFTEST
     gfx_reset_view();
     selftest();
@@ -217,7 +228,10 @@ void app_main(void) {
 #endif
 
         event_t ev;
-        while (input_pop(&ev)) app_dispatch(&ev);
+        while (input_pop(&ev)) {
+            if (splash_fx_holding()) splash_fx_hold(false);
+            app_dispatch(&ev);
+        }
 
         /* remote navigation commands from the phone (HTTP /api/control) */
         int rcmd = netcfg_take_cmd();
@@ -243,7 +257,7 @@ void app_main(void) {
         }
 
         app_update(dt);
-        if (!g_ui_freeze) {
+        if (!g_ui_freeze && !splash_fx_holding()) {
             int64_t render_start = esp_timer_get_time();
             bool screen_rendered = app_render();
             render_us = esp_timer_get_time() - render_start;

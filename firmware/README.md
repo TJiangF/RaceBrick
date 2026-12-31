@@ -231,6 +231,15 @@ pio device monitor -p /dev/cu.usbmodem* -b 115200         # USB 控制台日志�
 - `perf.c`：`perf_trig_start_ok()` 加速 `start_kmh <= 0` 分支改为 `fabsf(speed_kmh) <= PERF_ZERO_KMH`（±1.0 km/h 内有效，含 1.0 边界；>1.0 或 <-1.0 立即 `WAIT_SPEED` 复位）。200ms 去抖、低 G 基线（`gfwd < th`）与新鲜跨越阈值触发逻辑不变；UI 预置文案 `ARMED - WAIT 0 KM/H` 保留。
 - `dbgcon perftrigtest`：C-move 改用 1.2 km/h 复位；D-jit 改为 0.9/1.0 km/h 保持 READY、1.1 km/h 复位；新增 H 用例覆盖 0/0.9/1.0/-0.9/-1.0 有效可触发与 1.1/-1.1 保持 WAIT_SPEED；A–G 其余用例保持。输出 `PERFTRIGTEST ok=1 cases=76 zero_kmh=1.0 accel_tol_kmh=1.0 decel_tol_kmh=0.5 debounce_ms=200`。
 - 现场验证：仅真机 `perftrigtest` 覆盖边界；若 GPS 无 fix 无法实车验证真实加速触发（见任务汇报）。
+- **真机补验证（2027-01-01，-st7796-dbg 烧录 `/dev/cu.usbmodem1101`）**：`PERFTRIGTEST ok=1 cases=76 zero_kmh=1.0 accel_tol_kmh=1.0 decel_tol_kmh=0.5 debounce_ms=200`；`sys` `screen=1` HOME、`toast='IMU CALIBRATED'`、`imu_ok=1 imu_chip=ICM-42670`；`heapcheck ok=1`；`4g status` `ONLINE model=EC801E baud=460800`；无 panic/WDT/BLE malloc。现场 GPS 无 fix，实车加速触发仍由该自检覆盖。
+
+## 开机新年限定烟花（newyear-boot-fx 任务，2027-01-01）
+
+- **模块**：新增 `src/splash_fx.c/.h`（静态 BSS 粒子/星点/烟花表约 3.3 KB，不依赖 PSRAM/NVS/字体加载/网络/额外动画帧缓冲）；`main.c` 的 `boot_splash()` 仅调用该模块，正常日期静态 boot splash 内容/布局不变。
+- **自动触发条件**：`time(NULL)` 有效（≥ 2025-01-01 UTC，RTC 已由 4G/WiFi 校时或保持）且本地 **UTC+8 日期在 12 月 31 日 00:00 – 1 月 2 日 23:59**（`12-31`、`01-01`、`01-02`）。年号：12 月显示 `year+1`，1 月显示 `year`（其它日期/无效 RTC 的强制 preview 显示 upcoming year，RTC 无效 fallback 2027）。非窗口/无效时间/省电开机（`boot_ps`）不播放，保持原静态 splash；日志 `splashfx: active local=YYYY-MM-DD HH:MM active=1 year=YYYY frames=N dur=Nms` 或 `splashfx: skip (date/time inactive)` / `splashfx: skip (power-save boot)`。
+- **动画**：`SPLASH_FX_DURATION_MS=2800`（约 2.8 s，帧间隔目标 33 ms）；夜空深蓝黑 + 静态星点/地平线微光/像素城市剪影；5 组烟花（金/青白/红金/紫青/绿白，底部火箭+渐隐尾迹、白热核心闪光、放射爆炸、重力衰减、亮度衰减/闪烁/短拖尾）；`RACEBRICK`（顶部小字）+ 大号年份 `2027` + `HAPPY NEW YEAR`（0.3–0.75 s 渐显，带 1px 阴影，`gfx_set_font(0)` 像素字体）；逻辑坐标 `UI_W×UI_H` + `UI_SCALE` 适配 480×320（360×240 logical）与 320×240。动画中动态帧增量擦除/重绘，结束绘制干净最终定格帧并保持（随后进入 IMU 校准/主界面）。实测 ST7796 480×320：`frames=63 dur=2835ms`（约 22 fps，受全屏 27 ms flush + 绘制限制，目标帧间隔 33 ms）。
+- **调试命令（ROW_DEBUG，USB dbgcon）**：`splashfx`（打印当前 `time`/UTC+8 日期、valid、active、年号、窗口）；`splashfx preview`（强制播放 2.8 s 动画并停在最终帧；窗口外/RTC 无效也可用，日志记为 `preview`）；`splashfx at <ms>`（静态绘制指定时刻帧并 `lcd_flush`，0..2800 ms）；`splashfx off`（释放画面保持，恢复 UI 重绘；preview/at 会保持画面最多 30 s 或任意按键/`splashfx off` 解除，便于 `shot` 截图）。均不写 NVS/不改时间。
+- **真机验证（2027-01-01，RTC 2027-01-01 00:37 UTC+8）**：复位日志 `splashfx: active local=2027-01-01 00:37 active=1 year=2027 frames=63 dur=2835ms`（RTC 无效首启时为 `skip (date/time inactive)`，4G 校时后再次重启自动播放）；`splashfx` → `valid=1 local=2027-01-01 00:37 UTC+8 active=1 year=2027 window=12-31..01-02`；截图 `/tmp/rb-song-shots/splashfx_1200.png`、`/tmp/rb-song-shots/splashfx_1700.png`、`/tmp/rb-song-shots/splashfx_preview_final.png`（480×320 无溢出/乱码）；`sys` `screen=1 HOME`、`toast='IMU CALIBRATED'`、`imu_ok=1 imu_chip=ICM-42670`；`perftrigtest`/`heapcheck`/`4g status` 通过，无 panic/WDT/BLE malloc。
 
 ## 计时精度
 - MCU 侧：`esp_timer` **1 µs** 分辨率、单调递增，时间戳足够精确。

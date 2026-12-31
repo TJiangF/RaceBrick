@@ -14,6 +14,7 @@ typedef int dbgcon_unused_t;
 #include "row_store.h"
 #include "rowsim.h"
 #include "input.h"
+#include "splash_fx.h"
 #include "gps.h"
 #include "geo.h"
 #include "mpu6050.h"
@@ -118,7 +119,8 @@ static void cmd_help(void) {
            "      trackdetail <slot> [0|1] | tdir <0|1> | trackdetail restore\n"
            "      cloud status|trackstatus|synctracks [force]|register|state|upload <slot>|build <slot>|enqueue <slot>|retry|clear [all]|route [auto|wifi|4g]|pause [0|1]|mark <slot> <0-3|uploaded|pending|failed>\n"
            "      powersave [0|1] | wifi status | 4g status | sys | heapcheck\n"
-           "      enc [auto|2|4] | enctest\n");
+           "      enc [auto|2|4] | enctest\n"
+           "      splashfx [preview|at <ms>|off]\n");
 }
 
 static void cmd_row(void) {
@@ -1960,6 +1962,29 @@ static void dispatch(char *cmd) {
         return;
     }
     if (!strcmp(cmd, "enctest")) { cmd_enctest(); return; }
+    if (!strcmp(cmd, "splashfx")) {
+        char *a = strtok(NULL, " \t");
+        if (!a) {
+            char buf[160];
+            splash_fx_status(buf, sizeof buf);
+            printf("SPLASHFX %s\n", buf);
+        } else if (!strcmp(a, "preview")) {
+            splash_fx_preview();
+            printf("SPLASHFX preview done (final frame held; `splashfx off` to resume UI)\n");
+        } else if (!strcmp(a, "at")) {
+            char *m = strtok(NULL, " \t");
+            int ms = m ? atoi(m) : (SPLASH_FX_DURATION_MS / 2);
+            splash_fx_draw_at_ms(ms);
+            printf("SPLASHFX at ms=%d\n", ms < 0 ? 0 :
+                   (ms > SPLASH_FX_DURATION_MS ? SPLASH_FX_DURATION_MS : ms));
+        } else if (!strcmp(a, "off")) {
+            splash_fx_hold(false);
+            printf("SPLASHFX off\n");
+        } else {
+            printf("usage: splashfx [preview|at <ms>|off]\n");
+        }
+        return;
+    }
     if (!strcmp(cmd, "4g")) {
         char *sub = strtok(NULL, " \t");
         if (!sub) {
