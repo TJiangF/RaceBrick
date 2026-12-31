@@ -1,4 +1,5 @@
 #include "app.h"
+#include "input.h"
 #include "gfx.h"
 #include "lcd.h"
 #include "util.h"
@@ -1342,6 +1343,13 @@ static void settings_load(void) {
     if (nvs_get_i32(h, "pmode", &v) == ESP_OK) g.perf_mode = v < 0 ? 0 : (v > 2 ? 2 : v);
     if (nvs_get_i32(h, "pa", &v) == ESP_OK) g.perf_speed_a = v;
     if (nvs_get_i32(h, "pb", &v) == ESP_OK) g.perf_speed_b = v;
+    /* Encoder mode: 0=auto (4 edges/detent + legacy 2-edge auto-detect),
+     * 2 or 4 = manual override. Applied on the main task after NVS is ready. */
+    int enc_mode = 0;
+    if (nvs_get_i32(h, "encedges", &v) == ESP_OK) {
+        if (v == 2 || v == 4) enc_mode = (int)v;
+    }
+    input_set_encoder_mode(enc_mode);
     nvs_close(h);
 }
 
@@ -1374,6 +1382,7 @@ void app_save_settings(void) {
     nvs_set_i32(h, "pmode", g.perf_mode);
     nvs_set_i32(h, "pa", g.perf_speed_a);
     nvs_set_i32(h, "pb", g.perf_speed_b);
+    nvs_set_i32(h, "encedges", input_encoder_nvs_value());
     nvs_commit(h);
     nvs_close(h);
 }

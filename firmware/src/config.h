@@ -146,7 +146,13 @@
  *   PUSH / BACK tap -> BTN_PUSH / BTN_BACK
  *   HOME tap        -> BTN_HOME (global: home root / cancel overlay)
  * Hardware RC debounce is fitted; the scanner does edge detection at 1 kHz.
- * ENC_EDGES_PER_DETENT: quadrature edges per mechanical detent.
+ * New board 20-position encoder: 1 detent = full quadrature cycle = 4 AB
+ * edges (default ENC_EDGES_PER_DETENT=4). Legacy 2-edge/detent encoders are
+ * auto-detected while in auto mode (see input.c / `enc` / `enctest`):
+ * after >=100 ms silence with a monotonic 2-edge burst (acc == ±2), the
+ * runtime edge threshold switches to ENC_EDGES_LEGACY=2 and the residual
+ * 2 edges emit the first step. Manual override: `enc 2|4|auto` (NVS
+ * `encedges` 0=auto/2/4).
  * ENC_DIR: set to -1 if the encoder reads backwards on the 6.0 board. */
 #define BTN_ENABLE   1
 #define PIN_BTN_PUSH 16
@@ -155,7 +161,9 @@
 #define BTN_ACTIVE_LOW 1
 #define PIN_ENC_A     7
 #define PIN_ENC_B     15
-#define ENC_EDGES_PER_DETENT 2
+#define ENC_EDGES_PER_DETENT 4   /* 20-pos new board: 4 AB edges per detent */
+#define ENC_EDGES_LEGACY     2   /* old board: 2 AB edges per detent */
+#define ENC_AUTO_SETTLE_MS   100 /* silence window for legacy auto-detect */
 #define ENC_DIR       1
 /* Ignore input events for this long after the main loop starts (cold-power
  * button/encoder transients must never skip the boot IMU calibration screen). */

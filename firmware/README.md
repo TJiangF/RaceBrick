@@ -235,11 +235,12 @@ pio device monitor -p /dev/cu.usbmodem* -b 115200         # USB 控制台日志�
 
 - 6.0 只有三个按键 **HOME(IO17) / PUSH(IO16) / BACK(IO4)**（低有效，内部上拉）和一个正交编码器 **ROTA(IO7) / ROTB(IO15)**。
 - 输入层（`input.c`）把 6.0 硬件映射为原有逻辑按键事件，UI 代码无需区分硬件：
-  - 旋转编码器（每档 2 个边沿 `ENC_EDGES_PER_DETENT=2`）→ `BTN_UP` / `BTN_DOWN` 的 `EV_PRESS`（列表滚动、音量等）；
+  - 旋转编码器（新板 20 位/20 脉冲：每档 4 个 AB 边沿 `ENC_EDGES_PER_DETENT=4` 默认；旧板每档 2 边沿 `ENC_EDGES_LEGACY=2` 自动检测切换；见下文“编码器双版本自动兼容”）→ `BTN_UP` / `BTN_DOWN` 的 `EV_PRESS`（列表滚动、音量等）；
   - **按住 HOME + 旋转** → `BTN_LEFT` / `BTN_RIGHT` 的 `EV_PRESS`（Settings 数值调整、MEDIA 上一首/下一首、CONFIRM 选择、GPS DEBUG 翻页、PERF 模式、Track 起点编辑等）；
   - PUSH → `BTN_PUSH`（单击/长按/双击语义保留）；BACK → `BTN_BACK`；
   - HOME 单独短按（按住期间未旋转）→ 新增 `BTN_HOME`：overlay 打开时等同取消/否；比赛/录制页面（RACING / RACING_RECORDED / NEW TRACK / SECTION / REC PREVIEW / ROWING TRAIN）忽略；其他页面回到主页根并清空 back 栈。HOME 作为旋转修饰键时抬手不会额外回主页。
   - 旋转方向不对时把 `config.h` 的 `ENC_DIR` 改为 `-1`。
+  - **编码器双版本自动兼容**：默认 `auto`（新板 4 边沿/格 + 旧板 2 边沿/格自动检测）。`input.c` 的纯解码函数 `enc_process()`（1 kHz 扫描与 `enctest` 共用）在 `auto`、当前阈值 4、静默 ≥`ENC_AUTO_SETTLE_MS`（100 ms）且本次突发为单调 2 边沿（`acc==±2`、`burst_net==acc`、无边沿回退）时，判定为旧板 2 边沿/格：切到 `edges=2`、打印 `input: encoder legacy 2 edges/detent detected`，并把残留 ±2 边沿立即补发 1 个逻辑步（HOME+旋转→LEFT/RIGHT、普通旋转→UP/DOWN、`home_swallow` 语义不变）；新板 4 边沿/格 `acc` 归零不会触发。boot lock 期间边沿被丢弃不检测；`input_flush()`/`input_reset_encoder()` 只清 pending/acc/burst，不清已识别模式。手动覆盖：`enc [auto|2|4]`（`auto`=默认 4+自动检测；`2`/`4`=手动固定；NVS `rb/encedges` 0=auto/2/4，仅主任务/命令上下文读写，开机 `app_init` 的 `settings_load()` 加载）；`enctest` 台架自检模拟新板/旧板/方向/HOME+旋转/boot lock/reset 并打印 `enctest ok=1`。已知边界：新板若恰好在半格（2 边沿）停住超过 100 ms 可能误判旧板，可用 `enc 4` 手动覆盖恢复（`enc auto` 恢复自动）。
 - 仍有硬件 RC 防抖，固件只做 1 kHz 边沿扫描。
 - `SETTINGS > BTN DEBUG` 显示 HOME/PUSH/BACK 实时状态、ROTA/ROTB 原始电平、编码器计数与最近旋转方向（`ROT UP/DOWN` 或 `HOME+ROT LEFT/RIGHT`），并逐颗点亮 14 颗 LED 做追逐测试（`LED CHASE n/14`）。
 - `dbgcon` 的 `key`/`hold` 命令支持 `up/down/left/right/push/back/home`。

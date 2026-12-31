@@ -62,3 +62,53 @@ void input_debug(btn_debug_t *out);
 int  input_enc_dir_from_edges(int edges);
 int  input_take_encoder_delta(void);
 void input_reset_encoder(void);
+
+/* ---------------- quadrature encoder decoder (shared with `enctest`) ----
+ * Pure/deterministic: hardware scan feeds the sampled AB state every 1 ms
+ * via enc_process(); enctest feeds synthetic AB sequences through the exact
+ * same function. No GPIO/NVS/RTOS access inside these helpers. */
+#define ENC_MAX_STEPS 4
+typedef struct {
+    int prev;          /* previous 2-bit AB state (0..3) */
+    int acc;           /* quadrature edges not yet turned into a detent */
+    int edges;         /* current edges/detent: ENC_EDGES_PER_DETENT or 2 */
+    bool auto_mode;    /* legacy 2-edge auto-detect enabled */
+    int burst_net;     /* signed edge sum since last silence settle */
+    int burst_edges;   /* raw edge count since last silence settle */
+    int64_t last_edge_us;
+} enc_dec_t;
+
+typedef struct {
+    int eq;                       /* quadrature delta of this sample (0/±1) */
+    int steps[ENC_MAX_STEPS];     /* decoded detent steps, latest sample */
+    int nsteps;
+    bool legacy_switch;           /* switched to legacy 2 edges/detent now */
+} enc_result_t;
+
+void enc_dec_init(enc_dec_t *d, int edges, bool auto_mode, int init_state);
+/* Feed one AB sample (2-bit state) at now_us. locked=1 discards edges and
+ * clears pending/burst (boot lock). With eq==0 it also performs the silence
+ * settle and legacy 2-edge auto-detection. */
+void enc_process(enc_dec_t *d, int estate, int64_t now_us, bool locked,
+                 enc_result_t *res);
+/* Map a raw quadrature step (+1/-1) to a logical button event; applies
+ * ENC_DIR, HOME+rotate -> LEFT/RIGHT, otherwise UP/DOWN. Returns BTN_COUNT
+ * when rotation is swallowed (home_swallow). Sets *home_mod when HOME+rotate. */
+btn_id_t enc_map_step(int step, bool home, bool home_swallow, bool *home_mod);
+
+/* Runtime encoder config (main-loop / dbgcon context only; never NVS). */
+typedef struct {
+    int edges;
+    bool auto_mode;
+    int acc;
+    int burst_net;
+    int burst_edges;
+    int count;         /* accumulated raw quadrature edge count */
+    int pending;       /* input_take_encoder_delta() accumulator */
+} input_enc_info_t;
+
+void input_get_encoder_info(input_enc_info_t *out);
+/* mode: 0 = auto (default 4 + legacy auto-detect), 2 or 4 = manual override.
+ * Clears pending partial edges; never touches NVS. */
+void input_set_encoder_mode(int mode);
+int  input_encoder_nvs_value(void);   /* 0=auto, 2, 4 for NVS `encedges` */

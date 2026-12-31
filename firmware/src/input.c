@@ -4,13 +4,22 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_timer.h"
+#include "esp_log.h"
 
 #ifndef ENC_EDGES_PER_DETENT
-#define ENC_EDGES_PER_DETENT 2
+#define ENC_EDGES_PER_DETENT 4
+#endif
+#ifndef ENC_EDGES_LEGACY
+#define ENC_EDGES_LEGACY 2
+#endif
+#ifndef ENC_AUTO_SETTLE_MS
+#define ENC_AUTO_SETTLE_MS 100
 #endif
 #ifndef ENC_DIR
 #define ENC_DIR 1
 #endif
+
+#define ENC_SETTLE_US ((int64_t)ENC_AUTO_SETTLE_MS * 1000)
 
 typedef struct {
     bool  down;
@@ -40,11 +49,10 @@ static uint32_t s_lock_total_ms;
 static int s_drop_lock;
 static int s_drop_flush;
 static int s_drop_btn = -1;
-static int  s_enc_prev;
-static int  s_enc_count;
-static int  s_enc_pending;
-static int  s_enc_acc;      /* quadrature edges not yet turned into a detent */
+static int  s_enc_count;    /* accumulated raw quadrature edge count */
+static int  s_enc_pending;  /* input_take_encoder_delta() accumulator */
 static bool s_enc_a, s_enc_b;
+static enc_dec_t s_enc_dec; /* runtime decoder (edges/auto/acc/burst) */
 
 #if BTN_ENABLE
 static void input_scan_once(void);
@@ -64,6 +72,99 @@ static void emit_locked(ev_type_t type, btn_id_t b) {
     s_tail = nx;
 }
 
+/* ---------------- quadrature decoder (pure, shared with enctest) ------- */
+
+static int enc_abs_i(int v) { return v < 0 ? -v : v; }
+
+static int qdec_delta(int prev, int estate) {
+    static const int8_t qdec[16] = {
+         0, -1,  1,  0,
+         1,  0,  0, -1,
+        -1,  0,  0,  1,
+         0,  1, -1,  0,
+    };
+    if (prev < 0 || prev > 3 || estate < 0 || estate > 3) return 0;
+    return qdec[(prev << 2) | estate];
+}
+
+void enc_dec_init(enc_dec_t *d, int edges, bool auto_mode, int init_state) {
+    if (!d) return;
+    d->prev = init_state & 3;
+    d->acc = 0;
+    d->edges = (edges == ENC_EDGES_LEGACY) ? ENC_EDGES_LEGACY : ENC_EDGES_PER_DETENT;
+    d->auto_mode = auto_mode;
+    d->burst_net = 0;
+    d->burst_edges = 0;
+    d->last_edge_us = 0;
+}
+
+void enc_process(enc_dec_t *d, int estate, int64_t now_us, bool locked,
+                 enc_result_t *res) {
+    if (!d || !res) return;
+    res->eq = 0;
+    res->nsteps = 0;
+    res->legacy_switch = false;
+    int eq = qdec_delta(d->prev, estate);
+    d->prev = estate & 3;
+    res->eq = eq;
+    if (locked) {
+        /* Boot lock: absorb transients, discard edges and any partial burst. */
+        d->acc = 0;
+        d->burst_net = 0;
+        d->burst_edges = 0;
+        return;
+    }
+    if (eq != 0) {
+        if (d->burst_edges > 0 && now_us - d->last_edge_us >= ENC_SETTLE_US) {
+            d->burst_net = 0;
+            d->burst_edges = 0;
+        }
+        d->acc += eq;
+        d->burst_net += eq;
+        d->burst_edges++;
+        d->last_edge_us = now_us;
+        while (d->acc >= d->edges || d->acc <= -d->edges) {
+            int step = d->acc > 0 ? 1 : -1;
+            d->acc -= step * d->edges;
+            if (res->nsteps < ENC_MAX_STEPS) res->steps[res->nsteps++] = step;
+            else break;
+        }
+        return;
+    }
+    /* Silence settle: only act when a burst is pending. In auto mode with
+     * the default 4 edges/detent, a monotonic 2-edge burst (acc == ±2, same
+     * sign as net, no reversals) means a legacy 2-edge/detent encoder:
+     * switch to 2 and emit the residual step immediately. */
+    if (d->burst_edges > 0 && now_us - d->last_edge_us >= ENC_SETTLE_US) {
+        if (d->auto_mode && d->edges == ENC_EDGES_PER_DETENT &&
+            enc_abs_i(d->acc) == ENC_EDGES_LEGACY &&
+            d->burst_net == d->acc &&
+            enc_abs_i(d->burst_net) == d->burst_edges) {
+            d->edges = ENC_EDGES_LEGACY;
+            res->legacy_switch = true;
+            while (d->acc >= d->edges || d->acc <= -d->edges) {
+                int step = d->acc > 0 ? 1 : -1;
+                d->acc -= step * d->edges;
+                if (res->nsteps < ENC_MAX_STEPS) res->steps[res->nsteps++] = step;
+                else break;
+            }
+        }
+        d->burst_net = 0;
+        d->burst_edges = 0;
+    }
+}
+
+btn_id_t enc_map_step(int step, bool home, bool home_swallow, bool *home_mod) {
+    if (home_mod) *home_mod = false;
+    if (!step || home_swallow) return BTN_COUNT;
+    int dir = step * (ENC_DIR < 0 ? -1 : 1);
+    if (home) {
+        if (home_mod) *home_mod = true;
+        return dir > 0 ? BTN_RIGHT : BTN_LEFT;
+    }
+    return dir > 0 ? BTN_DOWN : BTN_UP;
+}
+
 void input_init(void) {
     for (int i = 0; i < BTN_COUNT; i++) {
         s_btn[i].down = false;
@@ -81,7 +182,9 @@ void input_init(void) {
     s_home_down = false;
     s_home_mod = false;
     s_home_swallow = false;
-    s_enc_acc = 0;
+    s_enc_pending = 0;
+    s_enc_count = 0;
+    enc_dec_init(&s_enc_dec, ENC_EDGES_PER_DETENT, true, 0);
     s_drop_lock = s_drop_flush = 0;
     s_drop_btn = -1;
     s_lock_total_ms = BOOT_INPUT_LOCK_MS;
@@ -127,10 +230,10 @@ void input_init(void) {
     }
     s_enc_a = !gpio_get_level((gpio_num_t)PIN_ENC_A);
     s_enc_b = !gpio_get_level((gpio_num_t)PIN_ENC_B);
-    s_enc_prev = (s_enc_a << 1) | s_enc_b;
+    enc_dec_init(&s_enc_dec, ENC_EDGES_PER_DETENT, true,
+                 (s_enc_a << 1) | s_enc_b);
     s_enc_count = 0;
     s_enc_pending = 0;
-    s_enc_acc = 0;
     xTaskCreate(button_task, "buttons", 3072, NULL, 5, NULL);
 #endif
 }
@@ -150,7 +253,9 @@ void input_flush(void) {
         s_btn[i].clickSuppressUs = 0;
     }
     s_enc_pending = 0;
-    s_enc_acc = 0;
+    s_enc_dec.acc = 0;
+    s_enc_dec.burst_net = 0;
+    s_enc_dec.burst_edges = 0;
     s_home_mod = false;
     if (s_raw[BTN_HOME]) {
         s_home_down = true;
@@ -315,8 +420,51 @@ int input_take_encoder_delta(void) {
 void input_reset_encoder(void) {
     portENTER_CRITICAL(&s_lock);
     s_enc_pending = 0;
-    s_enc_acc = 0;
+    s_enc_dec.acc = 0;
+    s_enc_dec.burst_net = 0;
+    s_enc_dec.burst_edges = 0;
     portEXIT_CRITICAL(&s_lock);
+}
+
+void input_get_encoder_info(input_enc_info_t *out) {
+    if (!out) return;
+    portENTER_CRITICAL(&s_lock);
+    out->edges = s_enc_dec.edges;
+    out->auto_mode = s_enc_dec.auto_mode;
+    out->acc = s_enc_dec.acc;
+    out->burst_net = s_enc_dec.burst_net;
+    out->burst_edges = s_enc_dec.burst_edges;
+    out->count = s_enc_count;
+    out->pending = s_enc_pending;
+    portEXIT_CRITICAL(&s_lock);
+}
+
+void input_set_encoder_mode(int mode) {
+    int edges = ENC_EDGES_PER_DETENT;
+    bool auto_mode = true;
+    if (mode == ENC_EDGES_LEGACY) {
+        edges = ENC_EDGES_LEGACY;
+        auto_mode = false;
+    } else if (mode == ENC_EDGES_PER_DETENT) {
+        edges = ENC_EDGES_PER_DETENT;
+        auto_mode = false;
+    } else if (mode != 0) {
+        return;
+    }
+    portENTER_CRITICAL(&s_lock);
+    s_enc_dec.edges = edges;
+    s_enc_dec.auto_mode = auto_mode;
+    s_enc_dec.acc = 0;
+    s_enc_dec.burst_net = 0;
+    s_enc_dec.burst_edges = 0;
+    portEXIT_CRITICAL(&s_lock);
+    ESP_LOGI("input", "encoder mode: edges=%d auto=%d", edges, auto_mode ? 1 : 0);
+}
+
+int input_encoder_nvs_value(void) {
+    input_enc_info_t i;
+    input_get_encoder_info(&i);
+    return i.auto_mode ? 0 : i.edges;
 }
 
 void input_debug(btn_debug_t *out) {
@@ -343,14 +491,10 @@ static void input_scan_once(void) {
     bool ea = !gpio_get_level((gpio_num_t)PIN_ENC_A);
     bool eb = !gpio_get_level((gpio_num_t)PIN_ENC_B);
     int estate = (ea << 1) | eb;
-    static const int8_t qdec[16] = {
-         0, -1,  1,  0,
-         1,  0,  0, -1,
-        -1,  0,  0,  1,
-         0,  1, -1,  0,
-    };
     int push_next = -1, back_next = -1;   /* -1 none, 0 release, 1 press */
-    bool locked = (esp_timer_get_time() < s_lock_until_us);
+    int64_t now_us = esp_timer_get_time();
+    bool locked = (now_us < s_lock_until_us);
+    bool legacy_switch = false;
 
     portENTER_CRITICAL(&s_lock);
     bool push_prev = s_logical[BTN_PUSH];
@@ -361,8 +505,9 @@ static void input_scan_once(void) {
     s_raw[BTN_HOME] = home;
     s_enc_a = ea; s_enc_b = eb;
 
-    int eq = qdec[(s_enc_prev << 2) | estate];
-    s_enc_prev = estate;
+    enc_result_t er;
+    enc_process(&s_enc_dec, estate, now_us, locked, &er);
+    int eq = er.eq;
     s_enc_count += eq;
 
     if (locked) {
@@ -383,32 +528,27 @@ static void input_scan_once(void) {
         s_logical[BTN_BACK] = back;
         /* Note: do not clear s_btn[] here; injected input_press()/release() is
          * filtered by app_dispatch's input_boot_locked() guard and counted in
-         * boot_cal ignored=..., while physical keys are suppressed above. */
+         * boot_cal ignored=..., while physical keys are suppressed above.
+         * enc_process(locked=1) already discarded acc/burst. */
         s_enc_pending = 0;
-        s_enc_acc = 0;
         portEXIT_CRITICAL(&s_lock);
         return;
     }
 
     s_enc_pending += eq;
-    s_enc_acc += eq;
 
     if (home && !s_home_down) s_home_mod = false;
 
-    /* One detent = ENC_EDGES_PER_DETENT quadrature edges. Each detent emits
-     * a logical EV_PRESS; rotation is not a held button (no LONG/REPEAT). */
-    while (s_enc_acc >= ENC_EDGES_PER_DETENT || s_enc_acc <= -ENC_EDGES_PER_DETENT) {
-        int step = s_enc_acc > 0 ? 1 : -1;
-        s_enc_acc -= step * ENC_EDGES_PER_DETENT;
-        int dir = step * (ENC_DIR < 0 ? -1 : 1);
-        if (s_home_swallow) continue;   /* ignore rotation while boot-held HOME */
-        if (home) {
-            s_home_mod = true;
-            emit_locked(EV_PRESS, dir > 0 ? BTN_RIGHT : BTN_LEFT);
-        } else {
-            emit_locked(EV_PRESS, dir > 0 ? BTN_DOWN : BTN_UP);
-        }
+    /* One detent = current runtime edge threshold (4 new board / 2 legacy);
+     * each detent emits a logical EV_PRESS (rotation is not held). Residual
+     * steps after legacy auto-switch are emitted in the same result. */
+    for (int i = 0; i < er.nsteps; i++) {
+        bool hmod = false;
+        btn_id_t b = enc_map_step(er.steps[i], home, s_home_swallow, &hmod);
+        if (hmod) s_home_mod = true;
+        if (b != BTN_COUNT) emit_locked(EV_PRESS, b);
     }
+    if (er.legacy_switch) legacy_switch = true;
 
     /* Plain HOME tap (released without rotating) -> BTN_HOME. */
     if (s_home_down && !home) {
@@ -428,6 +568,10 @@ static void input_scan_once(void) {
         back_next = back ? 1 : 0;
     }
     portEXIT_CRITICAL(&s_lock);
+
+    if (legacy_switch) {
+        ESP_LOGI("input", "encoder legacy 2 edges/detent detected");
+    }
 
     if (push_next == 1) input_press(BTN_PUSH);
     else if (push_next == 0) input_release(BTN_PUSH);

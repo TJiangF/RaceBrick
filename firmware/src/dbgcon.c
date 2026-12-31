@@ -117,7 +117,8 @@ static void cmd_help(void) {
            "      tracklen [all|slot] | tracklentest\n"
            "      trackdetail <slot> [0|1] | tdir <0|1> | trackdetail restore\n"
            "      cloud status|trackstatus|synctracks [force]|register|state|upload <slot>|build <slot>|enqueue <slot>|retry|clear [all]|route [auto|wifi|4g]|pause [0|1]|mark <slot> <0-3|uploaded|pending|failed>\n"
-           "      powersave [0|1] | wifi status | 4g status | sys | heapcheck\n");
+           "      powersave [0|1] | wifi status | 4g status | sys | heapcheck\n"
+           "      enc [auto|2|4] | enctest\n");
 }
 
 static void cmd_row(void) {
@@ -1484,6 +1485,186 @@ static void cmd_4g_navstatus(void) {
            nav_age_ms(), ml307c_online() ? 1 : 0, nav_force_4g() ? 1 : 0);
 }
 
+static void cmd_enc(const char *arg) {
+    if (arg && *arg) {
+        int mode;
+        if (!strcmp(arg, "auto")) mode = 0;
+        else if (!strcmp(arg, "2")) mode = 2;
+        else if (!strcmp(arg, "4")) mode = 4;
+        else {
+            printf("usage: enc [auto|2|4]\n");
+            return;
+        }
+        input_set_encoder_mode(mode);
+        app_save_settings();
+    }
+    input_enc_info_t ei;
+    input_get_encoder_info(&ei);
+    printf("ENC edges=%d auto=%d mode=%s acc=%d burst_net=%d burst_edges=%d count=%d pending=%d\n",
+           ei.edges, ei.auto_mode ? 1 : 0,
+           ei.auto_mode ? "auto" : (ei.edges == 2 ? "manual2" : "manual4"),
+           ei.acc, ei.burst_net, ei.burst_edges, ei.count, ei.pending);
+}
+
+static int et_edge(enc_dec_t *d, int *state, int dir, int64_t *t_us, bool locked,
+                   bool *sw) {
+    static const int cw_next[4]  = { 2, 0, 3, 1 };
+    static const int ccw_next[4] = { 1, 3, 0, 2 };
+    *state = dir > 0 ? cw_next[*state] : ccw_next[*state];
+    *t_us += 5000;   /* 5 ms per quadrature edge */
+    enc_result_t r;
+    enc_process(d, *state, *t_us, locked, &r);
+    if (r.legacy_switch && sw) *sw = true;
+    int sum = 0;
+    for (int i = 0; i < r.nsteps; i++) sum += r.steps[i];
+    return sum;
+}
+
+static int et_detent(enc_dec_t *d, int *state, int dir, int64_t *t_us, int nedges,
+                     bool locked, bool *sw) {
+    int total = 0;
+    for (int i = 0; i < nedges; i++)
+        total += et_edge(d, state, dir, t_us, locked, sw);
+    return total;
+}
+
+static void cmd_enctest(void) {
+    int fails = 0;
+    const int cases = 9;
+
+    /* 1. New board 20-pos encoder (4 edges/detent, auto): 3 CW detents. */
+    {
+        enc_dec_t d; enc_dec_init(&d, 4, true, 0);
+        int state = 0, det_ok = 1, total = 0; int64_t t = 0; bool sw = false;
+        for (int k = 0; k < 3; k++) {
+            int s = et_detent(&d, &state, +1, &t, 4, false, &sw);
+            if (s != 1) det_ok = 0;
+            total += s;
+        }
+        enc_result_t r;
+        enc_process(&d, state, t + 150000, false, &r);
+        bool ok = det_ok && total == 3 && !sw && !r.legacy_switch &&
+                  r.nsteps == 0 && d.edges == 4 && d.acc == 0;
+        printf("ENCTEST new4_cw detents=3 steps=%d per_detent_ok=%d switch=%d settle_switch=%d edges=%d ok=%d\n",
+               total, det_ok, sw ? 1 : 0, r.legacy_switch ? 1 : 0, d.edges, ok ? 1 : 0);
+        if (!ok) fails++;
+    }
+    /* 2. New board CCW 2 detents. */
+    {
+        enc_dec_t d; enc_dec_init(&d, 4, true, 0);
+        int state = 0, det_ok = 1, total = 0; int64_t t = 0; bool sw = false;
+        for (int k = 0; k < 2; k++) {
+            int s = et_detent(&d, &state, -1, &t, 4, false, &sw);
+            if (s != -1) det_ok = 0;
+            total += s;
+        }
+        enc_result_t r;
+        enc_process(&d, state, t + 150000, false, &r);
+        bool ok = det_ok && total == -2 && !sw && !r.legacy_switch &&
+                  d.edges == 4 && d.acc == 0;
+        printf("ENCTEST new4_ccw detents=2 steps=%d per_detent_ok=%d switch=%d ok=%d\n",
+               total, det_ok, sw ? 1 : 0, ok ? 1 : 0);
+        if (!ok) fails++;
+    }
+    /* 3. HOME+rotate -> LEFT/RIGHT, rotate -> UP/DOWN, swallow. */
+    {
+        bool mod = false;
+        bool ok = enc_map_step(+1, true, false, &mod) == BTN_RIGHT && mod
+               && enc_map_step(-1, true, false, &mod) == BTN_LEFT && mod
+               && enc_map_step(+1, false, false, &mod) == BTN_DOWN && !mod
+               && enc_map_step(-1, false, false, &mod) == BTN_UP && !mod
+               && enc_map_step(+1, true, true, &mod) == BTN_COUNT && !mod;
+        printf("ENCTEST map home_rotate=RIGHT/LEFT rotate=DOWN/UP swallow=1 ok=%d\n", ok ? 1 : 0);
+        if (!ok) fails++;
+    }
+    /* 4. Legacy 2-edge encoder, CW: no early switch, silence switches and
+     * emits the residual step, then each further detent = 1 step. */
+    {
+        enc_dec_t d; enc_dec_init(&d, 4, true, 0);
+        int state = 0; int64_t t = 0; bool sw = false;
+        int s1 = et_detent(&d, &state, +1, &t, 2, false, &sw);
+        bool no_early = (s1 == 0 && !sw && d.acc == 2 && d.burst_net == 2 && d.burst_edges == 2);
+        enc_result_t r;
+        enc_process(&d, state, t + 50000, false, &r);
+        no_early = no_early && r.nsteps == 0 && !r.legacy_switch && d.edges == 4;
+        enc_process(&d, state, t + 120000, false, &r);
+        bool first = (r.legacy_switch && r.nsteps == 1 && r.steps[0] == 1 &&
+                      d.edges == 2 && d.acc == 0);
+        t += 120000;
+        int s2 = et_detent(&d, &state, +1, &t, 2, false, &sw);
+        int s3 = et_detent(&d, &state, +1, &t, 2, false, &sw);
+        enc_process(&d, state, t + 120000, false, &r);
+        bool ok = no_early && first && s2 == 1 && s3 == 1 &&
+                  r.nsteps == 0 && !r.legacy_switch && d.edges == 2;
+        printf("ENCTEST legacy2_cw no_early=%d first_switch=1 residual_step=1 next=%d,%d edges=%d ok=%d\n",
+               no_early ? 1 : 0, s2, s3, d.edges, ok ? 1 : 0);
+        if (!ok) fails++;
+    }
+    /* 5. Legacy 2-edge CCW detection + direction. */
+    {
+        enc_dec_t d; enc_dec_init(&d, 4, true, 0);
+        int state = 0; int64_t t = 0; bool sw = false;
+        int s1 = et_detent(&d, &state, -1, &t, 2, false, &sw);
+        enc_result_t r;
+        enc_process(&d, state, t + 120000, false, &r);
+        bool ok = s1 == 0 && r.legacy_switch && r.nsteps == 1 && r.steps[0] == -1 &&
+                  d.edges == 2 && d.acc == 0 &&
+                  enc_map_step(r.steps[0], false, false, NULL) == BTN_UP;
+        printf("ENCTEST legacy2_ccw switch=%d step=%d edges=%d ok=%d\n",
+               r.legacy_switch ? 1 : 0, r.nsteps ? r.steps[0] : 0, d.edges, ok ? 1 : 0);
+        if (!ok) fails++;
+    }
+    /* 6. Manual `enc 4`: 2-edge burst never switches / emits. */
+    {
+        enc_dec_t d; enc_dec_init(&d, 4, false, 0);
+        int state = 0; int64_t t = 0; bool sw = false;
+        int s = et_detent(&d, &state, +1, &t, 2, false, &sw);
+        enc_result_t r;
+        enc_process(&d, state, t + 150000, false, &r);
+        bool ok = s == 0 && !sw && !r.legacy_switch && r.nsteps == 0 &&
+                  d.edges == 4 && d.acc == 2;
+        printf("ENCTEST manual4 no_switch=%d edges=%d acc=%d ok=%d\n",
+               r.legacy_switch ? 0 : 1, d.edges, d.acc, ok ? 1 : 0);
+        if (!ok) fails++;
+    }
+    /* 7. Manual `enc 2`: every 2 edges = 1 step immediately. */
+    {
+        enc_dec_t d; enc_dec_init(&d, 2, false, 0);
+        int state = 0; int64_t t = 0; bool sw = false;
+        int s1 = et_detent(&d, &state, +1, &t, 2, false, &sw);
+        int s2 = et_detent(&d, &state, -1, &t, 2, false, &sw);
+        bool ok = s1 == 1 && s2 == -1 && !sw && d.edges == 2 && d.acc == 0;
+        printf("ENCTEST manual2 step=%d,%d edges=%d ok=%d\n", s1, s2, d.edges, ok ? 1 : 0);
+        if (!ok) fails++;
+    }
+    /* 8. Boot lock discards edges and burst (no steps, no switch). */
+    {
+        enc_dec_t d; enc_dec_init(&d, 4, true, 0);
+        int state = 0; int64_t t = 0; bool sw = false;
+        int s = et_detent(&d, &state, +1, &t, 4, true, &sw);
+        bool locked_ok = (s == 0 && !sw && d.acc == 0 && d.burst_net == 0 &&
+                          d.burst_edges == 0 && d.edges == 4);
+        int s2 = et_detent(&d, &state, +1, &t, 4, false, &sw);
+        bool ok = locked_ok && s2 == 1;
+        printf("ENCTEST bootlock discard=%d after_unlock_step=%d ok=%d\n",
+               locked_ok ? 1 : 0, s2, ok ? 1 : 0);
+        if (!ok) fails++;
+    }
+    /* 9. input_reset_encoder clears pending/acc but keeps detected mode. */
+    {
+        input_enc_info_t before, after;
+        input_get_encoder_info(&before);
+        input_reset_encoder();
+        input_get_encoder_info(&after);
+        bool ok = before.edges == after.edges && before.auto_mode == after.auto_mode &&
+                  after.acc == 0 && after.pending == 0 && after.burst_edges == 0;
+        printf("ENCTEST reset_keeps_mode edges=%d auto=%d ok=%d\n",
+               after.edges, after.auto_mode ? 1 : 0, ok ? 1 : 0);
+        if (!ok) fails++;
+    }
+    printf("enctest ok=%d cases=%d failures=%d\n", fails == 0 ? 1 : 0, cases, fails);
+}
+
 static void cmd_imu(void) {
     if (!mpu6050_present()) {
         printf("IMU not present (chip=%s)\n", mpu6050_chip_name());
@@ -1729,6 +1910,12 @@ static void cmd_music_upload(uint32_t size, uint32_t expected_crc) {
 
 static void dispatch(char *cmd) {
     if (!strcmp(cmd, "help")) { cmd_help(); return; }
+    if (!strcmp(cmd, "enc")) {
+        char *a = strtok(NULL, " \t");
+        cmd_enc(a);
+        return;
+    }
+    if (!strcmp(cmd, "enctest")) { cmd_enctest(); return; }
     if (!strcmp(cmd, "4g")) {
         char *sub = strtok(NULL, " \t");
         if (!sub) {
