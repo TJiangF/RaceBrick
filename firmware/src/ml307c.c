@@ -38,6 +38,7 @@ static const char *TAG = "ml307c";
 #define ML307_HOST     "racebrick.tfworks.cn"
 #define ML307_TASK_STACK 16384
 #define ML307_BAUD_TARGET 921600
+#define EC801_BAUD_TARGET 460800   /* EC801E has no 921600 (AT+IPR=? marks it '*') */
 #define SPEED_BODY_CAP (128 * 1024)
 
 static const int PROBE_BAUDS[] = {
@@ -93,10 +94,14 @@ static volatile int s_baud = PIN_ML307_BAUD;
 static volatile bool s_reconnect_req;
 static volatile bool s_speedtest_running;
 static volatile bool s_speedtest_pending;
+static volatile int s_module = ML307C_MOD_UNKNOWN;   /* ml307c_module_t */
+static char s_model[24] = "-";
 static char s_dtu[24] = "-";
 static char s_link[32] = "-";
 static char s_ip[40] = "-";
 static char s_err[48] = "";
+/* EC801E: UART currently carries raw TCP bytes (AT+QIOPEN access_mode=2). */
+static volatile bool s_ec_data_mode;
 static int s_retry;
 static int64_t s_next_retry_us;
 static int64_t s_last_http_us;
@@ -738,6 +743,479 @@ static bool poll_dtu_link(int *csq_out) {
     return false;
 }
 
+/* ---------------- Quectel EC801E (-CN) support ----------------
+ * Quectel TCP/IP AT stack + TCP transparent mode (AT+QIOPEN ...,2 -> CONNECT).
+ * The ESP keeps the existing mbedtls/HTTP code on the raw UART pipe, exactly
+ * like the ML307C DTU path. AT text and TLS bytes share UART0, so the module
+ * must be switched back to command mode (+++ / AT+QICLOSE=0) before any AT
+ * job, reconnect or suspend. */
+
+static bool ec_is_module(void) { return s_module == ML307C_MOD_EC801E; }
+
+/* Exit TCP transparent mode ("+++" with >=1.1 s silence before and >=1 s
+ * after). Returns true when the module answers "AT" = OK afterwards.
+ * Tolerates modules that already left transparent mode (e.g. NO CARRIER). */
+static bool ec_leave_passthrough(void) {
+    if (!s_uart_ready) return false;
+    if (s_stop_req) return false;
+    at_delay(1100);
+    if (s_stop_req) return false;
+    at_flush_input();
+    uart_write_bytes(UART_4G, "+++", 3);
+    char buf[128];
+    int got = 0;
+    int64_t t0 = now_us();
+    while (!s_stop_req && now_us() - t0 < 1400000) {
+        if (got >= (int)sizeof(buf) - 1) break;
+        int n = uart_read_bytes(UART_4G, (uint8_t *)(buf + got),
+                                (size_t)(sizeof(buf) - 1 - got), pdMS_TO_TICKS(50));
+        if (n > 0) {
+            got += n;
+            buf[got] = 0;
+            if (strstr(buf, "OK")) break;
+        }
+    }
+    s_ec_data_mode = false;
+    /* Confirm command mode. If the module was already in command mode the
+     * "+++" bytes form an unterminated AT line, so the first AT may report
+     * ERROR; retry once and finally clear the line with CRLF. */
+    for (int attempt = 0; attempt < 3 && !s_stop_req; attempt++) {
+        if (attempt == 2) {
+            uart_write_bytes(UART_4G, "\r\n", 2);
+            at_delay(150);
+        }
+        int m = at_cmd("AT", buf, sizeof buf, 650);
+        if (m > 0 && at_has_ok(buf)) return true;
+    }
+    return false;
+}
+
+/* Recovery when the ESP was reset/reflashed while EC801E stayed in
+ * transparent mode (probe sees no AT reply): try +++ on the likely bauds. */
+static bool ec_recovery_probe(int *found) {
+    static const int cand[] = { 115200, 460800, 230400, 921600 };
+    for (unsigned i = 0; i < sizeof(cand) / sizeof(cand[0]); i++) {
+        if (s_stop_req) return false;
+        if (!set_baud(cand[i])) continue;
+        if (ec_leave_passthrough()) {
+            if (found) *found = cand[i];
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool ec_wait_pin_ready(int timeout_ms) {
+    int64_t t0 = now_us();
+    for (;;) {
+        if (s_stop_req) return false;
+        char buf[192];
+        int n = at_cmd("AT+CPIN?", buf, sizeof buf, 1200);
+        if (n > 0 && strstr(buf, "READY")) return true;
+        if (now_us() - t0 >= (int64_t)timeout_ms * 1000) return false;
+        at_delay(1000);
+    }
+}
+
+/* Parse "+CEREG: <n>,<stat>[...]" / "+CGREG: ..." -> stat (or -1). */
+static int ec_parse_reg_stat(const char *reply) {
+    if (!reply) return -1;
+    const char *p = strstr(reply, "+CEREG:");
+    if (!p) p = strstr(reply, "+CGREG:");
+    if (!p) return -1;
+    p = strchr(p, ':');
+    if (!p) return -1;
+    p++;
+    while (*p == ' ') p++;
+    if (!isdigit((unsigned char)*p)) return -1;
+    while (isdigit((unsigned char)*p)) p++;
+    if (*p != ',') return -1;
+    p++;
+    while (*p == ' ') p++;
+    if (!isdigit((unsigned char)*p)) return -1;
+    return atoi(p);
+}
+
+static bool ec_wait_registered(int timeout_ms) {
+    int64_t t0 = now_us();
+    int64_t last_csq = 0;
+    while (!s_stop_req) {
+        char buf[256];
+        at_cmd("AT+CEREG?", buf, sizeof buf, 1200);
+        int stat = ec_parse_reg_stat(buf);
+        if (stat != 1 && stat != 5) {
+            at_cmd("AT+CGREG?", buf, sizeof buf, 1200);
+            int s2 = ec_parse_reg_stat(buf);
+            if (s2 == 1 || s2 == 5) stat = s2;
+        }
+        if (stat == 1 || stat == 5) {
+            ESP_LOGI(TAG, "EC801E registered (stat=%d)", stat);
+            return true;
+        }
+        if (now_us() - last_csq >= 2000000LL) {
+            last_csq = now_us();
+            at_cmd("AT+CSQ", buf, sizeof buf, 1200);
+            int c = at_parse_csq(buf);
+            if (c >= 0) s_csq = c;
+        }
+        if (now_us() - t0 >= (int64_t)timeout_ms * 1000) return false;
+        at_delay(1000);
+    }
+    return false;
+}
+
+static bool ec_pdp_active(char *ip, int cap) {
+    char buf[384];
+    int n = at_cmd("AT+QIACT?", buf, sizeof buf, 2000);
+    if (n <= 0) return false;
+    const char *p = strstr(buf, "+QIACT: 1,1");
+    if (!p) return false;
+    if (ip && cap > 0) {
+        ip[0] = 0;
+        parse_ipv4(p, ip, cap);
+        if (!ip[0]) snprintf(ip, (size_t)cap, "-");
+    }
+    return true;
+}
+
+static bool ec_activate_pdp(void) {
+    char ip[40];
+    if (ec_pdp_active(ip, sizeof ip)) {
+        set_info_str(s_ip, sizeof s_ip, ip);
+        return true;
+    }
+    char buf[384];
+    int n = at_cmd("AT+QIACT=1", buf, sizeof buf, 30000);
+    bool ok = n > 0 && at_has_ok(buf);
+    if (ok && ec_pdp_active(ip, sizeof ip)) {
+        set_info_str(s_ip, sizeof s_ip, ip);
+        return true;
+    }
+    if (!ok && ec_pdp_active(ip, sizeof ip)) {
+        set_info_str(s_ip, sizeof s_ip, ip);
+        return true;
+    }
+    ESP_LOGW(TAG, "EC801E QIACT failed; QIDEACT + retry");
+    at_cmd("AT+QIDEACT=1", buf, sizeof buf, 10000);
+    at_delay(500);
+    n = at_cmd("AT+QIACT=1", buf, sizeof buf, 30000);
+    ok = n > 0 && at_has_ok(buf);
+    bool act = ec_pdp_active(ip, sizeof ip);
+    if (ok && !act) act = ec_pdp_active(ip, sizeof ip);
+    if (act) {
+        set_info_str(s_ip, sizeof s_ip, ip);
+        return true;
+    }
+    return false;
+}
+
+/* Optional runtime speed-up to 460800 (never 921600; not saved with &W, so
+ * after a module reset it falls back to 115200 and probe_any_baud finds it). */
+static bool ec_set_baud_460800(void) {
+    if (s_baud == EC801_BAUD_TARGET) return true;
+    int old = s_baud;
+    char buf[128];
+    int n = at_cmd("AT+IPR=460800", buf, sizeof buf, 1500);
+    if (!(n > 0 && at_has_ok(buf))) {
+        ESP_LOGW(TAG, "AT+IPR 460800 rejected");
+        return false;
+    }
+    at_delay(500);
+    if (!set_baud(EC801_BAUD_TARGET)) {
+        set_baud(old);
+        return false;
+    }
+    at_delay(400);
+    for (int i = 0; i < 4 && !s_stop_req; i++) {
+        n = at_cmd("AT", buf, sizeof buf, 700);
+        if (n > 0 && at_has_ok(buf)) {
+            ESP_LOGI(TAG, "baud -> %d (applied)", EC801_BAUD_TARGET);
+            return true;
+        }
+        at_delay(200);
+    }
+    ESP_LOGW(TAG, "AT @460800 verify failed; trying %d", old);
+    set_baud(old);
+    n = at_cmd("AT", buf, sizeof buf, 700);
+    if (n > 0 && at_has_ok(buf)) return false;
+    set_baud(EC801_BAUD_TARGET);
+    return false;
+}
+
+static void ec_qi_close(int wait_ms) {
+    if (!s_uart_ready || s_stop_req) return;
+    char buf[128];
+    int n = at_cmd("AT+QICLOSE=0", buf, sizeof buf, wait_ms);
+    if (n <= 0) ESP_LOGW(TAG, "QICLOSE no reply");
+}
+
+/* AT+QIOPEN with access_mode=2 (transparent): wait for CONNECT/ERROR or
+ * "+QIOPEN: 0,<err>". Success puts the UART in raw TCP data mode. */
+static bool ec_qiopen(int timeout_ms, char *why, int why_cap) {
+    if (!s_uart_ready || s_stop_req) return false;
+    if (why && why_cap > 0) why[0] = 0;
+    at_flush_input();
+    const char *cmd = "AT+QIOPEN=1,0,\"TCP\",\"" ML307_HOST "\",443,0,2\r\n";
+    uart_write_bytes(UART_4G, cmd, strlen(cmd));
+    char buf[384];
+    int got = 0;
+    int64_t t0 = now_us();
+    while (!s_stop_req && now_us() - t0 < (int64_t)timeout_ms * 1000) {
+        if (got >= (int)sizeof(buf) - 1) break;
+        int n = uart_read_bytes(UART_4G, (uint8_t *)(buf + got),
+                                (size_t)(sizeof(buf) - 1 - got), pdMS_TO_TICKS(100));
+        if (n <= 0) continue;
+        got += n;
+        buf[got] = 0;
+        if (strstr(buf, "CONNECT")) {
+            s_ec_data_mode = true;
+            return true;
+        }
+        if (strstr(buf, "ERROR")) {
+            if (why && why_cap > 0) snprintf(why, (size_t)why_cap, "QIOPEN error");
+            return false;
+        }
+        const char *q = strstr(buf, "+QIOPEN:");
+        if (q) {
+            const char *c = strchr(q + 8, ',');
+            if (c) {
+                int err = atoi(c + 1);
+                if (err != 0) {
+                    if (why && why_cap > 0)
+                        snprintf(why, (size_t)why_cap, "QIOPEN err=%d", err);
+                    return false;
+                }
+            }
+        }
+    }
+    if (s_stop_req) return false;
+    if (why && why_cap > 0) snprintf(why, (size_t)why_cap, "QIOPEN timeout");
+    return false;
+}
+
+/* Identify ML307C vs Quectel EC801E after AT OK (ATE0). Read-only commands
+ * with short timeouts and tolerance for ERROR/no reply; defaults to ML307C. */
+static void identify_module(void) {
+    char cgmi[192] = "";
+    char ati[384] = "";
+    bool q = false;
+    const char *src = "default";
+    int n = at_cmd("AT+CGMI", cgmi, sizeof cgmi, 1000);
+    if (n > 0 && (ci_find(cgmi, "quectel") || ci_find(cgmi, "ec801") ||
+                  ci_find(cgmi, "ec800") || ci_find(cgmi, "ec600"))) {
+        q = true;
+        src = "CGMI";
+    }
+    if (!q) {
+        n = at_cmd("ATI", ati, sizeof ati, 1000);
+        if (n > 0 && (ci_find(ati, "quectel") || ci_find(ati, "ec801") ||
+                      ci_find(ati, "ec800") || ci_find(ati, "ec600"))) {
+            q = true;
+            src = "ATI";
+        }
+    }
+    int kind = ML307C_MOD_ML307C;
+    const char *model = "ML307C";
+    if (q) {
+        kind = ML307C_MOD_EC801E;
+        model = "EC801E";
+        static const char *ec_models[] = {
+            "EC801E", "EC800E", "EC600E", "EC800Z", "EC801", "EC800", "EC600",
+        };
+        for (unsigned i = 0; i < sizeof(ec_models) / sizeof(ec_models[0]); i++) {
+            if (ci_find(ati, ec_models[i]) || ci_find(cgmi, ec_models[i])) {
+                model = ec_models[i];
+                break;
+            }
+        }
+    }
+    s_module = kind;
+    if (xSemaphoreTake(s_info_mtx, pdMS_TO_TICKS(20)) == pdTRUE) {
+        snprintf(s_model, sizeof s_model, "%s", model);
+        xSemaphoreGive(s_info_mtx);
+    }
+    ESP_LOGI(TAG, "identify: model=%s mod=%s src=%s",
+             model, ml307c_module_name(kind), src);
+}
+
+static bool connect_ec801e(void) {
+    char buf[384], sum[64];
+    if (s_stop_req) return false;
+    set_state(ML307C_CONFIGURING);
+    s_ec_data_mode = false;
+    at_cmd("ATE0", buf, sizeof buf, 600);
+    /* Close any stale socket left by a previous session (safe in command mode). */
+    at_cmd("AT+QICLOSE=0", buf, sizeof buf, 6000);
+    at_flush_input();
+
+    if (!ec_wait_pin_ready(30000)) {
+        if (s_stop_req) return false;
+        set_state(ML307C_OFFLINE);
+        set_err("SIM not ready");
+        ESP_LOGW(TAG, "EC801E SIM not ready (CPIN)");
+        return false;
+    }
+    ESP_LOGI(TAG, "EC801E SIM ready");
+
+    int n = at_cmd("AT+QICSGP=1", buf, sizeof buf, 1500);
+    if (n <= 0 || !strstr(buf, "CMIOT")) {
+        n = at_cmd("AT+QICSGP=1,1,\"CMIOT\",\"\",\"\",1", buf, sizeof buf, 1600);
+        at_summary(buf, sum, sizeof sum);
+        ESP_LOGI(TAG, "cfg QICSGP %s", n > 0 ? (at_has_ok(buf) ? "ok" : sum) : "(no reply)");
+    } else {
+        ESP_LOGI(TAG, "cfg QICSGP already CMIOT");
+    }
+
+    if (!ec_wait_registered(60000)) {
+        if (s_stop_req) return false;
+        set_state(ML307C_OFFLINE);
+        set_err("not registered");
+        ESP_LOGW(TAG, "EC801E not registered (CEREG/CGREG timeout)");
+        return false;
+    }
+    n = at_cmd("AT+CSQ", buf, sizeof buf, 1200);
+    {
+        int c = at_parse_csq(buf);
+        if (c >= 0) s_csq = c;
+    }
+    ESP_LOGI(TAG, "EC801E CSQ %d", s_csq);
+
+    if (!ec_activate_pdp()) {
+        if (s_stop_req) return false;
+        set_state(ML307C_OFFLINE);
+        set_err("PDP not active");
+        ESP_LOGW(TAG, "EC801E PDP not active");
+        return false;
+    }
+    ESP_LOGI(TAG, "EC801E PDP active ip=%s", s_ip);
+
+    ec_set_baud_460800();
+
+    char why[40];
+    if (!ec_qiopen(20000, why, sizeof why)) {
+        if (s_stop_req) return false;
+        ec_qi_close(3000);
+        set_state(ML307C_OFFLINE);
+        char e[48];
+        snprintf(e, sizeof e, "%s", why[0] ? why : "QIOPEN failed");
+        set_err(e);
+        ESP_LOGW(TAG, "EC801E TCP open failed (%s)", e);
+        return false;
+    }
+    s_ec_data_mode = true;
+    set_info_str(s_dtu, sizeof s_dtu, "PDP");
+    set_info_str(s_link, sizeof s_link, ML307_HOST ":443");
+    s_at_ok = true;
+    tls_flush_twice();
+    s_last_http_us = now_us();
+    s_last_idle_poll_us = now_us();
+    set_state(ML307C_ONLINE);
+    set_err("");
+    ESP_LOGI(TAG, "online: EC801E TCP %s:443 ip=%s csq=%d baud=%d",
+             ML307_HOST, s_ip, s_csq, s_baud);
+    return true;
+}
+
+static bool ec_cfun_reset(void) {
+    char buf[192];
+    if (s_stop_req) return false;
+    int n = at_cmd("AT+CFUN=1,1", buf, sizeof buf, 2000);
+    if (!(n > 0 && at_has_ok(buf))) return false;
+    ESP_LOGI(TAG, "EC801E CFUN=1,1 reset, waiting for boot");
+    at_delay(3000);
+    bool ok = false;
+    int64_t t0 = now_us();
+    while (!s_stop_req && now_us() - t0 < 15000000LL) {
+        n = at_cmd("AT", buf, sizeof buf, 700);
+        if (n > 0 && at_has_ok(buf)) { ok = true; break; }
+        at_delay(1000);
+    }
+    if (!ok) {
+        int fb = 0;
+        if (probe_any_baud(&fb)) {
+            s_baud = fb;
+            ok = true;
+        }
+    }
+    return ok;
+}
+
+/* EC801E reconnect: exit transparent mode -> QICLOSE -> ensure PDP -> QIOPEN.
+ * Falls back to the full EC801E init (with CFUN reset if unregistered). */
+static bool reconnect_ec801e(void) {
+    char buf[384];
+    if (s_stop_req) return false;
+    set_state(ML307C_CONNECTING);
+    bool cmd_ok = false;
+    if (s_ec_data_mode) {
+        cmd_ok = ec_leave_passthrough();
+    } else {
+        int n = at_cmd("AT", buf, sizeof buf, 700);
+        cmd_ok = n > 0 && at_has_ok(buf);
+        if (!cmd_ok) cmd_ok = ec_leave_passthrough();
+    }
+    s_ec_data_mode = false;
+    if (!cmd_ok) {
+        int fb = 0;
+        if (!probe_any_baud(&fb)) {
+            if (!ec_recovery_probe(&fb)) {
+                set_state(ML307C_NO_MODULE);
+                set_err("no AT for reconnect");
+                return false;
+            }
+        }
+        s_baud = fb;
+    }
+    s_at_ok = true;
+    at_cmd("ATE0", buf, sizeof buf, 600);
+    ec_qi_close(6000);
+
+    char ip[40] = "-";
+    bool pdp = ec_pdp_active(ip, sizeof ip);
+    if (pdp) set_info_str(s_ip, sizeof s_ip, ip);
+    if (!pdp && !s_stop_req) {
+        int n = at_cmd("AT+QIACT=1", buf, sizeof buf, 30000);
+        if (n > 0 && at_has_ok(buf) && ec_pdp_active(ip, sizeof ip)) {
+            set_info_str(s_ip, sizeof s_ip, ip);
+            pdp = true;
+        }
+    }
+    if (pdp && !s_stop_req) {
+        char why[40];
+        if (ec_qiopen(20000, why, sizeof why)) {
+            s_ec_data_mode = true;
+            set_info_str(s_dtu, sizeof s_dtu, "PDP");
+            set_info_str(s_link, sizeof s_link, ML307_HOST ":443");
+            tls_flush_twice();
+            s_last_http_us = now_us();
+            s_last_idle_poll_us = now_us();
+            set_state(ML307C_ONLINE);
+            set_err("");
+            ESP_LOGI(TAG, "online again: EC801E TCP %s:443 ip=%s csq=%d baud=%d",
+                     ML307_HOST, ip, s_csq, s_baud);
+            return true;
+        }
+        ec_qi_close(3000);
+        ESP_LOGW(TAG, "EC801E soft reconnect failed (%s)", why[0] ? why : "?");
+    } else {
+        ESP_LOGW(TAG, "EC801E soft reconnect: PDP unavailable");
+    }
+    if (s_stop_req) return false;
+    /* If the module lost network registration, a CFUN reset re-inits it. */
+    {
+        char reg[256];
+        int n = at_cmd("AT+CEREG?", reg, sizeof reg, 1200);
+        int stat = ec_parse_reg_stat(reg);
+        if (stat != 1 && stat != 5) {
+            if (n > 0 && ec_cfun_reset()) {
+                ESP_LOGI(TAG, "EC801E re-registering after CFUN reset");
+            }
+        }
+    }
+    ESP_LOGI(TAG, "EC801E full connect fallback");
+    return connect_ec801e();
+}
+
 /* Full startup/retry sequence: probe -> ATE0 -> APN -> UARTQUE -> DTU config
  * -> optional 921600 -> AT+RESET (20 s wait) -> DTUSTATE/ISLINK until 1,1. */
 static bool connect_full(void) {
@@ -749,10 +1227,14 @@ static bool connect_full(void) {
 
     int found = 0;
     if (!probe_any_baud(&found)) {
-        set_state(ML307C_NO_MODULE);
-        set_err("no AT response");
-        ESP_LOGW(TAG, "no ML307C response on any baud");
-        return false;
+        ESP_LOGW(TAG, "no AT response on any baud; trying +++ recovery");
+        if (!ec_recovery_probe(&found)) {
+            set_state(ML307C_NO_MODULE);
+            set_err("no AT response");
+            ESP_LOGW(TAG, "no 4G response on any baud");
+            return false;
+        }
+        ESP_LOGI(TAG, "recovered AT command mode @ %d baud", found);
     }
     s_baud = found;
     s_at_ok = true;
@@ -760,6 +1242,9 @@ static bool connect_full(void) {
     set_state(ML307C_CONFIGURING);
 
     at_cmd("ATE0", buf, sizeof buf, 600);
+
+    identify_module();
+    if (ec_is_module()) return connect_ec801e();
 
     int n = at_cmd("AT+APN?", buf, sizeof buf, 1400);
     if (n <= 0 || !strstr(buf, "CMIOT")) {
@@ -1072,13 +1557,27 @@ static void process_at_job(job_t *job) {
         job->result = -1;
         return;
     }
+    bool need_rc = false;
     if (s_ssl_up) {
         /* AT text cannot share the live TLS byte stream. Drop the TLS state,
          * run the AT command on the DTU UART, then let the worker perform a
          * clean DTU reset in the background before the next HTTPS request. */
         tls_close();
-        s_reconnect_req = true;
+        need_rc = true;
     }
+    if (ec_is_module() && (s_online || s_ec_data_mode)) {
+        /* EC801E is in TCP transparent mode while online: +++ back to command
+         * mode, close socket 0, then run the raw AT and reconnect afterwards. */
+        if (s_ec_data_mode) {
+            ESP_LOGI(TAG, "AT job: leaving EC801E transparent mode");
+            ec_leave_passthrough();
+        }
+        s_ec_data_mode = false;
+        ec_qi_close(5000);
+        need_rc = true;
+        set_state(ML307C_CONNECTING);
+    }
+    if (need_rc) s_reconnect_req = true;
     int to = job->timeout_ms;
     if (to < 300) to = 300;
     if (to > 25000) to = 25000;
@@ -1145,6 +1644,17 @@ static void idle_net_poll(void) {
     s_last_idle_poll_us = now;
     if (s_ssl_up) return;     /* never inject AT while a TLS stream is up */
     char buf[192], sum[48];
+    if (ec_is_module()) {
+        /* EC801E online == TCP transparent mode: never inject AT. Only refresh
+         * CSQ if we happen to be in command mode (not data mode). */
+        if (s_ec_data_mode) return;
+        int n = at_cmd("AT+CSQ", buf, sizeof buf, 1200);
+        int csq = at_parse_csq(buf);
+        if (csq >= 0) s_csq = csq;
+        at_flush_input();
+        (void)n;
+        return;
+    }
     int n = at_cmd("AT+CSQ", buf, sizeof buf, 1200);
     int csq = at_parse_csq(buf);
     if (csq >= 0) s_csq = csq;
@@ -1191,7 +1701,7 @@ static void ml307c_task(void *arg) {
                 finish_speedtest(false, "4G RESET", 0, 0, 0, 0, 0, 0, 0, 0);
             }
             tls_close();
-            bool ok = reconnect_reset();
+            bool ok = ec_is_module() ? reconnect_ec801e() : reconnect_reset();
             if (s_stop_req) break;
             if (!ok) {
                 s_retry++;
@@ -1288,14 +1798,31 @@ static void ml307c_task(void *arg) {
     }
     s_speedtest_running = false;
     if (s_uart_ready) {
-        /* Best-effort DTU shutdown so the module stops carrying the socket.
-         * Hardware EN is NC and BAT is wired directly, so this cannot remove
-         * the module's own idle/registration current. */
-        const char *off = "AT+DTUTASK=1,0,\"SOCK\"\r\n";
-        uart_flush_input(UART_4G);
-        uart_write_bytes(UART_4G, off, strlen(off));
-        vTaskDelay(pdMS_TO_TICKS(120));
-        uart_flush_input(UART_4G);
+        if (ec_is_module()) {
+            /* EC801E: leave transparent mode (+++ needs >=1 s silence around
+             * it), then best-effort AT+QICLOSE=0. No ML307C DTU/QPOWD cmds. */
+            if (s_ec_data_mode) {
+                vTaskDelay(pdMS_TO_TICKS(1100));
+                uart_flush_input(UART_4G);
+                uart_write_bytes(UART_4G, "+++", 3);
+                vTaskDelay(pdMS_TO_TICKS(1150));
+                uart_flush_input(UART_4G);
+                s_ec_data_mode = false;
+            }
+            const char *cl = "AT+QICLOSE=0\r\n";
+            uart_write_bytes(UART_4G, cl, strlen(cl));
+            vTaskDelay(pdMS_TO_TICKS(150));
+            uart_flush_input(UART_4G);
+        } else {
+            /* Best-effort DTU shutdown so the module stops carrying the socket.
+             * Hardware EN is NC and BAT is wired directly, so this cannot remove
+             * the module's own idle/registration current. */
+            const char *off = "AT+DTUTASK=1,0,\"SOCK\"\r\n";
+            uart_flush_input(UART_4G);
+            uart_write_bytes(UART_4G, off, strlen(off));
+            vTaskDelay(pdMS_TO_TICKS(120));
+            uart_flush_input(UART_4G);
+        }
     }
     job_t *jp = NULL;
     while (s_job_q && xQueueReceive(s_job_q, &jp, 0) == pdTRUE && jp) {
@@ -1313,6 +1840,9 @@ static void ml307c_task(void *arg) {
     s_csq = -1;
     s_reconnect_req = false;
     s_state = ML307C_OFF;
+    s_module = ML307C_MOD_UNKNOWN;
+    s_ec_data_mode = false;
+    set_info_str(s_model, sizeof s_model, "-");
     set_info_str(s_dtu, sizeof s_dtu, "-");
     set_info_str(s_link, sizeof s_link, "-");
     set_info_str(s_ip, sizeof s_ip, "-");
@@ -1351,6 +1881,9 @@ void ml307c_start(void) {
     s_at_ok = false;
     s_csq = -1;
     s_state = ML307C_OFF;
+    s_module = ML307C_MOD_UNKNOWN;
+    s_ec_data_mode = false;
+    set_info_str(s_model, sizeof s_model, "-");
     set_info_str(s_dtu, sizeof s_dtu, "-");
     set_info_str(s_link, sizeof s_link, "-");
     set_info_str(s_ip, sizeof s_ip, "-");
@@ -1398,7 +1931,8 @@ bool ml307c_suspend(void) {
     if (s_life_mtx) xSemaphoreGive(s_life_mtx);
     if (s_task) xTaskNotifyGive(s_task);
 
-    int64_t deadline = now_us() + 3000000LL;
+    /* EC801E needs ~2.5 s to leave transparent mode (+++ timing) + QICLOSE. */
+    int64_t deadline = now_us() + 6000000LL;
     while (s_task && !s_task_exit && now_us() < deadline)
         vTaskDelay(pdMS_TO_TICKS(5));
     if (s_task && !s_task_exit) {
@@ -1443,7 +1977,10 @@ bool ml307c_suspend(void) {
     s_speedtest_running = false;
     s_speedtest_pending = false;
     s_state = ML307C_OFF;
+    s_module = ML307C_MOD_UNKNOWN;
+    s_ec_data_mode = false;
     if (s_life_mtx) xSemaphoreGive(s_life_mtx);
+    set_info_str(s_model, sizeof s_model, "-");
     set_info_str(s_dtu, sizeof s_dtu, "-");
     set_info_str(s_link, sizeof s_link, "-");
     set_info_str(s_ip, sizeof s_ip, "-");
@@ -1453,6 +1990,27 @@ bool ml307c_suspend(void) {
 }
 
 ml307c_state_t ml307c_state(void) { return (ml307c_state_t)s_state; }
+const char *ml307c_module_name(int module) {
+    switch (module) {
+    case ML307C_MOD_ML307C: return "ML307C";
+    case ML307C_MOD_EC801E: return "EC801E";
+    default: return "unknown";
+    }
+}
+const char *ml307c_model(void) {
+    static char m[24];
+    if (!s_info_mtx) {
+        snprintf(m, sizeof m, "%s", "-");
+        return m;
+    }
+    if (xSemaphoreTake(s_info_mtx, pdMS_TO_TICKS(20)) == pdTRUE) {
+        snprintf(m, sizeof m, "%s", s_model);
+        xSemaphoreGive(s_info_mtx);
+    } else {
+        snprintf(m, sizeof m, "%s", "-");
+    }
+    return m;
+}
 bool ml307c_online(void) { return s_online; }
 int ml307c_csq(void) { return s_csq; }
 int ml307c_baud(void) { return s_baud; }
@@ -1478,13 +2036,16 @@ void ml307c_get_status(ml307c_status_t *out) {
     out->at_ok = s_at_ok;
     out->csq = s_csq;
     out->baud = s_baud;
+    out->module = s_module;
     if (s_info_mtx && xSemaphoreTake(s_info_mtx, pdMS_TO_TICKS(20)) == pdTRUE) {
+        snprintf(out->model, sizeof out->model, "%s", s_model);
         snprintf(out->dtu, sizeof out->dtu, "%s", s_dtu);
         snprintf(out->link, sizeof out->link, "%s", s_link);
         snprintf(out->ip, sizeof out->ip, "%s", s_ip);
         snprintf(out->err, sizeof out->err, "%s", s_err);
         xSemaphoreGive(s_info_mtx);
     } else {
+        snprintf(out->model, sizeof out->model, "%s", "-");
         snprintf(out->dtu, sizeof out->dtu, "-");
         snprintf(out->link, sizeof out->link, "-");
         snprintf(out->ip, sizeof out->ip, "-");
@@ -1496,8 +2057,9 @@ void ml307c_status_text(char *out, int cap) {
     ml307c_status_t st;
     ml307c_get_status(&st);
     snprintf(out, (size_t)cap,
-             "state=%s online=%d csq=%d baud=%d AT=%s DTU=%s link=%s ip=%s err=%s",
+             "state=%s online=%d csq=%d baud=%d model=%s mod=%s AT=%s DTU=%s link=%s ip=%s err=%s",
              ml307c_state_name(st.state), st.online ? 1 : 0, st.csq, st.baud,
+             st.model, ml307c_module_name(st.module),
              st.at_ok ? "ok" : "-", st.dtu, st.link, st.ip, st.err[0] ? st.err : "-");
 }
 
@@ -1603,7 +2165,7 @@ int ml307c_debug_at(const char *cmd, char *out, int cap, int timeout_ms) {
         up[n] = (char)toupper((unsigned char)cmd[n]);
     up[n] = 0;
     if (strstr(up, "IMEI") || strstr(up, "ICCID") || strstr(up, "IMSI") ||
-        strstr(up, "SIMINFO")) {
+        strstr(up, "SIMINFO") || strstr(up, "QCCID") || strstr(up, "CGSN")) {
         if (out && cap > 0) snprintf(out, (size_t)cap, "blocked: sensitive identity/SIM command");
         return -1;
     }

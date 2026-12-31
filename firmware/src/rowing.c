@@ -88,7 +88,7 @@ static void rowing_task(void *arg) {
 void rowing_init(void) {
     if (s_started) return;
     if (!mpu6050_present()) {
-        ESP_LOGW(TAG, "MPU6050 absent - rowing IMU disabled");
+        ESP_LOGW(TAG, "IMU (%s) absent - rowing IMU disabled", mpu6050_chip_name());
         return;
     }
     if (!s_lock) s_lock = xSemaphoreCreateMutex();

@@ -25,14 +25,23 @@ typedef enum {
     ML307C_NO_MODULE,     /* no AT response on any baud */
 } ml307c_state_t;
 
+/* Detected 4G module kind (auto-probed after AT OK at boot). */
+typedef enum {
+    ML307C_MOD_UNKNOWN = 0,
+    ML307C_MOD_ML307C,    /* ML307C: AT+APN / UARTQUE / DTU transparent link */
+    ML307C_MOD_EC801E,    /* Quectel EC801E-CN (LTE Standard E): QICSGP/QIACT/QIOPEN */
+} ml307c_module_t;
+
 typedef struct {
     ml307c_state_t state;
     bool online;
     bool at_ok;
     int csq;              /* -1 unknown, 0..31 RSSI code */
     int baud;
-    char dtu[24];         /* last DTUSTATE summary, e.g. "1,1" */
-    char link[32];        /* last ISLINK summary */
+    int module;           /* ml307c_module_t */
+    char model[24];       /* detected model, e.g. "ML307C" / "EC801E" */
+    char dtu[24];         /* last DTUSTATE summary, e.g. "1,1" (EC: "PDP") */
+    char link[32];        /* last ISLINK summary (EC: "racebrick:443") */
     char ip[40];          /* IPv4 if reported by the module, else "-" */
     char err[48];         /* last recoverable error summary */
 } ml307c_status_t;
@@ -58,6 +67,8 @@ bool ml307c_uart_ready(void);
 
 ml307c_state_t ml307c_state(void);
 const char *ml307c_state_name(ml307c_state_t st);
+const char *ml307c_module_name(int module);
+const char *ml307c_model(void);
 bool ml307c_online(void);
 int  ml307c_csq(void);
 int  ml307c_baud(void);

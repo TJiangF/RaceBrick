@@ -716,9 +716,9 @@ static void print_power_status(void) {
     printf("    wifi=%d(%s) st='%s' ap='%s' sta='%s' ip='%s'\n",
            netcfg_running() ? 1 : 0, netcfg_connected() ? "connected" : "not-connected",
            wst, netcfg_ap_ssid(), netcfg_sta_ssid(), netcfg_ip());
-    printf("    bt=%d(%s) 4g=%s online=%d csq=%d AT=%d 4g_uart=%d\n",
+    printf("    bt=%d(%s) 4g=%s model=%s online=%d csq=%d AT=%d 4g_uart=%d\n",
            btmap_enabled() ? 1 : 0, btmap_state(),
-           ml307c_state_name(st4.state), st4.online ? 1 : 0,
+           ml307c_state_name(st4.state), st4.model, st4.online ? 1 : 0,
            st4.csq, st4.at_ok ? 1 : 0, ml307c_uart_ready() ? 1 : 0);
 }
 
@@ -1340,8 +1340,9 @@ static void cmd_sys(void) {
            gp->fix_type, gp->sats_used, (double)gp->hdop, (double)gp->speed_kmh,
            gp->lat, gp->lon, (unsigned)gp->fix_seq);
     float ref_mag = sqrtf(g.i_ox * g.i_ox + g.i_oy * g.i_oy + g.i_oz * g.i_oz);
-    printf("    imu_ok=%d frame_ok=%d boot_ref=(%.3f,%.3f,%.3f) ref_mag=%.3f\n",
-           g.imu_ok, g.i_frame_ok, (double)g.i_ox, (double)g.i_oy, (double)g.i_oz,
+    printf("    imu_ok=%d imu_chip=%s frame_ok=%d boot_ref=(%.3f,%.3f,%.3f) ref_mag=%.3f\n",
+           g.imu_ok, mpu6050_chip_name(), g.i_frame_ok,
+           (double)g.i_ox, (double)g.i_oy, (double)g.i_oz,
            (double)ref_mag);
     printf("    imu_phase=%d stable=%d progress=%.0f/%.0f ns=%d\n",
            g.imu_phase, g.imu_stable, (double)g.imu_progress, (double)IMU_CALIB_MS,
@@ -1383,8 +1384,9 @@ static const char *raw_after_words(const char *line, int nwords) {
 static void cmd_4g_status(void) {
     ml307c_status_t st;
     ml307c_get_status(&st);
-    printf("4G state=%s online=%d csq=%d baud=%d AT=%s DTU=%s link=%s ip=%s err=%s\n",
+    printf("4G state=%s online=%d csq=%d baud=%d model=%s mod=%s AT=%s DTU=%s link=%s ip=%s err=%s\n",
            ml307c_state_name(st.state), st.online ? 1 : 0, st.csq, st.baud,
+           st.model, ml307c_module_name(st.module),
            st.at_ok ? "ok" : "-", st.dtu, st.link, st.ip,
            st.err[0] ? st.err : "-");
     printf("    int_free=%u int_min=%u dma_free=%u psram_free=%u\n",
@@ -1483,7 +1485,10 @@ static void cmd_4g_navstatus(void) {
 }
 
 static void cmd_imu(void) {
-    if (!mpu6050_present()) { printf("IMU not present\n"); return; }
+    if (!mpu6050_present()) {
+        printf("IMU not present (chip=%s)\n", mpu6050_chip_name());
+        return;
+    }
     float sax = 0, say = 0, saz = 0, sgx = 0, sgy = 0, sgz = 0, tp = 0;
     int n = 0;
     for (int i = 0; i < 8; i++) {
@@ -1507,8 +1512,8 @@ static void cmd_imu(void) {
     static const int grange[] = {250, 500, 1000, 2000};
     int afs = (acfg >> 3) & 3, gfs = (gcfg >> 3) & 3;
     float ref_mag = sqrtf(g.i_ox * g.i_ox + g.i_oy * g.i_oy + g.i_oz * g.i_oz);
-    printf("IMU present=1 ok=%d frame_ok=%d phase=%d stable=%d progress=%.0f/%.0f ns=%d\n",
-           g.imu_ok, g.i_frame_ok, g.imu_phase, g.imu_stable,
+    printf("IMU present=1 chip=%s ok=%d frame_ok=%d phase=%d stable=%d progress=%.0f/%.0f ns=%d\n",
+           mpu6050_chip_name(), g.imu_ok, g.i_frame_ok, g.imu_phase, g.imu_stable,
            (double)g.imu_progress, (double)IMU_CALIB_MS, g.imu_ns);
     printf("    raw a=(%d,%d,%d) g=(%d,%d,%d) temp=%.2fC\n",
            rax, ray, raz, rgx, rgy, rgz, (double)tp);

@@ -179,7 +179,7 @@
 #define EXT_FLASH_TEST  1     /* boot probe: card init + CID, non-destructive */
 
 /* ---------------- other on-board peripherals (6.0 board) ----------------
- * I2C (MPU6050) SCL-io6  SDA-io5   (MPU INT not wired)
+ * I2C IMU (MPU6050 / ICM-42670-P) SCL-io6  SDA-io5   (INT not wired)
  * GNSS NEO-M9N  ESP TX-io9  ESP RX-io10  TP(1PPS)-io18
  *   RF path through U7 XAPE4259-S63 switch, CTRL on RF_SWITCH io8
  * ML307C 4G     UART0 ESP TX-io43 -> module RX, ESP RX-io44 <- module TX
@@ -216,6 +216,16 @@
 #define IMU_SIGN_Z ( 1)
 #define IMU_SWAP_XY 0
 #define IMU_SWAP_XZ 0
+
+/* ICM-42670-P (new board) axis correction, applied by mpu6050.c instead of
+ * the MPU6050 values above. Defaults mirror the MPU6050 mapping so both chips
+ * produce the same downstream vehicle frame (IMU_BUB / IMU_GM unchanged);
+ * tune here if the ICM package is mounted differently on the new board. */
+#define IMU_ICM_SIGN_X IMU_SIGN_X
+#define IMU_ICM_SIGN_Y IMU_SIGN_Y
+#define IMU_ICM_SIGN_Z IMU_SIGN_Z
+#define IMU_ICM_SWAP_XY IMU_SWAP_XY
+#define IMU_ICM_SWAP_XZ IMU_SWAP_XZ
 
 /* IMU debug bubble mapping (tuned on the bench): which signed axis is
  * "forward" (+ = dot up) and "left" (+ = dot left). If the car mounting

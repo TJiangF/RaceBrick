@@ -26,8 +26,8 @@ pio device monitor -p /dev/cu.usbmodem* -b 115200         # USB 控制台日志�
 | LCD ST7789 CS / SCK / MOSI / DC / BL | 11 / 12 / 13 / 14 / 21（MISO 未接） |
 | 按键 HOME / PUSH / BACK | 17 / 16 / 4（低电平有效，内部上拉） |
 | 编码器 ROTA / ROTB（旋转） | 7 / 15（正交，内部上拉，低有效） |
-| I2C SCL / SDA（MPU6050 @0x68） | 6 / 5 |
-| MPU6050 INT | 未接（`PIN_MPU_INT=-1`） |
+| I2C SCL / SDA（IMU：MPU6050 / ICM-42670-P @0x68/0x69） | 6 / 5 |
+| IMU INT | 未接（`PIN_MPU_INT=-1`） |
 | GNSS NEO-M9N：ESP TX / ESP RX / TP(1PPS) | 9 / 10 / 18（`NEO-RX`=ESP TX，`NEO-TX`=ESP RX） |
 | RF 天线开关 U7 XAPE4259-S63 CTRL | 8（`RF_SWITCH`，0=内置天线，1=外接天线；默认 `RF_SWITCH_DEFAULT=0`） |
 | ML307C 4G 模块（UART0） | TX=43 / RX=44（115200 8N1） |
@@ -47,7 +47,7 @@ pio device monitor -p /dev/cu.usbmodem* -b 115200         # USB 控制台日志�
 - NEO-M9N：UART（自动扫描波特率找到模块），UBX 配置 1/5/10/25 Hz（Settings → GPS RATE）。
 - **按页自动节能**：只有需要实时 GNSS 的页面（导航/性能/定位/比赛/录制/GPS 调试）使用设定速率，其余页面自动降到 **1 Hz**（进页即切换，切换仅发 CFG-RATE/CFG-MSG，不做波特率扫描）。
 - **1PPS 时间脉冲**：CFG-TP5 配置 1 Hz/100 ms 脉冲，6.0 的 NEO TP 接 **GPIO18**（`PIN_GPS_TP`），上升沿 ISR（IRAM，`esp_timer_get_time`）测周期；调试页/导航页显示 `PPS` 状态。
-- MPU6050：I2C 真实读数；**开机姿态 = 零点**（扣除重力/安装角），采样重力方向建立水平面基座，并把真实加速度投影为车辆前后/左右/上下分量；无磁力计，无法确定绝对航向。启动校准页使用真实 MPU 样本。
+- IMU（双芯片自动识别）：MPU6050 或 TDK ICM-42670-P，I2C 真实读数；**开机姿态 = 零点**（扣除重力/安装角），采样重力方向建立水平面基座，并把真实加速度投影为车辆前后/左右/上下分量；无磁力计，无法确定绝对航向。启动校准页使用真实 IMU 样本。详见“IMU 双芯片（MPU6050 / ICM-42670-P）”章节。
 - 设置持久化（NVS）：主题/亮度/LED/声音/GPS 速率/省电模式（`psave`）等。
 - Debug 页：GPS 实时页（2 页，LEFT/RIGHT 切换，第 2 页按 SNR 排序卫星）、IMU DEBUG。
 - 性能测试页（RACE 菜单进入，旋转选择 0-100 / 100-0 / CUSTOM，PUSH 进入）：**0-100 km/h** 与 **100-0 km/h** 计时，GPS 速度判定完成。无 GPS fix 时无法 arm，会提示并可直接跳到 GPS 调试页。
@@ -180,13 +180,50 @@ pio device monitor -p /dev/cu.usbmodem* -b 115200         # USB 控制台日志�
 
 - 台架调试命令（`-st7796-dbg`）：`lcdbench [n]`（rect/delta/hash 计时）、`textbench [n]`、`bench <screen> [ms]`、`benchscroll <screen> [ms]`；`bench` 输出 `render/flush/fps/bytes`。
 - **4G / ML307C 台架命令（`-st7796-dbg`）**：
-  - `4g status`：`state/online/csq/baud/AT/DTU/link/ip/err`、内部/PSRAM heap、`g` 中测速结果（状态/KB/s/TTFB/bytes/csq/msg）。
+  - `4g status`：`state/online/csq/baud/model/mod/AT/DTU/link/ip/err`、内部/PSRAM heap、`g` 中测速结果（状态/KB/s/TTFB/bytes/csq/msg）。
   - `4g test`：同步等待并打印一次 Settings 同款测速（`health=状态/耗时 nav=状态/字节/TTFB/总耗时 dl=x.xKB/s csq`）；Settings PUSH 触发的是同一后台测速但主循环不阻塞。
   - `4g nettest [nav]`：经 ML307C DTU TLS 发 `GET /healthz`（或 `nav` 参数走 nav pal16 帧请求）验证 4G/TLS；`4g navtest` 通过 `nav.c` 的 pal16 解码/帧缓存路径拉一帧并打印 `w/h/bytes/frames/navstatus`。
   - `4g nav4g <0|1>`：切换强制 4G 导航路径（即使 WiFi 在线）并进入 nav 页；`navfake <lat> <lon> [hdg]` / `navfake off`（仅 `ROW_DEBUG`）注入导航用假 GPS，验证 `nav: frame ... net=4G/WIFI`。
   - `4g navstatus`：打印 nav 状态/HTTP/frames/bytes/age/force4g；`4g reset` 触发后台 `AT+RESET`+20 s 重连；`4g at <cmd>` 原始 AT（拒绝 IMEI/ICCID/IMSI/SIMINFO；若 TLS 会话存在会关闭并后台 reset）；兼容别名 `ml307 <cmd>`。
   - 驱动日志：`ml307c:` 前缀（波特率/APN/UARTQUE/DTU 配置/AT+RESET/上线 CSQ/TLS 握手/测速结果/失败原因）；不输出完整 SIM/IMEI 标识。
 - **ST7796 屏幕色彩（高亮 IPS 发白校准）**：背光 PWM 在 `lcd.c` 对 `LCD_PANEL_ST7796` 使用更柔和的感知曲线并限制上限 ~86%（设置 10→约 8% duty、60→约 40% duty 411/1023、100→880/1023；旧 NVS `bl=60` 自动兼容变柔和；320×240 默认 env 保持线性 0..100% 不变）。`panel_st7796.c` 默认 gamma 调为更低的低灰阶/更高的中高对比（POS `D0 03 06 07 06 14 32 52 4B 29 17 18 2C 30`，NEG `D0 03 07 07 06 14 31 53 4B 29 17 18 2C 30`；原厂值已在注释与 `lcdgamma` 保留）。运行时调色：`dbgcon` 的 `bl [0..100]` 打印/设置亮度与 duty（省电模式 ON 时保留保存值、实际应用 30% 并打印 `(power-save 30%)`），`lcdgamma [default|<28 hex>]` 改/恢复 gamma，`lcdreg <cmdhex> [params...]` 写寄存器（如 `lcdreg C5 22` 调 VCOM）。省电模式亮度固定 30%：ST7796 曲线 duty 164/1023（当前保存 50%=317；默认 60%=411），320×240 env 线性曲线 306/1023。
+
+## 4G 双模块自动识别（ML307C / Quectel EC801E-CN，ec801e-4g 任务，2026-12-31）
+
+- **兼容范围**：现有 RaceBrick 6.0 的 **ML307C**（AT+APN/UARTQUE/DTU 透传）与新板 **Quectel EC801E-CN**（LTE Standard(E)，Quectel TCP/IP AT 栈）共用同一套 `ml307c.c/.h` 与 `ml307c_*` 公共 API（`app.c`/`cloud_sync.c`/`nav.c`/`dbgcon.c` 调用点不变），UART0（IO43 TX/IO44 RX）引脚与 115200 8N1 不变，TLS/HTTP/Date/keep-alive/测速/大 body 节流（1024 B/50 ms）全部复用。
+- **开机识别**：`connect_full()` 在 `probe_any_baud()` + `ATE0` 后发只读识别命令 `AT+CGMI`（短超时 1000 ms，失败/无回复再发 `ATI` 1000 ms，容错）：
+  - 回复（大小写无关）含 `Quectel` 或 `EC801`/`EC800`/`EC600` → **EC801E**（`model` 取 `EC801E`/`EC800E`/`EC600E`… 安全型号串，≤23 字符）；
+  - 否则 → **ML307C**（读取/状态命令失败不会阻塞或改变原 ML307C 流程）。
+  - 状态新增 `ml307c_status_t.module`（`ML307C_MOD_UNKNOWN/ML307C/EC801E`）与 `model[24]`，并提供 `ml307c_module_name()`/`ml307c_model()`；`ml307c_status_text()`、`4g status`（`model=... mod=...`）与省电日志均带型号。日志只打印型号/安全摘要，不打印 IMEI/ICCID/IMSI/SIMINFO（`4g at` 继续拒绝，并额外阻止 `QCCID`/`CGSN`）。
+- **EC801E 连接序列**（`connect_ec801e()`，仅 EC801E 分支；ML307C 的 `AT+APN`/`AT+UARTQUE`/`AT+DTUTASK`/`AT+SOCK`/`AT+DTUPSUP/DN`/`AT+UART`/`AT+RESET` 序列保持原样）：
+  1. `ATE0`、`AT+QICLOSE=0`（清理残留 socket）；
+  2. `AT+CPIN?` 轮询至 `READY`（≤30 s，失败 `OFFLINE err=SIM not ready`）；
+  3. `AT+QICSGP=1` 查询 APN，非 `CMIOT` 则 `AT+QICSGP=1,1,"CMIOT","","",1`（日志只打印 ok/摘要）；
+  4. 轮询 `AT+CEREG?`/`AT+CGREG?` 至 `stat=1/5`（≤60 s，期间每 ~2 s `AT+CSQ` 更新 `csq`；失败 `OFFLINE err=not registered`）；
+  5. `AT+QIACT=1`（超时 30 s；若已激活/ERROR 以 `AT+QIACT?` 确认 `+QIACT: 1,1,...` 并解析 IPv4 到 `ip`；失败则 `AT+QIDEACT=1`（10 s）后重试一次 `AT+QIACT=1`；仍失败 `OFFLINE err=PDP not active`）；
+  6. 可选提速：`AT+IPR=460800` → 等 500 ms → ESP 切 460800 → `AT` 校验（失败回退旧波特率）。**EC801E 不支持 921600（`AT+IPR=?` 带 `*`），禁止设置 921600**；不写 `&W`，模块复位/断电后回 115200，`probe_any_baud` 已包含 460800 可重新扫到；
+  7. `AT+QIOPEN=1,0,"TCP","racebrick.tfworks.cn",443,0,2`（`access_mode=2` 透传），专用读循环等待 `CONNECT`（20 s，识别 `ERROR`/`+QIOPEN: 0,<err>`）；成功后 UART 进入独占透传数据模式（`s_ec_data_mode=true`，`DTU=PDP`、`link=racebrick.tfworks.cn:443`、`ONLINE`），mbedtls + `esp_crt_bundle` 直接在原始 TCP 流上做 TLS/HTTP；失败则 `AT+QICLOSE=0` → `OFFLINE err=QIOPEN ...`。
+- **透传退出 / 重连 / 异常恢复**：
+  - 退出透传：保持 ≥1.1 s 无 UART 发送 → 写 `+++`（无 CRLF）→ 等待并读取 `OK`（≥1 s 无其它数据）→ 用 `AT` 确认命令模式；随后 `AT+QICLOSE=0` 关闭 socket（最长约 5–6 s）。模块透传中断开时会自行输出 `NO CARRIER` 并回命令模式，退出逻辑容忍 `+++` 无 `OK`。
+  - 重连（TLS 失败 / idle 45 s / `ml307c_request_reconnect()` / `4g reset`）：不走 `AT+RESET`/20 s；`reconnect_ec801e()` 先退出透传（若 `s_ec_data_mode`）→ `AT+QICLOSE=0` → 检查 `AT+QIACT?`（必要时 `AT+QIACT=1`）→ 重新 `AT+QIOPEN` 透传上线；软重连失败则回退完整 `connect_ec801e()`，若 `AT+CEREG?` 未注册则先 `AT+CFUN=1,1` 复位并重新等待启动/注册（退避由 worker 10/20/40 s 控制，不刷屏）。ML307C 仍走原 `reconnect_reset()`（`AT+RESET`+20 s）。
+  - ESP 在透传会话中复位/重刷后的恢复：`probe_any_baud` 两轮失败后，对 `115200/460800/230400/921600` 候选依次尝试 `+++` 退出透传并确认 `AT`（`ec_recovery_probe`）；成功则继续识别/连接，否则 `NO_MODULE` 按退避重试。
+  - `4g at` 调试命令在 EC801E 在线/透传时先安全退出透传并 `AT+QICLOSE=0`，再发原始 AT，随后后台自动重连（不会把 AT 文本塞进在线 TLS 流）。
+  - `idle_net_poll()`：EC801E 透传/在线时不注入任何 AT（仅在命令模式刷新 CSQ）；ML307C 保持 `AT+CSQ`/`AT+DTUSTATE`/`AT+ISLINK?` 轮询。
+  - `ml307c_suspend()`：EC801E 尽力 `+++` 退出透传 + `AT+QICLOSE=0`（不发 ML307C DTU 命令、不 `AT+QPOWD`）；ML307C 保持 `AT+DTUTASK=1,0,"SOCK"`；两者均释放 UART0，恢复 `ml307c_start()` 重新探测识别（suspend 等待 worker 上限放宽到 6 s 以容纳 `+++` 时序）。
+- **硬件注意（新板 EC801E）**：主 UART IO 电平为 `VDD_EXT≈1.8 V`（ESP32-S3 为 3.3 V，需电平转换/分压）；`PWRKEY` 需拉低 ≥500 ms 开机（常接地/自动开机需满足上电条件），不要用 `AT+QPOWD`（PWRKEY 常接地时无法软件再开机）；主 UART 无硬件流控，透传大流量沿用现有 1024 B/50 ms 节流；模块供电需满足 LTE 峰值电流。若任意波特率 AT 全无响应，先检查供电/PWRKEY/UART 电平/接线与 SIM，再抓日志，不要只反复改代码。
+- **调试命令**：`4g status` 新增 `model=<型号> mod=<ML307C|EC801E|unknown>`；`4g nettest`/`4g test`/`4g reset`/`4g at AT+CGMI` 等命令与 ML307C 相同（`4g at` 在 EC801E 上会短暂断开并自动重连）。本任务新板烧录/真机验证结果见任务卡/汇报（若新板 USB 未枚举或模块无响应，如实记录为阻塞）。
+
+## IMU 双芯片（MPU6050 / TDK ICM-42670-P，icm42670 任务，2026-12-31）
+
+- **自动识别**：`mpu6050_init()` 在 I2C（`I2C_NUM_0`，SCL=IO6 / SDA=IO5，400 kHz）依次探测 0x68/0x69，读 `WHO_AM_I`（reg 0x75）：
+  - `0x68` → **MPU6050**：原初始化/唤醒/100 ms 等待/8 帧丢弃流程完全保留；
+  - `0x67` → **TDK ICM-42670-P**：软复位 `SIGNAL_PATH_RESET(0x11)=0x10`（等 20 ms）→ `PWR_MGMT0(0x1F)=0x0F`（Gyro/Accel 低噪声，等 50 ms）→ `GYRO_CONFIG0(0x20)=0x69`（±250 dps，100 Hz）→ `ACCEL_CONFIG0(0x21)=0x69`（±2 g，100 Hz）→ 回读校验（失败重配一次）→ 等 8 帧（10 ms/帧）并校验加速度模长（0.25–4 g，防 0/饱和/异常）；
+  - 都未命中：记录两个地址的 `WHO_AM_I`，返回 false（`mpu6050_chip_name()="none"`）。
+- **数据/单位**：ICM 一次 burst 读 0x09 共 14 字节（大端）：`temp(2) + accel(6) + gyro(6)`（顺序与 MPU6050 0x3B 的 accel,temp,gyro 不同）；加速度 ±2 g = 16384 LSB/g、陀螺 ±250 dps = 131 LSB/dps（与 MPU6050 一致）；温度：MPU `raw/340+36.53`，ICM `raw/128+25`。
+- **API 兼容**：`mpu6050_init/present/read/read_raw_counts/get_accel_config/get_gyro_config` 签名/语义不变；`get_accel_config/get_gyro_config` 对 ICM 返回归一化的 MPU 风格 FS_SEL 字节（bits[4:3]：±2g→0/±4g→1/±8g→2/±16g→3；±250→0/±500→1/±1000→2/±2000→3），`dbgcon` 现有量程解析与显示保持正确。新增 `mpu6050_chip_name()`（`"MPU6050"`/`"ICM-42670"`/`"none"`）与 `mpu6050_chip()`（枚举 `MPU_CHIP_NONE/MPU_CHIP_MPU6050/MPU_CHIP_ICM42670`）。
+- **轴映射**：`mpu6050_read()` 对 ICM 使用 `config.h` 新增的 `IMU_ICM_SIGN_X/Y/Z`、`IMU_ICM_SWAP_XY/XZ`（默认与 MPU6050 的 `IMU_SIGN_*`/`IMU_SWAP_*` 相同），MPU 仍用原 `IMU_SIGN_*`/`IMU_SWAP_*`；下游 `IMU_BUB_*`/`IMU_GM_*`、开机零点、G-meter、Performance 触发、race v4 G 采样和 rowing 均不变。若新板 ICM 封装朝向与旧板 MPU 不同，只调 `IMU_ICM_*` 即可，不影响旧板。
+- **UI/日志**：驱动启动日志 `mpu6050: MPU6050 found @0x68 (WHO_AM_I=0x68)` 或 `ICM-42670 found @0x68 (WHO_AM_I=0x67)`、`ICM-42670 ready (...)`；`app.c` 打印 `imu: IMU sensor: chip=ICM-42670 ok=1`；IMU CALIB 副标题动态显示 `ICM-42670 - 6-AXIS` / `MPU6050 - 6-AXIS`（中文 `ICM-42670 - 六轴`/`MPU6050 - 六轴`）；IMU DEBUG 页与 `g.status` 显示 `ICM-42670 OK / NOT FOUND`（旧板 `MPU6050 OK`；未检测到任何芯片时显示 `IMU NOT FOUND`）；`i18n.c` 增加 ICM-42670 / IMU 中英文条目；`rowing` 日志显示当前芯片名。
+- **调试命令**：`imu` 首行新增 `chip=ICM-42670|MPU6050`（保留 raw/avg/cfg/boot_ref 等字段；`cfg accel=0x.. (±2g ok)`、`cfg gyro=0x.. (±250dps ok)` 对两芯片均正确）；`sys` 的 imu 行新增 `imu_chip=ICM-42670|MPU6050|none`（保留 `imu_ok/frame_ok/boot_ref` 等）；`goto imu` 进入 IMU DEBUG 页。
 
 ## 计时精度
 - MCU 侧：`esp_timer` **1 µs** 分辨率、单调递增，时间戳足够精确。

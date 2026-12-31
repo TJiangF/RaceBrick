@@ -1430,14 +1430,14 @@ void app_set_power_save(bool on, bool persist) {
     netcfg_status(wst, sizeof wst);
     ESP_LOGI("power",
              "save=%d (was %d) brightness=%d(saved %d,duty %u) led=%d(saved %d) fps=%d "
-             "wifi=%d('%s') bt=%d('%s') 4g=%s csq=%d",
+             "wifi=%d('%s') bt=%d('%s') 4g=%s(%s) csq=%d",
              g.power_save ? 1 : 0, was ? 1 : 0,
              app_effective_brightness(), g.set_brightness,
              (unsigned)lcd_brightness_duty(app_effective_brightness()),
              app_effective_led_brightness(), g.set_ledbright,
              app_ui_fps(), netcfg_running() ? 1 : 0, wst,
              btmap_enabled() ? 1 : 0, btmap_state(),
-             ml307c_state_name(ml307c_state()), ml307c_csq());
+             ml307c_state_name(ml307c_state()), ml307c_model(), ml307c_csq());
 }
 
 /* ================= boot ================= */
@@ -1542,6 +1542,7 @@ void app_init(void) {
     buzzer_set_output_mode(g.audio_out ? BUZZER_OUT_SPEAKER : BUZZER_OUT_HEADPHONE);
     mpu_init(&g.imu);
     g.imu_ok = mpu6050_init();
+    ESP_LOGI("imu", "IMU sensor: chip=%s ok=%d", mpu6050_chip_name(), g.imu_ok ? 1 : 0);
     if (g.imu_ok) {
         /* Treat the boot pose as the IMU zero point: average 24 settled
          * frames (8 ms apart, after init's 100 ms wait + discarded frames).

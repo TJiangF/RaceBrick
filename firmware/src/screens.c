@@ -1856,8 +1856,18 @@ static void dbg_bar(int y, const char *label, float v, float half, uint16_t col)
 static void render_imu_debug(void) {
     gfx_fill(0, 0, CW, CH, PAL.stage);
     gfx_text(6, 2, "IMU DEBUG", PAL.cyan, 1);
-    gfx_text(6, 18, g.imu_ok ? "MPU6050 OK" : "MPU6050 NOT FOUND",
-             g.imu_ok ? PAL.green : PAL.red, 1);
+    {
+        char st[40];
+        if (g.imu_ok && mpu6050_chip() == MPU_CHIP_ICM42670)
+            snprintf(st, sizeof st, "ICM-42670 OK");
+        else if (g.imu_ok)
+            snprintf(st, sizeof st, "MPU6050 OK");
+        else if (mpu6050_chip() == MPU_CHIP_ICM42670)
+            snprintf(st, sizeof st, "ICM-42670 NOT FOUND");
+        else
+            snprintf(st, sizeof st, "IMU NOT FOUND");
+        gfx_text(6, 18, st, g.imu_ok ? PAL.green : PAL.red, 1);
+    }
 
     /* bubble level (tilt from accel X/Y) */
     int cx = 90, cy = CH / 2 + 4, R = 88;
@@ -4386,7 +4396,13 @@ static void render_imu_calib(void) {
     imu_bubble();
     int rx = CW * 45 / 100 + 12;
     gfx_text(rx, 6, "IMU CALIB", PAL.white, 1);
-    gfx_text(rx, 20, "MPU6050 - 6-AXIS", PAL.dim, 1);
+    {
+        const char *chip = (mpu6050_chip() == MPU_CHIP_ICM42670) ? "ICM-42670"
+                         : "MPU6050";
+        char sub[40];
+        snprintf(sub, sizeof sub, "%s - 6-AXIS", chip);
+        gfx_text(rx, 20, sub, PAL.dim, 1);
+    }
     gfx_text(rx, 36, g.imu_phase == 1 ? "DONE" : (g.imu_stable ? "STABLE" : "MOVING"),
              g.imu_phase == 1 ? PAL.green : (g.imu_stable ? PAL.green : PAL.yellow), 2);
     if (g.imu_ns) {
@@ -6943,10 +6959,16 @@ void screens_chrome(void) {
     case SC_BTN_DEBUG:
         snprintf(g.status, sizeof g.status, i18n_is_zh() ? "按键调试" : "BUTTON DEBUG");
         g.statusColor = PAL.cyan; break;
-    case SC_IMU_DEBUG:
-        snprintf(g.status, sizeof g.status, "IMU DEBUG  MPU6050 %s", g.imu_ok ? "OK" : "NOT FOUND");
+    case SC_IMU_DEBUG: {
+        const char *chip = (mpu6050_chip() == MPU_CHIP_ICM42670) ? "ICM-42670"
+                         : "MPU6050";
+        if (g.imu_ok) snprintf(g.status, sizeof g.status, "IMU DEBUG  %s OK", chip);
+        else if (mpu6050_chip() == MPU_CHIP_ICM42670)
+            snprintf(g.status, sizeof g.status, "IMU DEBUG  ICM-42670 NOT FOUND");
+        else snprintf(g.status, sizeof g.status, "IMU DEBUG  NOT FOUND");
         g.statusColor = g.imu_ok ? PAL.green : PAL.red;
         break;
+    }
     case SC_TRACK_DETAIL:
         snprintf(g.status, sizeof g.status, "TRACK BEST - %s",
                  g.engine.track ? g.engine.track->name : "--");
