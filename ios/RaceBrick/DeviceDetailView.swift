@@ -103,7 +103,7 @@ struct DeviceDetailView: View {
             if sessions.isEmpty { Text("还没有 Race Log").foregroundStyle(.secondary).padding() }
             ForEach(sessions) { s in
                 NavigationLink {
-                    SessionDetailView(session: s)
+                    SessionDetailView(session: s, uid: uid, token: model.token ?? "")
                 } label: {
                     HStack {
                         VStack(alignment: .leading, spacing: 4) {

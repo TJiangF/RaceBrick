@@ -17,13 +17,28 @@ public struct CloudAPI: Sendable {
     public static let defaultBaseURL = URL(string: "https://racebrick.tfworks.cn")!
     public let baseURL: URL
     private let session: URLSession
+    /// Dedicated session for raw CSV downloads so the 90s resource timeout of the
+    /// JSON session never caps large/slow CSV transfers.
+    private let csvSession: URLSession
 
-    public init(baseURL: URL = CloudAPI.defaultBaseURL) {
+    public init(baseURL: URL = CloudAPI.defaultBaseURL,
+                configuration: URLSessionConfiguration = .default) {
         self.baseURL = baseURL
-        let cfg = URLSessionConfiguration.default
-        cfg.timeoutIntervalForRequest = 20
-        cfg.timeoutIntervalForResource = 90
-        self.session = URLSession(configuration: cfg)
+        let base = (configuration.copy() as? URLSessionConfiguration) ?? URLSessionConfiguration.default
+        self.session = URLSession(configuration: Self.sessionConfiguration(
+            from: base, request: 20, resource: 90))
+        self.csvSession = URLSession(configuration: Self.sessionConfiguration(
+            from: base, request: 120, resource: 300))
+    }
+
+    /// Copy `base` (keeps injected protocolClasses for tests) and apply timeouts.
+    static func sessionConfiguration(from base: URLSessionConfiguration,
+                                     request: TimeInterval,
+                                     resource: TimeInterval) -> URLSessionConfiguration {
+        let cfg = (base.copy() as? URLSessionConfiguration) ?? URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = request
+        cfg.timeoutIntervalForResource = resource
+        return cfg
     }
 
     private var decoder: JSONDecoder {
@@ -119,6 +134,49 @@ public struct CloudAPI: Sendable {
     public func adminUsers(token: String) async throws -> [AdminUser] {
         let r: AdminUsersResponse = try await request("GET", "/api/platform/admin/users", token: token)
         return r.users
+    }
+
+    /// Percent-encode one URL path segment (keeps a literal "/" from splitting segments).
+    static func pathEncode(_ value: String) -> String {
+        var allowed = CharacterSet.urlPathAllowed
+        allowed.remove(charactersIn: "/?#")
+        return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
+    }
+
+    /// Download the complete raw CSV (Format,3 full samples) for one Race Log session.
+    /// Returns the server bytes untouched (no encoding or newline conversion).
+    public func sessionCSV(uid: String, sessionRef: String, token: String) async throws -> Data {
+        let encodedUID = Self.pathEncode(uid)
+        let encodedRef = Self.pathEncode(sessionRef)
+        var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)!
+        components.percentEncodedPath =
+            "/api/platform/devices/\(encodedUID)/sessions/\(encodedRef)/csv"
+        guard let url = components.url else {
+            throw CloudAPIError.transport("invalid CSV export URL")
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.timeoutInterval = 120
+        req.setValue("text/csv", forHTTPHeaderField: "Accept")
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        do {
+            let (data, response) = try await csvSession.data(for: req)
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            guard (200..<300).contains(code) else {
+                let text = String(data: data, encoding: .utf8) ?? ""
+                throw CloudAPIError.http(code, String(text.prefix(300)))
+            }
+            return data
+        } catch let e as CloudAPIError {
+            throw e
+        } catch {
+            throw CloudAPIError.transport(error.localizedDescription)
+        }
+    }
+
+    /// Convenience overload using the session's device-local slot as the session reference.
+    public func sessionCSV(uid: String, session: SessionEnvelope, token: String) async throws -> Data {
+        try await sessionCSV(uid: uid, sessionRef: String(session.localSlot), token: token)
     }
 }
 

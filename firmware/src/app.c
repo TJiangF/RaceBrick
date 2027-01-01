@@ -31,6 +31,7 @@
 #include "staging.h"
 #include "perf_store.h"
 #include "track_img.h"
+#include "track_sat.h"
 #include "math.h"
 #include "string.h"
 #include <stdio.h>
@@ -560,6 +561,7 @@ void app_update(float dt) {
     g.prev_fix = fx;
     gnss_update(&g.gnss, dt);
     screens_update(dt);
+    track_sat_poll();   /* main-task apply/save/refresh for satellite fetch */
 }
 
 /* ================= chrome ================= */
@@ -802,15 +804,26 @@ static bool ledfx_gps_alert(void) {
     return true;
 }
 
+void lap_flash_led_rgb(uint8_t color, uint8_t *r, uint8_t *g, uint8_t *b) {
+    uint8_t cr = 255, cg = 255, cb = 0;   /* 1 = yellow (slower/equal) */
+    if (color == 0) { cr = 0; cg = 255; cb = 0; }          /* green: faster */
+    else if (color == 2) { cr = 255; cg = 0; cb = 255; }   /* magenta: session best */
+    if (r) *r = cr;
+    if (g) *g = cg;
+    if (b) *b = cb;
+}
+
+bool lap_flash_led_on(float rec_flash) {
+    if (rec_flash <= 0.0f) return false;
+    float elapsed = 2.0f - rec_flash;
+    return fmodf(elapsed, 0.40f) < 0.20f;   /* 0.2 s on / 0.2 s off */
+}
+
 static bool ledfx_lap_flash(void) {
     if (g.rec_flash <= 0) return false;
-    float elapsed = 2.0f - g.rec_flash;
-    bool on = fmodf(elapsed, 0.40f) < 0.20f;
-    if (on) {
-        uint8_t cr = 255, cg = 255, cb = 0;
-        if (g.rec_flash_color == 0) { cr = 0; }
-        else if (g.rec_flash_color == 2) { cr = 255; cg = 0; cb = 255; }
-        else { cr = 255; cg = 255; cb = 0; }
+    if (lap_flash_led_on(g.rec_flash)) {
+        uint8_t cr, cg, cb;
+        lap_flash_led_rgb(g.rec_flash_color, &cr, &cg, &cb);
         for (int i = 0; i < LED_COUNT; i++) ws2812_set(i, cr, cg, cb);
     }
     return true;

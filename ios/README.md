@@ -6,6 +6,7 @@ SwiftUI iOS client for the RaceBrick Cloud platform.
 - Account: register/login, bind ESP by `device_uid`, view Tracks, Race Logs and legacy Race Logs.
 - Race data and fastest-lap processing are server-side; the app never connects to the ESP HTTP API.
 - Track maps are drawn with SwiftUI Canvas and can load a 50% satellite overlay from `/api/v1/nav`.
+- Race Log detail can export the complete raw CSV (`GET /api/platform/devices/{uid}/sessions/{ref}/csv`) and hand it to the system share sheet (Files/AirDrop/etc.) byte-for-byte.
 - Track start position/width/offset/direction edits are sent to the cloud; the device receives a queued command on its next sync.
 - BLE transport uses the existing RaceBrick service:
   - service `6E400001-B5A3-F393-E0A9-E50E24DCCA9E`

@@ -1,9 +1,16 @@
 import SwiftUI
+import UIKit
 import RaceBrickCore
 
 struct SessionDetailView: View {
+    @EnvironmentObject private var model: AppModel
     let session: SessionEnvelope
+    let uid: String
+    let token: String
     @State private var selected: Set<Int> = []
+    @State private var exporting = false
+    @State private var exportFile: ExportedCSVFile?
+    @State private var exportMessage: String?
 
     private var laps: [LapSummary] { session.summary?.laps ?? [] }
     private var bestLap: Int? { session.bestLap ?? session.summary?.bestLap }
@@ -12,12 +19,18 @@ struct SessionDetailView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(session.trackName.isEmpty ? "Race Log" : session.trackName).font(.title2.bold())
-                    Text("\(laps.count) 圈 · \(DeviceDetailView.duration(session.durationMs))")
-                        .font(.caption).foregroundStyle(.secondary)
-                    if let bestLap, let bestTime = session.bestTime {
-                        Text("最快 L\(bestLap) · \(DeviceDetailView.lap(bestTime))")
-                            .font(.callout.bold()).foregroundStyle(.purple)
+                    HStack(alignment: .top) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(session.trackName.isEmpty ? "Race Log" : session.trackName).font(.title2.bold())
+                            Text("\(laps.count) 圈 · \(DeviceDetailView.duration(session.durationMs))")
+                                .font(.caption).foregroundStyle(.secondary)
+                            if let bestLap, let bestTime = session.bestTime {
+                                Text("最快 L\(bestLap) · \(DeviceDetailView.lap(bestTime))")
+                                    .font(.callout.bold()).foregroundStyle(.purple)
+                            }
+                        }
+                        Spacer()
+                        exportButton
                     }
                 }
                 SessionMapCanvas(laps: laps, selected: selected, bestLap: bestLap)
@@ -54,7 +67,111 @@ struct SessionDetailView: View {
         }
         .navigationTitle("Race Log")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                if exporting {
+                    ProgressView()
+                } else {
+                    Button {
+                        exportCSV()
+                    } label: {
+                        Label("导出 CSV", systemImage: "square.and.arrow.up")
+                    }
+                    .accessibilityLabel("导出 CSV")
+                }
+            }
+        }
+        .sheet(item: $exportFile) { file in
+            CSVShareSheet(url: file.url)
+        }
+        .alert("导出 CSV", isPresented: Binding(
+            get: { exportMessage != nil },
+            set: { if !$0 { exportMessage = nil } }
+        )) {
+            Button("好", role: .cancel) { exportMessage = nil }
+        } message: {
+            Text(exportMessage ?? "")
+        }
         .onAppear { selected = Set(laps.map(\.lap)) }
+    }
+
+    /// Inline export button shown next to the session header.
+    @ViewBuilder
+    private var exportButton: some View {
+        Button {
+            exportCSV()
+        } label: {
+            if exporting {
+                HStack(spacing: 6) {
+                    ProgressView()
+                    Text("导出中…").font(.caption)
+                }
+            } else {
+                Label("导出 CSV", systemImage: "square.and.arrow.up")
+                    .font(.caption.bold())
+            }
+        }
+        .buttonStyle(.bordered)
+        .disabled(exporting)
+    }
+
+    /// Download the full raw CSV from the cloud, write it byte-for-byte to a temp file,
+    /// then hand it to the system share sheet (Files / AirDrop / etc.).
+    private func exportCSV() {
+        guard !exporting else { return }
+        let authToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !authToken.isEmpty else {
+            exportMessage = "请先登录后再导出 CSV"
+            return
+        }
+        exporting = true
+        let sessionRef = String(session.localSlot)
+        let uidValue = uid
+        let fileName = SessionCSVExport.fileName(trackName: session.trackName,
+                                                 slot: session.localSlot)
+        Task { @MainActor in
+            defer { exporting = false }
+            do {
+                let data = try await model.api.sessionCSV(uid: uidValue,
+                                                          sessionRef: sessionRef,
+                                                          token: authToken)
+                guard !data.isEmpty else {
+                    exportMessage = "该场次没有可导出的 CSV"
+                    return
+                }
+                let url = try await Self.writeTemporaryCSV(data: data, fileName: fileName)
+                exportFile = ExportedCSVFile(url: url)
+            } catch let error as CloudAPIError {
+                exportMessage = Self.describe(error)
+            } catch {
+                exportMessage = "导出失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    private static func describe(_ error: CloudAPIError) -> String {
+        switch error {
+        case .http(let code, _):
+            switch code {
+            case 401, 403: return "未登录或登录已失效，请重新登录后导出"
+            case 404: return "该场次没有可导出的 CSV 文件"
+            default: return "导出失败（HTTP \(code)）"
+            }
+        case .decoding(let detail): return "导出失败：\(detail)"
+        case .transport(let detail): return "网络错误：\(detail)"
+        }
+    }
+
+    /// Write the downloaded bytes verbatim (no encoding/newline conversion) off the main thread.
+    private static func writeTemporaryCSV(data: Data, fileName: String) async throws -> URL {
+        try await Task.detached(priority: .userInitiated) {
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("racebrick-exports", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let url = dir.appendingPathComponent(fileName)
+            try data.write(to: url, options: .atomic)
+            return url
+        }.value
     }
 
     private func lapColor(_ lap: Int) -> Color {
@@ -66,6 +183,23 @@ struct SessionDetailView: View {
             : [.red, .blue, .yellow, .green, .pink, .cyan, .orange, .purple]
         return palette[idx % palette.count]
     }
+}
+
+private struct ExportedCSVFile: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
+/// Bridges `UIActivityViewController` so the exported CSV can be saved to Files,
+/// shared, AirDropped, etc.
+private struct CSVShareSheet: UIViewControllerRepresentable {
+    let url: URL
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: [url], applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }
 
 private struct LapChip: View {

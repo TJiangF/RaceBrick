@@ -348,6 +348,14 @@ void row_ui_draw_home_icon_rect(int x, int y, int idx, int dw, int dh);
 void app_reload_logs(void);
 bool app_tracks_reserve(int need);
 
+/* Lap completion flash helpers (checkerboard phase, LED color/rhythm). */
+uint8_t lap_flash_color_pick(bool is_session_best, bool has_prev,
+                             float prev_time, float lap_time);
+int  lap_flash_phase(float rec_flash);       /* 0/1 checkerboard parity */
+int  lap_flash_tile_size(void);              /* logical px (24 or 20) */
+void lap_flash_led_rgb(uint8_t color, uint8_t *r, uint8_t *g, uint8_t *b);
+bool lap_flash_led_on(float rec_flash);
+
 void screens_enter(scid_t id);
 void screens_handle(const event_t *ev);
 void screens_handle_racing_common(const event_t *ev);
@@ -364,6 +372,7 @@ void screens_dbg_ui(char *out, int cap);
 void screens_dbg_upload_prompt(void);
 void screens_dbg_slate(int mode, const char *code);
 void screens_dbg_history(int log_idx, int lap_no, int analysis);
+void screens_dbg_lapflash(int color, int elapsed_ms, int on);
 #endif
 void screens_tracks_changed(void);   /* invalidate map/history caches after cloud track update */
 

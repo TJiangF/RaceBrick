@@ -159,6 +159,14 @@ object Lang {
         "已删除场次" to "Session deleted",
         "删除单圈" to "Delete Lap",
         "正在下载 CSV…" to "Downloading CSV…",
+        "正在生成离线缓存 CSV…" to "Generating offline cached CSV…",
+        "导出 CSV" to "Export CSV",
+        "导出 CSV 文件" to "Export CSV file",
+        "正在导出，请稍候…" to "Exporting, please wait…",
+        "该场次没有可导出的 CSV" to "No CSV available for this session",
+        "该场次没有可导出的 CSV（请登录云端账号后下载完整 CSV）" to
+            "No CSV available for this session (sign in to download the full CSV)",
+        "已导出离线缓存 CSV" to "Exported offline cached CSV",
         "导出到 RaceChrono / 文件" to "Export to RaceChrono / File",
         "时间未同步" to "Time not synchronized",
         "Race Log 详情" to "Race Log Details",
@@ -214,6 +222,7 @@ object Lang {
     )
 
     private val phrases: List<Pair<String, String>> = listOf(
+        "离线缓存" to "offline cache",
         "正在读取赛道、Race Log 和原始场次，请稍候…" to "Reading tracks, Race Logs and raw sessions…",
         "正在从设备删除" to "Deleting from device: ",
         "正在同步设备数据" to "Syncing device data",

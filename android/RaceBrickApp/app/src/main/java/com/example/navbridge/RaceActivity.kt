@@ -86,6 +86,7 @@ class RaceActivity : LocalizedActivity() {
     private val trackDetailCache = HashMap<Int, TrackDetail>()
     private val satelliteCache = HashMap<Int, TrackSatellite>()
     private val sessionCsvCache = HashMap<Int, String>()
+    private val exportRunning = HashSet<Int>()
     private var filterTrack: Int? = null
     private var logFilterName: String? = null
     private var showingSessions = false
@@ -1217,7 +1218,7 @@ class RaceActivity : LocalizedActivity() {
             )
             card.addView(
                 row(
-                    button("导出 RaceChrono") { exportSession(s) },
+                    button("导出 CSV") { exportSession(s) },
                 )
             )
             llList.addView(card)
@@ -1253,7 +1254,7 @@ class RaceActivity : LocalizedActivity() {
         card.addView(row(button("分析") { showSessionAnalysis(s) }))
         card.addView(
             row(
-                button("导出 RaceChrono") { exportSession(s) },
+                button("导出 CSV") { exportSession(s) },
             )
         )
         return card
@@ -2227,36 +2228,95 @@ class RaceActivity : LocalizedActivity() {
     }
 
     private fun exportSession(s: RaceSession) {
-        val csv = sessionCsvCache[s.slot].orEmpty()
-        if (csv.isBlank()) {
-            fail("该场次没有可导出的 CSV")
+        if (!exportRunning.add(s.slot)) {
+            toast("正在导出，请稍候…")
             return
         }
-        status("正在生成 CSV…")
-        worker.execute {
-            runCatching {
-                val dir = File(cacheDir, "race_exports").apply { mkdirs() }
-                val name = s.uuid.ifBlank { "session-${s.id}" }
-                val file = File(dir, "racebrick-session-$name.csv")
-                file.writeText(csv, Charsets.UTF_8)
-                file
-            }.onSuccess { file ->
-                main.post {
-                    status("已生成 ${file.name}")
-                    val uri = FileProvider.getUriForFile(
-                        this,
-                        "$packageName.files",
-                        file,
-                    )
-                    val send = Intent(Intent.ACTION_SEND).apply {
-                        type = "text/csv"
-                        putExtra(Intent.EXTRA_STREAM, uri)
-                        putExtra(Intent.EXTRA_SUBJECT, "RaceBrick session ${s.id}")
-                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    }
-                    startActivity(Intent.createChooser(send, "导出到 RaceChrono / 文件"))
+        val trackName = tracks.firstOrNull { it.id == s.trackSlot }?.name
+            ?: s.trackName.ifBlank { "track-${s.trackSlot}" }
+        val token = CloudStore.token(this)
+        val uid = currentDeviceUid()
+        val cache = sessionCsvCache[s.slot].orEmpty()
+        if (token.isNullOrBlank() || uid.isBlank() || uid == "local") {
+            if (cache.isNotBlank()) {
+                status("正在生成离线缓存 CSV…")
+                worker.execute {
+                    writeExportAndShare(s, trackName, cache.toByteArray(Charsets.UTF_8), "离线缓存")
                 }
-            }.onFailure { e -> main.post { fail("导出失败：${e.message}") } }
+            } else {
+                exportRunning.remove(s.slot)
+                fail("该场次没有可导出的 CSV（请登录云端账号后下载完整 CSV）")
+                toast("该场次没有可导出的 CSV")
+            }
+            return
+        }
+        val sessionRef = s.uuid.ifBlank { s.slot.toString() }
+        status("正在下载 CSV…")
+        worker.execute {
+            val result = runCatching { cloudApi.downloadSessionCsv(uid, sessionRef, token) }
+            val bytes = result.getOrNull()
+            if (bytes != null && bytes.isNotEmpty()) {
+                writeExportAndShare(s, trackName, bytes, null)
+                return@execute
+            }
+            if (cache.isNotBlank()) {
+                writeExportAndShare(s, trackName, cache.toByteArray(Charsets.UTF_8), "离线缓存")
+                return@execute
+            }
+            val e = result.exceptionOrNull()
+            val msg = when {
+                e == null -> "该场次没有可导出的 CSV"
+                e.message?.contains("HTTP 404") == true -> "该场次没有可导出的 CSV"
+                else -> "导出失败：${e.message}"
+            }
+            main.post {
+                exportRunning.remove(s.slot)
+                if (isFinishing) return@post
+                fail(msg)
+                toast(msg)
+            }
+        }
+    }
+
+    private fun writeExportAndShare(
+        s: RaceSession,
+        trackName: String,
+        bytes: ByteArray,
+        fallbackNote: String?,
+    ) {
+        val written = runCatching {
+            val dir = File(cacheDir, "race_exports").apply { mkdirs() }
+            val file = File(dir, RaceCsvExport.fileName(trackName, s.slot, s.uuid, s.id))
+            file.writeBytes(bytes)
+            file
+        }
+        main.post {
+            exportRunning.remove(s.slot)
+            if (isFinishing) return@post
+            val file = written.getOrNull()
+            if (file == null) {
+                val msg = "导出失败：${written.exceptionOrNull()?.message ?: "写入 CSV 文件失败"}"
+                fail(msg)
+                toast(msg)
+                return@post
+            }
+            val note = if (fallbackNote != null) "（$fallbackNote）" else ""
+            status("已生成 ${file.name}$note")
+            if (fallbackNote != null) toast("已导出离线缓存 CSV")
+            runCatching {
+                val uri = FileProvider.getUriForFile(this, "$packageName.files", file)
+                val send = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/csv"
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    putExtra(Intent.EXTRA_SUBJECT, "RaceBrick session ${file.name}")
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                startActivity(Intent.createChooser(send, "导出 CSV 文件"))
+            }.onFailure { e ->
+                val msg = "导出失败：${e.message}"
+                fail(msg)
+                toast(msg)
+            }
         }
     }
 

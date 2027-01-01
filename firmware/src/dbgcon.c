@@ -15,6 +15,7 @@ typedef int dbgcon_unused_t;
 #include "rowsim.h"
 #include "input.h"
 #include "splash_fx.h"
+#include "track_sat.h"
 #include "gps.h"
 #include "geo.h"
 #include "mpu6050.h"
@@ -122,7 +123,9 @@ static void cmd_help(void) {
            "      enc [auto|2|4] | enctest\n"
            "      splashfx [preview|at <ms>|off]\n"
            "      gps [status|baud <rate>|listen <ms>|scan|raw]\n"
-           "      racestat | racetest25 | deltatest | leddiff [delta]\n");
+           "      racestat | racetest25 | deltatest | leddiff [delta]\n"
+           "      tracksat [slot|status|test]\n"
+           "      laptest | lapflash <0|1|2> [ms] | lapflash off\n");
 }
 
 static void cmd_row(void) {
@@ -2138,6 +2141,132 @@ static void dispatch(char *cmd) {
                "bar=%s seg=%.2fs max=%d g_leds=(R%d G%d Y%d)\n",
                (double)delta, best ? 1 : 0, n, red, green, yellow, off, on_idx,
                bar, (double)LED_SEG_PER_LED, MAX_LED, gred, ggreen, gyellow);
+        return;
+    }
+    if (!strcmp(cmd, "laptest")) {
+        int ok = 1, color_cases = 0, phase_cases = 0, led_cases = 0;
+        static const struct {
+            bool best, has_prev;
+            float prev, lap;
+            uint8_t want;
+        } cc[] = {
+            { true,  false, 0.0f,  42.0f, 2 },  /* first lap best -> purple */
+            { true,  true,  45.0f, 42.0f, 2 },  /* new session best faster -> purple */
+            { true,  true,  40.0f, 42.0f, 2 },  /* session best priority -> purple */
+            { false, true,  45.0f, 44.0f, 0 },  /* faster than prev -> green */
+            { false, true,  45.0f, 45.0f, 1 },  /* equal to prev -> yellow */
+            { false, true,  45.0f, 46.0f, 1 },  /* slower than prev -> yellow */
+            { false, false, 0.0f,  42.0f, 1 },  /* first lap non-best -> yellow */
+            { false, false, 0.0f,  0.0f,  1 },  /* missing time -> yellow */
+        };
+        for (unsigned k = 0; k < sizeof(cc) / sizeof(cc[0]); k++) {
+            uint8_t got = lap_flash_color_pick(cc[k].best, cc[k].has_prev,
+                                               cc[k].prev, cc[k].lap);
+            if (got != cc[k].want) {
+                ok = 0;
+                printf("LAPTEST fail color best=%d prev_ok=%d prev=%.2f lap=%.2f got=%u want=%u\n",
+                       cc[k].best ? 1 : 0, cc[k].has_prev ? 1 : 0,
+                       (double)cc[k].prev, (double)cc[k].lap,
+                       (unsigned)got, (unsigned)cc[k].want);
+            }
+            color_cases++;
+        }
+        static const struct { float rec; int want; } pc[] = {
+            { 2.00f, 0 }, { 1.90f, 0 }, { 1.75f, 1 }, { 1.60f, 1 },
+            { 1.50f, 0 }, { 1.25f, 1 }, { 1.00f, 0 }, { 0.00f, 0 },
+        };
+        for (unsigned k = 0; k < sizeof(pc) / sizeof(pc[0]); k++) {
+            int got = lap_flash_phase(pc[k].rec);
+            if (got != pc[k].want) {
+                ok = 0;
+                printf("LAPTEST fail phase rec=%.2f got=%d want=%d\n",
+                       (double)pc[k].rec, got, pc[k].want);
+            }
+            phase_cases++;
+        }
+        int p100 = lap_flash_phase(2.0f - 0.100f);
+        int p400 = lap_flash_phase(2.0f - 0.400f);
+        if (p100 == p400) { ok = 0; printf("LAPTEST fail invert p100=%d p400=%d\n", p100, p400); }
+        phase_cases++;
+        int tile = lap_flash_tile_size();
+        if (tile < 20 || tile > 30 || UI_W % tile != 0 || UI_H % tile != 0) {
+            ok = 0;
+            printf("LAPTEST fail tile=%d UI=%dx%d\n", tile, UI_W, UI_H);
+        }
+        phase_cases++;
+        static const struct { uint8_t c, r, g, b; } lc[] = {
+            { 0, 0, 255, 0 }, { 1, 255, 255, 0 }, { 2, 255, 0, 255 },
+        };
+        for (unsigned k = 0; k < sizeof(lc) / sizeof(lc[0]); k++) {
+            uint8_t r = 0, g = 0, b = 0;
+            lap_flash_led_rgb(lc[k].c, &r, &g, &b);
+            if (r != lc[k].r || g != lc[k].g || b != lc[k].b) {
+                ok = 0;
+                printf("LAPTEST fail led c=%u got=(%u,%u,%u)\n",
+                       (unsigned)lc[k].c, (unsigned)r, (unsigned)g, (unsigned)b);
+            }
+            led_cases++;
+        }
+        static const struct { float rec; bool on; } rh[] = {
+            { 1.90f, true }, { 1.70f, false }, { 1.50f, true },
+            { 1.30f, false }, { 0.30f, true }, { 0.00f, false },
+        };
+        for (unsigned k = 0; k < sizeof(rh) / sizeof(rh[0]); k++) {
+            bool got = lap_flash_led_on(rh[k].rec);
+            if (got != rh[k].on) {
+                ok = 0;
+                printf("LAPTEST fail rhythm rec=%.2f got=%d want=%d\n",
+                       (double)rh[k].rec, got ? 1 : 0, rh[k].on ? 1 : 0);
+            }
+            led_cases++;
+        }
+        printf("LAPTEST ok=%d color_cases=%d phase_cases=%d led_cases=%d tile=%d inv=%.2fs\n",
+               ok ? 1 : 0, color_cases, phase_cases, led_cases, tile, 0.25);
+        return;
+    }
+    if (!strcmp(cmd, "lapflash")) {
+        char *a = strtok(NULL, " \t");
+        if (!a) {
+            printf("usage: lapflash <0|1|2> [ms] | lapflash off\n");
+            return;
+        }
+        if (!strcmp(a, "off")) {
+            screens_dbg_lapflash(0, 0, 0);
+            printf("LAPFLASH off\n");
+            return;
+        }
+        int color = atoi(a);
+        if (color < 0) color = 0;
+        if (color > 2) color = 2;
+        char *m = strtok(NULL, " \t");
+        int ms = m ? atoi(m) : 100;
+        if (ms < 0) ms = 0;
+        if (ms > 1999) ms = 1999;
+        screens_dbg_lapflash(color, ms, 1);
+        uint8_t r = 0, g = 0, b = 0;
+        lap_flash_led_rgb((uint8_t)color, &r, &g, &b);
+        float rec = 2.0f - (float)ms / 1000.0f;
+        printf("LAPFLASH color=%d ms=%d phase=%d tile=%d led=(%u,%u,%u) on=%d\n",
+               color, ms, lap_flash_phase(rec), lap_flash_tile_size(),
+               (unsigned)r, (unsigned)g, (unsigned)b,
+               lap_flash_led_on(rec) ? 1 : 0);
+        return;
+    }
+    if (!strcmp(cmd, "tracksat")) {
+        char *a = strtok(NULL, " \t");
+        if (!a || !strcmp(a, "status")) {
+            char b[360];
+            track_sat_status(b, sizeof b);
+            printf("TRACKSAT %s\n", b);
+        } else if (!strcmp(a, "test")) {
+            char b[256];
+            bool ok = track_sat_selftest(b, sizeof b);
+            printf("TRACKSAT TEST ok=%d %s\n", ok ? 1 : 0, b);
+        } else {
+            int slot = atoi(a);
+            bool ok = track_sat_request_slot(slot);
+            printf("TRACKSAT trigger slot=%d accepted=%d\n", slot, ok ? 1 : 0);
+        }
         return;
     }
     if (!strcmp(cmd, "racestat")) {

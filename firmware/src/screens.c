@@ -11,6 +11,7 @@
 #include "race_store.h"
 #include "tstore.h"
 #include "track_img.h"
+#include "track_sat.h"
 #include "esp_flash.h"
 #include "esp_partition.h"
 #include "util.h"
@@ -74,6 +75,7 @@ static char    s_slate_code[9];
 static char    s_slate_track[48];
 static void race_finish_prompt(void);
 static void race_abandon_prompt(void);
+static void render_lap_flash(void);
 static bool track_line_norm(const track_t *t, pt_t *p, pt_t *dir);
 static int   s_edit_field;
 static float s_edit_width;
@@ -1157,7 +1159,7 @@ static void render_track_grid(const char *title, int sel, bool edit_mode,
      * bottom-right corner (debug builds; 44 px on 480, same logical ratio). */
     const int by = CH - 15;
     gfx_text(6, by, edit_mode ? "ROTATE PUSH EDIT HOLD SYNC"
-                              : "ROTATE PUSH HOLD SYNC BACK",
+                              : "ROT PUSH 2xSAT HOLD SYNC",
              PAL.dim, 0);
     char page[16];
     snprintf(page, sizeof page, "%d/%d", sel + 1, g.ntracks);
@@ -2173,6 +2175,7 @@ static void render_record_track(void) {
         gfx_text(6, HINT_Y, "DOWN: GPS DEBUG   BACK CANCEL", PAL.orange, 0);
     else
         gfx_text(6, HINT_Y, "PUSH START/FINISH   BACK CANCEL", PAL.dim, 0);
+    render_lap_flash();
 }
 
 /* ================= RECORDED LAPS / FUSION ================= */
@@ -2386,6 +2389,85 @@ static void race_gps_alert_update(bool has_3d, float dt) {
     }
 }
 
+#define LAP_FLASH_INV_MS       250    /* checkerboard inversion period */
+#define LAP_FLASH_TILE_MAIN    24     /* 360x240 -> 15x10 tiles exactly */
+#define LAP_FLASH_TILE_ALT     20     /* 320x240 -> 16x12 tiles exactly */
+#define LAP_FLASH_BLACK        0x0000u
+#define LAP_FLASH_WHITE        0xFFFFu
+
+int lap_flash_tile_size(void) {
+    return (CW % LAP_FLASH_TILE_MAIN == 0) ? LAP_FLASH_TILE_MAIN
+                                           : LAP_FLASH_TILE_ALT;
+}
+
+uint8_t lap_flash_color_pick(bool is_session_best, bool has_prev,
+                             float prev_time, float lap_time) {
+    if (is_session_best) return 2;   /* purple: session fastest has priority */
+    if (has_prev && lap_time > 0.0f && lap_time < prev_time)
+        return 0;                    /* green: faster than previous lap */
+    return 1;                        /* yellow: slower/equal/no previous lap */
+}
+
+static int lap_flash_phase_ms(int ms) {
+    if (ms < 0) ms = 0;
+    return (ms / LAP_FLASH_INV_MS) & 1;
+}
+
+int lap_flash_phase(float rec_flash) {
+    float elapsed = 2.0f - rec_flash;
+    if (elapsed < 0.0f) elapsed = 0.0f;
+    int ms = (int)(elapsed * 1000.0f + 0.5f);
+    return lap_flash_phase_ms(ms);
+}
+
+static bool s_lapflash_hold;
+static int  s_lapflash_hold_ms = 100;
+
+/* Write a full-screen black/white checkerboard straight into the physical
+ * framebuffer: at 20 fps the 2 s flash must not spend tens of ms issuing
+ * scaled logical gfx_fill() calls. Logical tiles map exactly to physical
+ * tiles (480: 24*4/3=32 -> 15x10; 320: 20 -> 16x12). */
+static void lap_fb_run(uint16_t *dst, int n, uint16_t c) {
+    uint32_t v32 = (uint32_t)c | ((uint32_t)c << 16);
+    uint64_t v64 = (uint64_t)v32 | ((uint64_t)v32 << 32);
+    int i = 0;
+    if (((uintptr_t)dst & 7u) == 0) {
+        while (i + 4 <= n) { *(uint64_t *)(dst + i) = v64; i += 4; }
+    } else if (((uintptr_t)dst & 3u) == 0) {
+        while (i + 2 <= n) { *(uint32_t *)(dst + i) = v32; i += 2; }
+    }
+    while (i < n) dst[i++] = c;
+}
+
+static void draw_lap_checkerboard(int phase) {
+    const int tile = lap_flash_tile_size();
+    /* Full white base (also replaces the deferred stage clear), then paint
+     * only the black tiles straight into the physical framebuffer. */
+    gfx_fill(0, 0, CW, CH, LAP_FLASH_WHITE);
+    uint16_t *fb = gfx_fb();
+    if (!fb) return;
+    int pt = (int)lroundf((float)tile * UI_SCALE);
+    if (pt < 1) pt = 1;
+    for (int y = 0; y < LCD_H; y++) {
+        int gy = y / pt;
+        uint16_t *row = fb + (size_t)y * LCD_W;
+        int x = 0;
+        while (x < LCD_W) {
+            int gx = x / pt;
+            int x2 = (gx + 1) * pt;
+            if (x2 > LCD_W) x2 = LCD_W;
+            if (((gx + gy + phase) & 1) == 0)
+                lap_fb_run(row + x, x2 - x, LAP_FLASH_BLACK);
+            x = x2;
+        }
+    }
+}
+
+static bool lap_flash_visible(void) {
+    if (g.rec_flash_time <= 0.0f) return false;
+    return s_lapflash_hold || g.rec_flash > 0.0f;
+}
+
 static void lap_flash_engine(const engine_t *e) {
     g.rec_flash = 2.0f;
     g.rec_flash_time = 0;
@@ -2397,25 +2479,63 @@ static void lap_flash_engine(const engine_t *e) {
     if (t <= 0) return;
     g.rec_flash_time = t;
     g.rec_flash_lap = e->lapLogIndex[li];
-    if (e->hasBestLap && e->bestIndex == e->lapLogIndex[li]) {
-        g.rec_flash_color = 2;
-    } else if (li >= 1 && t < e->lapLogTime[li - 1]) {
-        g.rec_flash_color = 0;
-    }
+    bool best = e->hasBestLap && e->bestIndex == e->lapLogIndex[li];
+    bool has_prev = li >= 1;
+    float prev = has_prev ? e->lapLogTime[li - 1] : 0.0f;
+    g.rec_flash_color = lap_flash_color_pick(best, has_prev, prev, t);
 }
 
 static void render_lap_flash(void) {
-    if (g.rec_flash <= 0.0f || g.rec_flash_time <= 0.0f) return;
+    if (!lap_flash_visible()) return;
+    bool hold = s_lapflash_hold;
+    int phase = hold ? lap_flash_phase_ms(s_lapflash_hold_ms)
+                     : lap_flash_phase(g.rec_flash);
+    draw_lap_checkerboard(phase);
+
     char b[24];
     char label[16];
     u_fmt_time(b, sizeof b, g.rec_flash_time);
     snprintf(label, sizeof label, "LAP %d", g.rec_flash_lap);
-    int h = 60;
-    int y = (CH - h) / 2;
-    gfx_fill(12, y, CW - 24, h, RGB565(255, 255, 255));
-    gfx_text_center(CW / 2, y + 4, label, RGB565(0, 0, 0), 1);
-    gfx_text_center(CW / 2, y + 18, b, RGB565(0, 0, 0), 5);
+    int tscale = 4;
+    int max_w = CW - 56;
+    while (tscale > 2 && gfx_text_w(b, tscale) > max_w) tscale--;
+    int lw = gfx_text_w(label, 1);
+    int tw = gfx_text_w(b, tscale);
+    int bw = (lw > tw ? lw : tw) + 28;
+    if (bw > CW - 16) bw = CW - 16;
+    if (bw < 120) bw = 120;
+    const int bh = 54;
+    int bx = (CW - bw) / 2;
+    int by = (CH - bh) / 2;
+    gfx_fill(bx, by, bw, bh, LAP_FLASH_BLACK);
+    gfx_rect2(bx, by, bw, bh, 2, LAP_FLASH_WHITE);
+    gfx_text_center(CW / 2, by + 5, label, LAP_FLASH_WHITE, 1);
+    gfx_text_center(CW / 2, by + 20, b, LAP_FLASH_WHITE, tscale);
 }
+
+#ifdef ROW_DEBUG
+void screens_dbg_lapflash(int color, int elapsed_ms, int on) {
+    if (!on) {
+        s_lapflash_hold = false;
+        s_lapflash_hold_ms = 0;
+        g.rec_flash = 0.0f;
+        g.rec_flash_time = 0.0f;
+        g.rec_flash_lap = 0;
+        g.rec_flash_color = 1;
+        return;
+    }
+    if (elapsed_ms < 0) elapsed_ms = 0;
+    if (elapsed_ms > 1999) elapsed_ms = 1999;
+    if (color < 0) color = 0;
+    if (color > 2) color = 2;
+    s_lapflash_hold = true;
+    s_lapflash_hold_ms = elapsed_ms;
+    g.rec_flash = 2.0f - (float)elapsed_ms / 1000.0f;
+    g.rec_flash_time = 39.936f;
+    g.rec_flash_lap = 3;
+    g.rec_flash_color = (uint8_t)color;
+}
+#endif
 
 static void render_racing_panel(bool recorded, engine_t *e, float dt) {
     char b[24], b2[24];
@@ -2926,7 +3046,7 @@ static void render_track_detail(void) {
              t->reverse ? "CCW" : "CW");
     gfx_text(rx, CH - 72, startbuf, PAL.dim, 0);
     blink_box(rx, CH - 54, CW - rx - 8, 20, "PUSH EDIT", PAL.cyan);
-    gfx_text_center(CW / 2, HINT_Y, "PUSH EDIT - HOLD SYNC - BACK", PAL.dim, 0);
+    gfx_text_center(CW / 2, HINT_Y, "PUSH START 2xSAT HOLD SYNC BACK", PAL.dim, 0);
 }
 
 /* ================= START LINE EDIT ================= */
@@ -4582,6 +4702,14 @@ static void render_race_saving(void) {
 void screens_render(void) {
     if (screens_slate_active()) { render_clap_slate(); return; }
     if (s_race_save_ui_active) { render_race_saving(); return; }
+    /* The 2 s lap checkerboard fully covers the race/new-track pages: draw
+     * only the flash so the 20 fps budget is not spent on hidden content. */
+    if (lap_flash_visible() &&
+        (g.cur == SC_RACING || g.cur == SC_RACING_RECORDED ||
+         g.cur == SC_NEW_TRACK_MARK_START)) {
+        render_lap_flash();
+        return;
+    }
     switch (g.cur) {
     case SC_HOME: render_home(); break;
     case SC_RACE_MENU: render_race_menu(); break;
@@ -4990,13 +5118,11 @@ static void rec_mark_process_fix(const gps_fix_t *gp) {
             g.rec_delta = g.rec_last_lap - g.rec_best_lap;
             g.rec_flash_time = lap_time;
             g.rec_flash_lap = g.rec_laps;
-            g.rec_flash_color = 1;
-            if (g.rec_laps == 1 || lap_time <= g.rec_best_lap) {
-                g.rec_flash_color = 2;
-            } else if (g.rec_lap_data && g.rec_lap_n >= 2 &&
-                       lap_time < g.rec_lap_data[g.rec_lap_n - 2].time) {
-                g.rec_flash_color = 0;
-            }
+            bool flash_best = (g.rec_laps == 1 || lap_time <= g.rec_best_lap);
+            bool flash_prev = g.rec_lap_data && g.rec_lap_n >= 2;
+            float prev_time = flash_prev ? g.rec_lap_data[g.rec_lap_n - 2].time : 0.0f;
+            g.rec_flash_color = lap_flash_color_pick(flash_best, flash_prev,
+                                                     prev_time, lap_time);
             g.rec_flash = 2.0f;
             g.rec_n = 0; g.rec_dist = 0;
             if (app_rec_reserve(1)) g.rec_pts[g.rec_n++] = (pt_t){mx, my};
@@ -6371,6 +6497,10 @@ void screens_handle(const event_t *ev) {
             cloud_sync_request_track_sync(false);
             return;
         }
+        if (ev->type == EV_DOUBLE && (ev->button == BTN_PUSH || ev->button == BTN_OK)) {
+            if (g.ntracks) track_sat_request_track(&g.tracks[g.cursor]);
+            return;
+        }
         if ((d || lr) && g.ntracks) { track_grid_move(&g.cursor, g.ntracks, d, lr); return; }
         if (ev->type != EV_PRESS) return;
         if (ev->button == BTN_PUSH) {
@@ -6391,6 +6521,10 @@ void screens_handle(const event_t *ev) {
     case SC_TRACK_DETAIL:
         if (ev->type == EV_LONG && (ev->button == BTN_PUSH || ev->button == BTN_OK)) {
             cloud_sync_request_track_sync(false);
+            return;
+        }
+        if (ev->type == EV_DOUBLE && (ev->button == BTN_PUSH || ev->button == BTN_OK)) {
+            if (g.engine.track) track_sat_request_track(g.engine.track);
             return;
         }
         if (ev->type != EV_PRESS) return;

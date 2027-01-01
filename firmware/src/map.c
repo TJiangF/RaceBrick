@@ -94,15 +94,27 @@ void map_fit_points(tmap_t *m, const pt_t *pts, int n, float minSpan) {
 }
 
 #define FITBUF 1200
-static pt_t s_fitbuf[FITBUF];
+/* Scratch buffer for map_fit_engine().  Allocated lazily in PSRAM: keeping the
+ * 9.6 KiB in internal RAM starves the TLS AES-DMA chunk buffers (1,600 B x 2)
+ * on 4G/HTTPS responses. */
+static pt_t *s_fitbuf;
+static pt_t *fitbuf_get(void) {
+    if (!s_fitbuf) {
+        s_fitbuf = (pt_t *)heap_caps_malloc(sizeof(pt_t) * FITBUF,
+                                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    }
+    return s_fitbuf;
+}
 void map_fit_engine(tmap_t *m, const engine_t *e, float minSpan) {
+    pt_t *buf = fitbuf_get();
+    if (!buf) return;
     int n = 0;
     for (int l = 0; l < e->nLaps && n < FITBUF; l++)
         for (int i = 0; i < e->laps[l].nTrace && n < FITBUF; i++)
-            s_fitbuf[n++] = e->laps[l].trace[i];
+            buf[n++] = e->laps[l].trace[i];
     for (int i = 0; i < e->nTrace && n < FITBUF; i++)
-        s_fitbuf[n++] = e->lapTrace[i];
-    fit(m, s_fitbuf, n, minSpan);
+        buf[n++] = e->lapTrace[i];
+    fit(m, buf, n, minSpan);
 }
 
 void map_smooth(tmap_t *m, float dt, float rate) {

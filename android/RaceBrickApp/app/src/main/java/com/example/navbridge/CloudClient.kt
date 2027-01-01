@@ -447,6 +447,34 @@ class CloudApi {
         }
     }
 
+    /**
+     * Download the complete raw Race Log CSV (Format,3 full samples) from the cloud.
+     * `sessionRef` may be the session UUID or the local slot number. Returns raw bytes
+     * without any text conversion; non-2xx responses throw with HTTP code and detail.
+     */
+    fun downloadSessionCsv(uid: String, sessionRef: String, token: String): ByteArray {
+        val requestPath = "/api/platform/devices/${path(uid)}/sessions/${path(sessionRef)}/csv"
+        val conn = URL(BASE_URL + requestPath).openConnection() as HttpURLConnection
+        try {
+            conn.requestMethod = "GET"
+            conn.connectTimeout = 15_000
+            conn.readTimeout = 120_000
+            conn.useCaches = false
+            conn.setRequestProperty("Authorization", "Bearer $token")
+            conn.setRequestProperty("Accept", "text/csv")
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                val text = conn.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty()
+                val detail = runCatching { JSONObject(text).optString("detail") }
+                    .getOrNull().orEmpty().ifBlank { text.take(300) }
+                throw IllegalStateException("HTTP $code: $detail")
+            }
+            return conn.inputStream.use { it.readBytes() }
+        } finally {
+            conn.disconnect()
+        }
+    }
+
     private fun path(uid: String): String =
         URLEncoder.encode(uid, StandardCharsets.UTF_8.name())
 
