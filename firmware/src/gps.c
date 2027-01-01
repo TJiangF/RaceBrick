@@ -127,21 +127,109 @@ static bool nmea_utc_time(const char *s, int *hh, int *mm, int *ss, uint64_t *to
 
 /* A new GNSS time is a new fix. GGA and RMC carrying the same second/fraction
  * must not increment twice, otherwise race_store records duplicate samples. */
-static void note_gnss_time(uint64_t tod_us) {
+static bool note_gnss_time(uint64_t tod_us) {
     /* NMEA and NAV-PVT can describe the same fix with a few ms of rounding
      * difference. Coalesce them; otherwise every GGA+RMC+PVT triplet would
-     * create duplicate race samples. */
+     * create duplicate race samples. Returns true when a new fix epoch began. */
     const int64_t coalesce_us = 20000;
     if (!s_st.fix_time_valid ||
         llabs((long long)tod_us - (long long)s_st.fix_time_us) > coalesce_us) {
         s_st.fix_time_valid = true;
         s_st.fix_time_us = tod_us;
         s_st.fix_seq++;
-    } else {
-        /* keep the latest (normally the more precise) timestamp */
-        s_st.fix_time_us = tod_us;
+        return true;
+    }
+    /* keep the latest (normally the more precise) timestamp */
+    s_st.fix_time_us = tod_us;
+    return false;
+}
+
+/* ---- per-fix snapshot queue (static ring, 32 entries) ---- */
+static gps_fix_t s_fixq[GPS_FIX_QUEUE_LEN];
+static int s_fixq_rd, s_fixq_wr, s_fixq_n;
+static uint32_t s_fixq_dropped;
+
+static void fix_snapshot(gps_fix_t *f) {
+    f->lat = s_st.lat;
+    f->lon = s_st.lon;
+    f->alt = s_st.alt;
+    f->speed_kmh = s_st.speed_kmh;
+    f->hacc = s_st.hacc;
+    f->hdop = s_st.hdop;
+    f->course = s_st.course;
+    f->fix_type = s_st.fix_type;
+    f->fix_quality = s_st.fix_quality;
+    f->sats_used = s_st.sats_used;
+    f->fix_seq = s_st.fix_seq;
+    f->fix_time_us = s_st.fix_time_us;
+    f->has_pos = s_st.has_pos;
+    f->fix_time_valid = s_st.fix_time_valid;
+}
+
+/* new_fix=true: a new fix epoch just began -> push. false: another message
+ * for the same coalesced fix (e.g. GGA then RMC/PVT) -> refresh the tail. */
+static void fix_queue_commit(bool new_fix) {
+    if (!s_st.fix_time_valid || s_st.fix_seq == 0) return;
+    gps_fix_t snap;
+    fix_snapshot(&snap);
+    if (new_fix) {
+        if (s_fixq_n >= GPS_FIX_QUEUE_LEN) {
+            s_fixq_rd = (s_fixq_rd + 1) % GPS_FIX_QUEUE_LEN;
+            s_fixq_n--;
+            s_fixq_dropped++;
+            if (s_fixq_dropped == 1 || (s_fixq_dropped % 50u) == 0)
+                ESP_LOGW(TAG, "fix queue overflow: dropped=%lu (len=%d)",
+                         (unsigned long)s_fixq_dropped, GPS_FIX_QUEUE_LEN);
+        }
+        s_fixq[s_fixq_wr] = snap;
+        s_fixq_wr = (s_fixq_wr + 1) % GPS_FIX_QUEUE_LEN;
+        s_fixq_n++;
+    } else if (s_fixq_n > 0) {
+        int last = (s_fixq_wr + GPS_FIX_QUEUE_LEN - 1) % GPS_FIX_QUEUE_LEN;
+        if (s_fixq[last].fix_seq == snap.fix_seq) s_fixq[last] = snap;
     }
 }
+
+bool gps_fix_next(gps_fix_t *out) {
+    if (s_fixq_n <= 0) return false;
+    if (out) *out = s_fixq[s_fixq_rd];
+    s_fixq_rd = (s_fixq_rd + 1) % GPS_FIX_QUEUE_LEN;
+    s_fixq_n--;
+    return true;
+}
+
+int gps_fix_queue_count(void) { return s_fixq_n; }
+uint32_t gps_fix_dropped(void) { return s_fixq_dropped; }
+
+void gps_fix_queue_clear(void) {
+    s_fixq_rd = s_fixq_wr = s_fixq_n = 0;
+}
+
+void gps_fix_queue_keep_latest(void) {
+    if (s_fixq_n <= 1) return;
+    int last = (s_fixq_wr + GPS_FIX_QUEUE_LEN - 1) % GPS_FIX_QUEUE_LEN;
+    s_fixq[0] = s_fixq[last];
+    s_fixq_rd = 0;
+    s_fixq_wr = 1;
+    s_fixq_n = 1;
+}
+
+#ifdef ROW_DEBUG
+bool gps_dbg_fix_push(const gps_fix_t *fix) {
+    if (!fix) return false;
+    if (s_fixq_n >= GPS_FIX_QUEUE_LEN) {
+        s_fixq_rd = (s_fixq_rd + 1) % GPS_FIX_QUEUE_LEN;
+        s_fixq_n--;
+        s_fixq_dropped++;
+    }
+    s_fixq[s_fixq_wr] = *fix;
+    s_fixq_wr = (s_fixq_wr + 1) % GPS_FIX_QUEUE_LEN;
+    s_fixq_n++;
+    return true;
+}
+
+void gps_dbg_fix_restore_dropped(uint32_t v) { s_fixq_dropped = v; }
+#endif
 
 static gps_sat_t *sat_find_sys(char sys, int prn) {
     for (int i = 0; i < s_st.nsat; i++)
@@ -215,14 +303,16 @@ static void handle_line(const char *raw) {
     const char *type = id + idlen - 3;   /* "GGA" / "GSV" / ... */
 
     if (!strcmp(type, "GGA")) {
-        snprintf(s_st.last_gga, sizeof(s_st.last_gga), "%s", raw);
+        snprintf(s_st.last_gga, sizeof s_st.last_gga, "%s", raw);
         if (nf > 8) {
             int hh, mm2, ss;
             uint64_t tod = 0;
+            bool time_ok = false, new_fix = false;
             if (nmea_utc_time(f[1], &hh, &mm2, &ss, &tod)) {
                 s_st.has_time = true;
                 s_st.utc_h = hh; s_st.utc_m = mm2; s_st.utc_s = ss;
-                note_gnss_time(tod);
+                new_fix = note_gnss_time(tod);
+                time_ok = true;
             }
             if (f[2][0]) { s_st.lat = nmea_deg(f[2], f[3]); s_st.has_pos = true; }
             if (f[4][0]) s_st.lon = nmea_deg(f[4], f[5]);
@@ -232,15 +322,18 @@ static void handle_line(const char *raw) {
             if (q > 0 && ns > 0) s_st.sats_used = ns;  /* don't let no-fix samples (numSats=0) zero it */
             s_st.hdop = atof(f[8]);
             if (nf > 9) s_st.alt = atof(f[9]);
+            if (time_ok) fix_queue_commit(new_fix);
         }
     } else if (!strcmp(type, "RMC")) {
         if (nf > 8) {
             int hh, mm2, ss;
             uint64_t tod = 0;
+            bool time_ok = false, new_fix = false;
             if (nmea_utc_time(f[1], &hh, &mm2, &ss, &tod)) {
                 s_st.has_time = true;
                 s_st.utc_h = hh; s_st.utc_m = mm2; s_st.utc_s = ss;
-                note_gnss_time(tod);
+                new_fix = note_gnss_time(tod);
+                time_ok = true;
             }
             if (f[3][0]) { s_st.lat = nmea_deg(f[3], f[4]); s_st.has_pos = true; }
             if (f[5][0]) s_st.lon = nmea_deg(f[5], f[6]);
@@ -249,6 +342,7 @@ static void handle_line(const char *raw) {
             if (nf > 9 && f[9][0] && strlen(f[9]) >= 6) {
                 s_st.day = nmea_u2(f[9]); s_st.month = nmea_u2(f[9] + 2); s_st.year = 2000 + nmea_u2(f[9] + 4);
             }
+            if (time_ok) fix_queue_commit(new_fix);
         }
     } else if (!strcmp(type, "GSA")) {
         snprintf(s_st.last_gsa, sizeof(s_st.last_gsa), "%s", raw);
@@ -364,6 +458,7 @@ static void ubx_navpvt(const uint8_t *p, int len) {
     if (valid & 0x01) {
         s_st.year = year; s_st.month = month; s_st.day = day;
     }
+    bool time_ok = false, new_fix = false;
     if (valid & 0x02) {
         int sec = second;
         int32_t ns = nano;
@@ -374,7 +469,8 @@ static void ubx_navpvt(const uint8_t *p, int len) {
                        (uint64_t)(ns / 1000);
         s_st.has_time = true;
         s_st.utc_h = hour; s_st.utc_m = minute; s_st.utc_s = sec;
-        note_gnss_time(tod);
+        new_fix = note_gnss_time(tod);
+        time_ok = true;
     }
     /* Position fields are meaningful for 2D/3D fixes. */
     if (fix_type >= 2) {
@@ -393,6 +489,7 @@ static void ubx_navpvt(const uint8_t *p, int len) {
     }
     if (!s_st.pvt_ok) ESP_LOGI(TAG, "NAV-PVT active (precise UTC + position)");
     s_st.pvt_ok = true;
+    if (time_ok) fix_queue_commit(new_fix);
 }
 
 static void ubx_process(const uint8_t *f, int n) {
@@ -770,13 +867,13 @@ void gps_set_nav_rate(int hz) {
     uint16_t meas = (uint16_t)(1000 / hz);
     uint8_t rate[6] = {(uint8_t)(meas & 0xFF), (uint8_t)(meas >> 8), 0x01, 0x00, 0x01, 0x00};
     ubx_send(0x06, 0x08, rate, 6);
-    ubx_cfg_msg(0x00, 0, 1, 0, 0, 0);
-    ubx_cfg_msg(0x04, 0, 1, 0, 0, 0);
-    ubx_cfg_msg(0x02, 0, (uint8_t)hz, 0, 0, 0);
-    ubx_cfg_msg(0x03, 0, (uint8_t)hz, 0, 0, 0);
-    ubx_cfg_msg(0x05, 0, 0, 0, 0, 0);
-    ubx_cfg_msg(0x01, 0, 0, 0, 0, 0);
-    /* NAV-PVT is the preferred precise timing/position source. */
+    ubx_cfg_msg(0x00, 0, 1, 0, 0, 0);        /* GGA: 1 Hz backup */
+    ubx_cfg_msg(0x04, 0, 1, 0, 0, 0);        /* RMC: 1 Hz backup */
+    ubx_cfg_msg(0x02, 0, 1, 0, 0, 0);        /* GSA: 1 Hz (was hz) */
+    ubx_cfg_msg(0x03, 0, 1, 0, 0, 0);        /* GSV: 1 Hz (was hz; saves bandwidth) */
+    ubx_cfg_msg(0x05, 0, 0, 0, 0, 0);        /* VTG: off */
+    ubx_cfg_msg(0x01, 0, 0, 0, 0, 0);        /* GLL: off */
+    /* NAV-PVT is the only 25 Hz stream (precise timing/position source). */
     ubx_cfg_msg_cls(0x01, 0x07, 0, (uint8_t)hz, 0, 0, 0);
     if (hz == 25 && !s_gps_bds_only) {
         gps_cfg_gps_bds();

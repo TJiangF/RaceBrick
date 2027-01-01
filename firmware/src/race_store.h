@@ -153,6 +153,8 @@ typedef struct {
 bool race_store_save_get_info(race_save_info_t *out);
 bool race_store_active(void);
 int  race_store_current_slot(void);
+/* Samples captured so far in the active (in-progress) session (diagnostics). */
+uint32_t race_store_active_samples(void);
 /* Stable UUID of the currently active (in-progress) session. Returns false
  * when no session is active. */
 bool race_store_current_session_id(rb_uuid_t *out);

@@ -121,7 +121,8 @@ static void cmd_help(void) {
            "      powersave [0|1] | wifi status | 4g status | sys | heapcheck\n"
            "      enc [auto|2|4] | enctest\n"
            "      splashfx [preview|at <ms>|off]\n"
-           "      gps [status|baud <rate>|listen <ms>|scan|raw]\n");
+           "      gps [status|baud <rate>|listen <ms>|scan|raw]\n"
+           "      racestat | racetest25\n");
 }
 
 static void cmd_row(void) {
@@ -1963,6 +1964,119 @@ static void dispatch(char *cmd) {
         return;
     }
     if (!strcmp(cmd, "enctest")) { cmd_enctest(); return; }
+    if (!strcmp(cmd, "racestat")) {
+        gps_state_t *gp = gps_get();
+        printf("RACESTAT gps_fix_seq=%u gps_fix_time_us=%llu fix_type=%d has_pos=%d queue=%d dropped=%lu "
+               "race_active=%d race_slot=%d race_samples=%u engine_running=%d lap=%d real=%d\n",
+               (unsigned)gp->fix_seq, (unsigned long long)gp->fix_time_us,
+               gp->fix_type, gp->has_pos ? 1 : 0,
+               gps_fix_queue_count(), (unsigned long)gps_fix_dropped(),
+               race_store_active() ? 1 : 0, race_store_current_slot(),
+               (unsigned)race_store_active_samples(),
+               g.engine.running ? 1 : 0, g.engine.lap, g.engine.real ? 1 : 0);
+        return;
+    }
+    if (!strcmp(cmd, "racetest25")) {
+        if (race_store_active() || g.engine.running || g.cur == SC_RACING ||
+            g.cur == SC_RACING_RECORDED || g.cur == SC_NEW_TRACK_MARK_START) {
+            printf("RACETEST25 busy (race/recording active)\n");
+            return;
+        }
+        gps_fix_queue_clear();
+        uint32_t drop0 = gps_fix_dropped();
+        const uint64_t base = 1000000ULL;
+        const uint32_t seq0 = 90000;
+        int injected = 0, drained = 0;
+        int order_ok = 1, timing_ok = 1;
+        int max_q = 0;
+        int64_t t = 0, next_fix_ms = 0, next_render_ms = 0, block_until_ms = -1;
+        uint32_t expect_seq = seq0;
+        uint64_t expect_time = base;
+        while (t <= 1150) {
+            while (next_fix_ms <= t && injected < 25) {
+                gps_fix_t f;
+                memset(&f, 0, sizeof f);
+                f.lat = 31.0 + (double)injected * 1e-5;
+                f.lon = 121.0 + (double)injected * 1e-5;
+                f.speed_kmh = 30.0f;
+                f.hacc = 2.0f;
+                f.hdop = 1.0f;
+                f.course = 0.0f;
+                f.fix_type = 2;
+                f.fix_quality = 1;
+                f.sats_used = 12;
+                f.fix_seq = seq0 + (uint32_t)injected;
+                f.fix_time_us = base + (uint64_t)injected * 40000ULL;
+                f.has_pos = true;
+                f.fix_time_valid = true;
+                gps_dbg_fix_push(&f);
+                injected++;
+                next_fix_ms += 40;   /* 25 Hz */
+            }
+            int q = gps_fix_queue_count();
+            if (q > max_q) max_q = q;
+            /* 20 fps rendering: every 50 ms a 30 ms render block delays service. */
+            if (block_until_ms < 0 && t >= next_render_ms) {
+                block_until_ms = t + 30;
+                next_render_ms = t + 50;
+            }
+            bool service = false;
+            if (block_until_ms >= 0) {
+                if (t >= block_until_ms) { block_until_ms = -1; service = true; }
+            } else if ((t % 5) == 0) {
+                service = true;
+            }
+            if (service) {
+                gps_fix_t fx;
+                while (gps_fix_next(&fx)) {
+                    if (fx.fix_seq != expect_seq) order_ok = 0;
+                    if (fx.fix_time_us != base + (uint64_t)drained * 40000ULL) timing_ok = 0;
+                    expect_seq++;
+                    expect_time += 40000ULL;
+                    (void)expect_time;
+                    drained++;
+                }
+            }
+            t++;
+        }
+        gps_fix_t fx;
+        while (gps_fix_next(&fx)) {
+            if (fx.fix_seq != expect_seq) order_ok = 0;
+            if (fx.fix_time_us != base + (uint64_t)drained * 40000ULL) timing_ok = 0;
+            expect_seq++;
+            drained++;
+        }
+        uint32_t dropped = gps_fix_dropped() - drop0;
+        bool ok = (injected == 25 && drained == 25 && order_ok && timing_ok && dropped == 0);
+
+        /* Overflow contract: 40 pushes without drain keep newest 32, drop 8. */
+        gps_fix_queue_clear();
+        uint32_t d1 = gps_fix_dropped();
+        for (int i = 0; i < 40; i++) {
+            gps_fix_t f;
+            memset(&f, 0, sizeof f);
+            f.fix_seq = 1000u + (uint32_t)i;
+            f.fix_time_us = 5000000ULL + (uint64_t)i * 40000ULL;
+            f.has_pos = true;
+            f.fix_time_valid = true;
+            gps_dbg_fix_push(&f);
+        }
+        int kept = gps_fix_queue_count();
+        uint32_t odrop = gps_fix_dropped() - d1;
+        gps_fix_t first;
+        memset(&first, 0, sizeof first);
+        bool first_ok = gps_fix_next(&first) && first.fix_seq == 1008u;
+        bool ov_ok = (kept == GPS_FIX_QUEUE_LEN && odrop == 8 && first_ok);
+        gps_fix_queue_clear();
+        gps_dbg_fix_restore_dropped(drop0);
+        if (!ov_ok) ok = false;
+        printf("RACETEST25 ok=%d injected=%d drained=%d order=%d timing=%d max_q=%d dropped=%lu "
+               "overflow={kept=%d dropped=%lu first_seq=%lu ok=%d}\n",
+               ok ? 1 : 0, injected, drained, order_ok ? 1 : 0, timing_ok ? 1 : 0,
+               max_q, (unsigned long)dropped, kept, (unsigned long)odrop,
+               (unsigned long)(first.fix_seq), ov_ok ? 1 : 0);
+        return;
+    }
     if (!strcmp(cmd, "gps")) {
         char *sub = strtok(NULL, " \t");
         char sbuf[320];

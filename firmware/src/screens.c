@@ -4806,93 +4806,20 @@ void screens_enter(scid_t id) {
     gps_set_nav_rate(screen_gps_hz(id));
 }
 
-/* ================= update ================= */
-void screens_update(float dt) {
-    engine_t *e = &g.engine;
-    if (s_race_save_ui_active) { screens_race_save_tick(); return; }
-    if (g.cur == SC_SPORTS_MENU || g.cur == SC_ROWING_MENU || g.cur == SC_ROWING_TRAIN ||
-        g.cur == SC_ROWING_RECORDS || g.cur == SC_ROWING_RECORD_DETAIL) {
-        row_ui_update(dt);
-        return;
-    }
-    switch (g.cur) {
-    case SC_IMU_CALIB: {
-        if (g.imu_phase == 0) {
-            imu6_t s;
-            if (!read_real_imu(&s)) {
-                /* A failed I2C read used to become a zero sample, which looked
-                 * like violent motion and reset the entire stable window. */
-                static int64_t last_warn;
-                int64_t now = esp_timer_get_time();
-                if (now - last_warn > 5000000) {
-                    last_warn = now;
-                    ESP_LOGW("imu", "calibration read failed; holding state");
-                }
-                break;
-            }
-            imu_win_push(&s);
-            bool stable = imu_win_is_stable();
-            if (!stable) {
-                /* Any real motion invalidates the run; the next still period
-                 * starts a fresh calibration instead of reusing old samples. */
-                g.imu_stable = false;
-                g.imu_ns = 0;
-                g.imu_progress = 0;
-            } else {
-                if (!g.imu_stable) {
-                    g.imu_ns = 0;
-                    g.imu_progress = 0;
-                }
-                g.imu_stable = true;
-                if (g.imu_ns < 100) g.imu_samples[g.imu_ns++] = s;
-                g.imu_progress += dt * 1000.0f;
-            }
-            if (g.imu_phase == 0 && g.imu_progress >= IMU_CALIB_MS) {
-                imu6_t m = {0, 0, 0, 0, 0, 0};
-                int n2 = g.imu_ns;
-                if (n2) {
-                    for (int i = 0; i < n2; i++) {
-                        m.ax += g.imu_samples[i].ax; m.ay += g.imu_samples[i].ay; m.az += g.imu_samples[i].az;
-                        m.gx += g.imu_samples[i].gx; m.gy += g.imu_samples[i].gy; m.gz += g.imu_samples[i].gz;
-                    }
-                    m.ax /= n2; m.ay /= n2; m.az /= n2; m.gx /= n2; m.gy /= n2; m.gz /= n2;
-                }
-                app_apply_imu_reference(&m);
-                ESP_LOGI("imu", "calibrated: a(%.3f,%.3f,%.3f) g(%.1f,%.1f,%.1f)",
-                         m.ax, m.ay, m.az, m.gx, m.gy, m.gz);
-                g.i_gmax = 0;
-                g.imu_progress = IMU_CALIB_MS;
-                g.imu_phase = 1;
-                g.imu_doneTimer = 0.8f;
-                app_boot_cal_complete("auto");
-                app_toast("IMU CALIBRATED");
-                if (g.set_snd_calib) buzzer_play_id(SND_CALIB);
-            }
-        } else if (g.imu_phase == 1) {
-            g.imu_doneTimer -= dt;
-            if (g.imu_doneTimer <= 0) app_go_home_to(0);
-        }
-        break;
-    }
-    case SC_PERF:
-        perf_update(dt);
-        break;
-    case SC_NEW_TRACK_MARK_START: {
-        gps_state_t *gp = gps_get();
-        if (g.rec_state != 1) break;
-        if (!g.overlay_active)
-            race_gps_alert_update(gp->has_pos && gp->fix_type >= 2, dt);
-        if (gp->fix_seq && gp->fix_seq == g.rec_last_fix_seq) break;
+/* One GNSS fix for SC_NEW_TRACK_MARK_START recording (drained per fix from
+ * the gps fix queue so 25 Hz fixes are never collapsed by UI frames). */
+static void rec_mark_process_fix(const gps_fix_t *gp) {
+        if (gp->fix_seq && gp->fix_seq == g.rec_last_fix_seq) return;
         if (gp->fix_seq) g.rec_last_fix_seq = gp->fix_seq;
         if (!gp->has_pos || gp->fix_type < 2) {
             if (g.rec_has_ref) g.rec_lap_bad_fix = true;
-            break;
+            return;
         }
         if (!g.rec_has_ref) {
             g.rec_has_ref = true;
             g.rec_lat0 = gp->lat; g.rec_lon0 = gp->lon;
             g.rec_n = 0; g.rec_dist = 0;
-            if (!app_rec_reserve(1)) break;
+            if (!app_rec_reserve(1)) return;
             g.rec_pts[g.rec_n++] = (pt_t){0, 0};
             g.rec_last = (pt_t){0, 0};
             g.rec_lap_start_us = gp->fix_time_valid ? gp->fix_time_us : 0;
@@ -4900,7 +4827,7 @@ void screens_update(float dt) {
             g.rec_last_fix_seq = gp->fix_seq;
             g.rec_line_ok = false; g.rec_armed = false; g.rec_along_prev = 0;
             g.rec_laps = 0; g.rec_last_lap = g.rec_best_lap = g.rec_delta = 0;
-            break;
+            return;
         }
         /* New-track lap timing also follows GNSS fixes, not UI frames. */
         g.rec_warm_fixes++;
@@ -5009,7 +4936,7 @@ void screens_update(float dt) {
                 }
             }
         }
-        if (!g.rec_line_ok) break;
+        if (!g.rec_line_ok) return;
         float h = g.rec_hdg;
         float along = mx * cosf(h) + my * sinf(h);
         float latd  = -mx * sinf(h) + my * cosf(h);
@@ -5060,14 +4987,97 @@ void screens_update(float dt) {
             g.rec_along_prev = along;
         }
         if (gp->fix_time_valid) g.rec_prev_fix_us = gp->fix_time_us;
+}
+
+/* ================= update ================= */
+void screens_update(float dt) {
+    engine_t *e = &g.engine;
+    bool race_scr = (g.cur == SC_RACING || g.cur == SC_RACING_RECORDED ||
+                     g.cur == SC_NEW_TRACK_MARK_START);
+    if (!race_scr || s_race_save_ui_active) gps_fix_queue_keep_latest();
+    if (s_race_save_ui_active) { screens_race_save_tick(); return; }
+    if (g.cur == SC_SPORTS_MENU || g.cur == SC_ROWING_MENU || g.cur == SC_ROWING_TRAIN ||
+        g.cur == SC_ROWING_RECORDS || g.cur == SC_ROWING_RECORD_DETAIL) {
+        row_ui_update(dt);
+        return;
+    }
+    switch (g.cur) {
+    case SC_IMU_CALIB: {
+        if (g.imu_phase == 0) {
+            imu6_t s;
+            if (!read_real_imu(&s)) {
+                /* A failed I2C read used to become a zero sample, which looked
+                 * like violent motion and reset the entire stable window. */
+                static int64_t last_warn;
+                int64_t now = esp_timer_get_time();
+                if (now - last_warn > 5000000) {
+                    last_warn = now;
+                    ESP_LOGW("imu", "calibration read failed; holding state");
+                }
+                break;
+            }
+            imu_win_push(&s);
+            bool stable = imu_win_is_stable();
+            if (!stable) {
+                /* Any real motion invalidates the run; the next still period
+                 * starts a fresh calibration instead of reusing old samples. */
+                g.imu_stable = false;
+                g.imu_ns = 0;
+                g.imu_progress = 0;
+            } else {
+                if (!g.imu_stable) {
+                    g.imu_ns = 0;
+                    g.imu_progress = 0;
+                }
+                g.imu_stable = true;
+                if (g.imu_ns < 100) g.imu_samples[g.imu_ns++] = s;
+                g.imu_progress += dt * 1000.0f;
+            }
+            if (g.imu_phase == 0 && g.imu_progress >= IMU_CALIB_MS) {
+                imu6_t m = {0, 0, 0, 0, 0, 0};
+                int n2 = g.imu_ns;
+                if (n2) {
+                    for (int i = 0; i < n2; i++) {
+                        m.ax += g.imu_samples[i].ax; m.ay += g.imu_samples[i].ay; m.az += g.imu_samples[i].az;
+                        m.gx += g.imu_samples[i].gx; m.gy += g.imu_samples[i].gy; m.gz += g.imu_samples[i].gz;
+                    }
+                    m.ax /= n2; m.ay /= n2; m.az /= n2; m.gx /= n2; m.gy /= n2; m.gz /= n2;
+                }
+                app_apply_imu_reference(&m);
+                ESP_LOGI("imu", "calibrated: a(%.3f,%.3f,%.3f) g(%.1f,%.1f,%.1f)",
+                         m.ax, m.ay, m.az, m.gx, m.gy, m.gz);
+                g.i_gmax = 0;
+                g.imu_progress = IMU_CALIB_MS;
+                g.imu_phase = 1;
+                g.imu_doneTimer = 0.8f;
+                app_boot_cal_complete("auto");
+                app_toast("IMU CALIBRATED");
+                if (g.set_snd_calib) buzzer_play_id(SND_CALIB);
+            }
+        } else if (g.imu_phase == 1) {
+            g.imu_doneTimer -= dt;
+            if (g.imu_doneTimer <= 0) app_go_home_to(0);
+        }
+        break;
+    }
+    case SC_PERF:
+        perf_update(dt);
+        break;
+    case SC_NEW_TRACK_MARK_START: {
+        if (g.rec_state != 1) { gps_fix_queue_keep_latest(); break; }
+        gps_state_t *gs = gps_get();
+        if (!g.overlay_active)
+            race_gps_alert_update(gs->has_pos && gs->fix_type >= 2, dt);
+        gps_fix_t fx;
+        while (gps_fix_next(&fx)) rec_mark_process_fix(&fx);
         break;
     }
     case SC_RACING:
-    case SC_RACING_RECORDED:
-        if (g.overlay_active) break;
-        gps_state_t *gp = gps_get();
+    case SC_RACING_RECORDED: {
+        if (g.overlay_active) { gps_fix_queue_keep_latest(); break; }
+        gps_state_t *gs = gps_get();
         bool racing_slate = screens_slate_active();
-        race_gps_alert_update(gp->has_pos && gp->fix_type >= 2, dt);
+        race_gps_alert_update(gs->has_pos && gs->fix_type >= 2, dt);
         if (!racing_slate && !s_race_exit_locked) {
             bool hold_push = input_is_down(BTN_PUSH) &&
                              input_held_ms(BTN_PUSH) >= RACE_BACK_HOLD_MS;
@@ -5076,22 +5086,23 @@ void screens_update(float dt) {
             if (hold_push) {
                 s_race_exit_locked = true;
                 race_finish_prompt();
+                gps_fix_queue_keep_latest();
                 break;
             }
             if (hold_back) {
                 s_race_exit_locked = true;
                 race_abandon_prompt();
+                gps_fix_queue_keep_latest();
                 break;
             }
         } else if (!input_is_down(BTN_PUSH) && !input_is_down(BTN_BACK)) {
             s_race_exit_locked = false;
         }
         if (g.engine_valid) {
-            bool gnss_fix = gp->has_pos && gp->fix_type >= 1 && gp->fix_time_valid;
             bool g_sample_ok = false;
-            if (e->real) {
-                /* Read/smooth G BEFORE storing the GNSS sample so each raw
-                 * sample carries the same vehicle-frame G as the G-meter. */
+            if (e->real && gps_fix_queue_count() > 0) {
+                /* Read/smooth G once per drained batch BEFORE storing GNSS
+                 * samples (same vehicle-frame G as the G-meter). */
                 float ax, ay, az, gx, gy, gz, tp;
                 if (g.imu_ok && mpu6050_read(&ax, &ay, &az, &gx, &gy, &gz, &tp)) {
                     float gl, gn, gu;
@@ -5101,39 +5112,48 @@ void screens_update(float dt) {
                         e->gLong = e->gLong * (1 - k) + gn * k;
                         g_sample_ok = true;
                     }
-                    e->gTick = (e->gTick + 1) % 2;
-                    if (e->gTick == 0) {
-                        if (e->nGTrail < 70) e->gTrail[e->nGTrail++] = (gpt_t){e->gLat, e->gLong};
-                        else {
-                            memmove(&e->gTrail[0], &e->gTrail[1], sizeof(gpt_t) * 69);
-                            e->gTrail[69] = (gpt_t){e->gLat, e->gLong};
-                        }
+                    if (e->nGTrail < 70) e->gTrail[e->nGTrail++] = (gpt_t){e->gLat, e->gLong};
+                    else {
+                        memmove(&e->gTrail[0], &e->gTrail[1], sizeof(gpt_t) * 69);
+                        e->gTrail[69] = (gpt_t){e->gLat, e->gLong};
                     }
-                }
-                if (gnss_fix && e->start_seen && !e->outlap_pending) {
-                    race_store_sample_g(gp->lat, gp->lon, gp->speed_kmh,
-                                        e->lap, true, gp->fix_seq, gp->fix_time_us,
-                                        gp->hacc, gp->sats_used, gp->fix_type,
-                                        g_sample_ok ? g_to_mg(e->gLat) : 0,
-                                        g_sample_ok ? g_to_mg(e->gLong) : 0);
                 }
             }
             e->speedMul = g.simSpeed;
             if (e->real) {
-                engine_update_gnss(e, dt, gp->lat, gp->lon, gp->speed_kmh,
-                                   gnss_fix, gp->fix_seq, gp->fix_time_us);
+                gps_fix_t fx;
+                while (gps_fix_next(&fx)) {
+                    bool gnss_fix = fx.has_pos && fx.fix_type >= 1 && fx.fix_time_valid;
+                    if (gnss_fix && e->start_seen && !e->outlap_pending) {
+                        race_store_sample_g(fx.lat, fx.lon, fx.speed_kmh,
+                                            e->lap, true, fx.fix_seq, fx.fix_time_us,
+                                            fx.hacc, fx.sats_used, fx.fix_type,
+                                            g_sample_ok ? g_to_mg(e->gLat) : 0,
+                                            g_sample_ok ? g_to_mg(e->gLong) : 0);
+                    }
+                    engine_update_gnss(e, dt, fx.lat, fx.lon, fx.speed_kmh,
+                                       gnss_fix, fx.fix_seq, fx.fix_time_us);
+                    if (e->lap_event) {
+                        e->lap_event = false;
+                        if (race_store_active())
+                            race_store_mark_t0(e->race_t0_fix_us ? e->race_t0_fix_us
+                                                                 : fx.fix_time_us);
+                        lap_flash_engine(e);
+                        /* Outlap and every subsequent start-line crossing:
+                         * alert even when Settings volume is muted. */
+                        buzzer_play_id_force(SND_LAP);
+                    }
+                }
             } else {
                 engine_update(e, dt);
-            }
-            if (e->lap_event) {
-                e->lap_event = false;
-                if (race_store_active())
-                    race_store_mark_t0(e->race_t0_fix_us ? e->race_t0_fix_us
-                                                         : gp->fix_time_us);
-                lap_flash_engine(e);
-                /* Outlap and every subsequent start-line crossing: alert even
-                 * when Settings volume is muted. */
-                buzzer_play_id_force(SND_LAP);
+                if (e->lap_event) {
+                    e->lap_event = false;
+                    if (race_store_active())
+                        race_store_mark_t0(e->race_t0_fix_us ? e->race_t0_fix_us
+                                                             : gs->fix_time_us);
+                    lap_flash_engine(e);
+                    buzzer_play_id_force(SND_LAP);
+                }
             }
             if (race_store_stream_full() && race_store_active()) {
                 app_toast("STORAGE FULL - RECORDING STOPPED");
@@ -5145,6 +5165,7 @@ void screens_update(float dt) {
             }
         }
         break;
+    }
     case SC_LAP_SELECT:
         break;
     case SC_HISTORY_DETAIL: {

@@ -78,6 +78,10 @@
 #ifndef UI_FRAME_HZ
 #define UI_FRAME_HZ 60
 #endif
+/* Race / recording pages: 20 fps render cadence (service/GNSS tick stays 200 Hz). */
+#ifndef RACE_UI_FPS
+#define RACE_UI_FPS 20
+#endif
 
 /* Power save mode (Settings item 0 / dbgcon powersave): radios off,
  * backlight/LED capped while preserving the user's saved values. */

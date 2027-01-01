@@ -253,6 +253,19 @@ pio device monitor -p /dev/cu.usbmodem* -b 115200         # USB 控制台日志�
 - **真机验证（2027-01-01，新板 `/dev/cu.usbmodem101`）**：启动 `GPS UART ESP_RX=10 ESP_TX=9 @ 115200`，随后扫描 115200(1400ms)/38400(1400ms)/其余 650ms 全部 `no valid data`（rx 仅 0–32 字节噪声、`nmea=0/crc=0/ubx=0`），最终 `GPS not found on any baud (...; kept 115200 baud, no response)`；`gps status` 显示 `baud=115200 bytes_rx≈... sentences=0 crc=0 have_ver=0`；`gps baud 115200` → `ok=1`；`gps listen 1500` → `delta_bytes=0 delta_sentences=0 delta_crc=0`；`gps scan` → `result=not_found`（修正后不再误判 460800 回波）；`gps raw` → 无 NMEA 行。结论：固件侧扫描已覆盖 115200 1.4 s 且 115200 连续 3 s 无任何有效 NMEA/UBX 字节，属硬件/接线/supply 问题（见遗留）。
 - **硬件待查**：NEO-M9N 模块 VCC/V_BCKP 供电、模块朝向/焊盘、NEO TXD(pin20)→ESP IO10、NEO RXD(pin21)←ESP IO9 导通与是否 TX/RX 接反；ESP 侧 UART1 引脚配置与 Dec-25 原理图一致（IO9 TX / IO10 RX），RX 上仅观察到零散噪声字节（约数 B/s、无有效帧）。
 
+## Race 20fps 与 GNSS 25Hz 采集解耦（race-fps20-sampling 任务，2027-01-01）
+
+- **Race/录制页面 20fps**：`config.h` 新增 `RACE_UI_FPS=20`；`app_ui_fps()` 在 `SC_RACING` / `SC_RACING_RECORDED` / `SC_NEW_TRACK_MARK_START` 返回 20（省电 `POWER_SAVE_FPS=10` 优先），其它页面保持 `UI_FRAME_HZ=60`。
+- **服务/应用/渲染三节拍分离（`main.c`）**：
+  - 轻量 service tick：正常/race **5 ms（200 Hz）**执行 `dbgcon_poll`/`gps_poll`/网络/BLE/云/电池/buzzer/输入事件 `app_dispatch`/`input_tick`；**省电模式放慢为 50 ms（20 Hz）**避免 200 Hz 空转耗电。
+  - `app_update(dt)`（含 `screens_update` 采样/动画/IMU 校准/性能触发/perf_update）按独立截止运行：**正常/race 60 Hz（约 16.7 ms 一次，累计 dt = now-last_app）**，**省电 10 Hz（`POWER_SAVE_FPS`）**；IMU 校准/性能触发采样频率与旧 60 Hz 行为一致，不随 service tick 升到 200 Hz。
+  - 渲染按绝对 `next_render_us` 截止（`1e6/app_ui_fps()`：正常 60fps、race/录制 20fps、省电 10fps）；sleep 等到 min(service/render/app) 截止，render/app 截止用 `vTaskDelay(整 ms) + esp_rom_delay_us(<1 ms)` 精确保持帧间隔，不被 tick 量化；屏幕/overlay 切换、hold 释放、远程命令强制立即渲染一次；FPS 统计与 `perf_*` 只在真实渲染帧累计（叠加显示真实渲染帧率，HOME≈60 / race≈20）。渲染/刷新阻塞不再延迟 `gps_poll()` 与采样队列 drain。race 下 `app_update` 仍 60 Hz drain fix 队列，渲染 20 fps 只降绘制频率，不丢 25 Hz fix。
+- **每 fix 快照队列（`gps.c/.h`）**：新增 `gps_fix_t`（lat/lon/alt/speed/hacc/hdop/course/fix_type/fix_quality/sats/fix_seq/fix_time_us/has_pos/fix_time_valid）静态 32 条 ring（BSS；主任务独占访问，无 ISR/跨任务）。每个新 fix epoch（`note_gnss_time()` 返回 true 时，UBX-NAV-PVT 或 GGA/RMC）入队；同 epoch 的后续句（如 GGA→RMC、NAV-PVT+1Hz NMEA）刷新队尾快照而不重复入队；溢出丢弃最旧并计数/限频 `GPS W fix queue overflow: dropped=..`。
+- **Drain 采样**：`SC_RACING`/`SC_RACING_RECORDED` 每次 `screens_update()` 先按需读取/平滑一次 IMU G（仅当队列有 fix），再 `while (gps_fix_next(&fx))` 逐条先 `race_store_sample_g(..., fx.fix_seq, fx.fix_time_us, ...)` 再 `engine_update_gnss(e, dt, ..., fx.fix_seq, fx.fix_time_us)`，逐 fix 处理 `lap_event`/`race_store_mark_t0`/闪灯/提示音；`SC_NEW_TRACK_MARK_START` 同样逐 fix 走 `rec_mark_process_fix()`（保留原 rec 轨迹/lap 逻辑）。非 race 页面/overlay/保存 UI/退出提示期间 `gps_fix_queue_keep_latest()` 只保留最新一条，避免陈旧积压；引擎按 fix_seq/fix_time 处理，不依赖 UI 帧率，G 值/圈速/t0/race 保存与上传格式不变。
+- **UBX-NMEA 带宽**：`gps_set_nav_rate(hz)` 中 GGA/RMC 保持 1 Hz 备用，**GSA/GSV 由 hz 降为 1 Hz**，VTG/GLL 关闭，仅 `UBX-NAV-PVT` 以目标 `hz`（25 Hz）输出；115200 带宽充足，GPS DEBUG 卫星页仍由 1 Hz GSV/GSA 更新。
+- **诊断/自检（ROW_DEBUG）**：`racestat` 打印 `gps_fix_seq/fix_time_us/fix_type/has_pos/queue/dropped/race_active/slot/race_samples/engine_running/lap/real`；`racetest25` 合成 25 Hz 自检：模拟 1 秒 25 条 fix（40 ms 间隔）+ 5 ms service tick + 每 50 ms 一次 30 ms 渲染阻塞，断言注入 25→drain 25、fix_seq/时间戳顺序完全一致、dropped=0，并验证溢出（连续 40 条→保留最新 32、丢弃 8、首条为第 9 条），输出 `RACETEST25 ok=1 ...`；测试不写 race_store/NVS。
+- **真机验证**：见下节汇报（新板 NEO 仍无硬件数据，25 Hz 用合成自检验证）。
+
 ## 计时精度
 - MCU 侧：`esp_timer` **1 µs** 分辨率、单调递增，时间戳足够精确。
 - 触发：性能测试待触发时以 **~2 ms** 间隔快速采样 MPU6050，触发时间戳 ~2 ms。

@@ -95,6 +95,40 @@ void gps_poll(void);            /* read + parse available bytes */
 void gps_dump(void);            /* log a one-line live summary + raw + sats */
 gps_state_t *gps_get(void);
 
+/* Per-fix snapshot ring queue (32 entries, static BSS). Every new GNSS fix
+ * (UBX-NAV-PVT or GGA/RMC that advances fix_seq) is enqueued in parse order;
+ * race recording screens drain it per fix so render/serial blocking or
+ * multiple parsed frames in one poll never lose 25 Hz samples. All access is
+ * on the main task (gps_poll + screens_update + dbgcon; no ISR/other task). */
+#define GPS_FIX_QUEUE_LEN 32
+typedef struct {
+    double   lat, lon;
+    float    alt;
+    float    speed_kmh;
+    float    hacc;
+    float    hdop;
+    float    course;
+    int      fix_type;
+    int      fix_quality;
+    int      sats_used;
+    uint32_t fix_seq;
+    uint64_t fix_time_us;
+    bool     has_pos;
+    bool     fix_time_valid;
+} gps_fix_t;
+
+bool gps_fix_next(gps_fix_t *out);        /* pop oldest fix; false if empty */
+int  gps_fix_queue_count(void);
+uint32_t gps_fix_dropped(void);
+void gps_fix_queue_clear(void);
+/* Non-race screens: keep only the newest queued fix (avoid stale backlog). */
+void gps_fix_queue_keep_latest(void);
+#ifdef ROW_DEBUG
+/* Synthetic fix injection for the ROW_DEBUG `racetest25` self-test only. */
+bool gps_dbg_fix_push(const gps_fix_t *fix);
+void gps_dbg_fix_restore_dropped(uint32_t v);
+#endif
+
 /* Debug/bench helpers (no NVS, no time changes). */
 typedef struct {
     int baud;

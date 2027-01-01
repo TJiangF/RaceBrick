@@ -734,6 +734,7 @@ static bool flush_staging_chunk(void) {
 
 bool race_store_active(void) { return s_active; }
 int race_store_current_slot(void) { return s_active ? (int)s_sb.count : -1; }
+uint32_t race_store_active_samples(void) { return s_active ? s_sample_count : 0; }
 
 bool race_store_current_session_id(rb_uuid_t *out) {
     if (!out) return false;

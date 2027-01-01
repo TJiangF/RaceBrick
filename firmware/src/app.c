@@ -1409,7 +1409,11 @@ int app_effective_led_brightness(void) {
 }
 
 int app_ui_fps(void) {
-    return g.power_save ? POWER_SAVE_FPS : UI_FRAME_HZ;
+    if (g.power_save) return POWER_SAVE_FPS;
+    if (g.cur == SC_RACING || g.cur == SC_RACING_RECORDED ||
+        g.cur == SC_NEW_TRACK_MARK_START)
+        return RACE_UI_FPS;
+    return UI_FRAME_HZ;
 }
 
 void app_apply_lighting(void) {

@@ -29,6 +29,7 @@
 #include "dbgcon.h"
 #endif
 #include "esp_timer.h"
+#include "esp_rom_sys.h"
 #include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -203,152 +204,223 @@ void app_main(void) {
     int fps_value = 0;
     int render_ms = 0, flush_ms = 0;
     int64_t render_us = 0, flush_us = 0;
+    /* Three independent cadences:
+     *  - service/GNSS/input: 5 ms (200 Hz) normal/race; 50 ms (20 Hz) in
+     *    power-save (no race/25 Hz sampling, avoids busy polling);
+     *  - app_update (screens_update sampling/animation/calibration/perf):
+     *    60 Hz normal/race, 10 Hz power-save;
+     *  - render: app_ui_fps() = 60 fps normal, 20 fps race/recording,
+     *    10 fps power-save.
+     * Rendering never delays gps_poll() or app_update fix-queue draining. */
+    int64_t next_service_us = last;
+    int64_t next_render_us = last;
+    int64_t next_app_us = last;
+    int64_t last_app_us = last;
+    scid_t last_render_screen = SC_COUNT;
+    bool last_render_overlay = false;
     for (;;) {
         int64_t now = esp_timer_get_time();
-        render_us = 0;
-        flush_us = 0;
-#ifdef ROW_DEBUG
-        dbgcon_poll();
-#endif
-        gps_poll();
-        netcfg_poll();
-        btmap_poll();
-        cloud_sync_poll();
-        battery_update();
-        buzzer_update();
-        if (now - last_gps_log >= 1000000) { last_gps_log = now; gps_dump(); }
-        float dt = (float)(now - last) / 1e6f;
-        last = now;
-        if (dt < 0) dt = 0;
-        if (dt > 0.1f) dt = 0.1f;
-
-        input_tick(dt * 1000.0f);
-#if !BTN_ENABLE
-        app_autopilot(dt);
-#endif
-
-        event_t ev;
-        while (input_pop(&ev)) {
-            if (splash_fx_holding()) splash_fx_hold(false);
-            app_dispatch(&ev);
-        }
-
-        /* remote navigation commands from the phone (HTTP /api/control) */
-        int rcmd = netcfg_take_cmd();
-        if (rcmd == 1) app_go(SC_HOME, 1);
-        else if (rcmd == 2) app_go(SC_PERF, 1);
-        else if (rcmd == 3) app_go(SC_MODE_SELECT, 1);
-        else if (rcmd == 4) app_go(SC_GPS_DEBUG, 1);
-        else if (rcmd == 5) { app_go(SC_NAV, 1); g.entered = true; nav_set_active(true); nav_refresh(); }
-
-        int key = netcfg_take_key();
-        if (key) {
-            btn_id_t b = key == 1 ? BTN_UP : key == 2 ? BTN_DOWN : key == 3 ? BTN_PUSH : BTN_BACK;
-            input_press(b);
-            input_release(b);
-        }
-
-        int gent = 0;
-        int gid = netcfg_take_goto(&gent);
-        if (gid >= 0) {
-            app_go((scid_t)gid, 1);
-            if (gid == SC_NAV) { g.entered = true; nav_set_active(true); nav_refresh(); }
-            else if (gent) g.entered = true;
-        }
-
-        app_update(dt);
-        if (!g_ui_freeze && !splash_fx_holding()) {
-            int64_t render_start = esp_timer_get_time();
-            bool screen_rendered = app_render();
-            render_us = esp_timer_get_time() - render_start;
-            render_ms = (int)(render_us / 1000);
-            if (!screens_slate_active() && !screens_save_busy()) {
-                char fps_buf[16];
-                snprintf(fps_buf, sizeof fps_buf, "%d", fps_value);
-                int old_font = gfx_font_is_f1();
-                gfx_reset_view();
-                gfx_fill(LCD_W - 44, LCD_H - 14, 40, 12, RGB565(0, 0, 0));
-                gfx_set_font(0);
-                gfx_text_right(LCD_W - 4, LCD_H - 11, fps_buf,
-                               RGB565(0x66, 0xe0, 0xd2), 0);
-                gfx_set_font(old_font);
-            }
-            static bool cover_hold_flushed;
-            static scid_t last_cur = SC_COUNT;
-            static uint32_t last_art_seq = 0xFFFFFFFFu;
-            static bool media_full = true;
-            static bool last_media_live;
-            bool cover_hold = (g.cur == SC_COVER_TEST);
-            bool media_live = (g.cur == SC_MEDIA && g.entered);
-            bool save_no_redraw = screens_save_busy() && !screen_rendered;
-            if (save_no_redraw) {
-                /* Progress percentage unchanged: framebuffer already current. */
-            } else if (cover_hold) {
-                if (!cover_hold_flushed) {
-                    int64_t f0 = esp_timer_get_time();
-                    lcd_flush(gfx_fb());
-                    flush_us = esp_timer_get_time() - f0;
-                    flush_ms = (int)(flush_us / 1000);
-                    cover_hold_flushed = true;
-                }
-            } else {
-                cover_hold_flushed = false;
-                bool screen_changed = (g.cur != last_cur);
-                bool media_entered = media_live && !last_media_live;
-                uint32_t art_seq = btmap_album_art_seq();
-                if (!media_live || screen_changed || media_entered || g.overlay_active ||
-                    media_full || art_seq != last_art_seq) {
-                    int64_t f0 = esp_timer_get_time();
-                    lcd_flush(gfx_fb());
-                    flush_us = esp_timer_get_time() - f0;
-                    flush_ms = (int)(flush_us / 1000);
-                    media_full = false;
-                    last_art_seq = art_seq;
+        bool do_service = (now >= next_service_us);
+        bool render_due = (now >= next_render_us);
+        bool app_due = (now >= next_app_us);
+        if (!do_service && !render_due && !app_due) {
+            int64_t wake = next_service_us;
+            if (next_render_us < wake) wake = next_render_us;
+            if (next_app_us < wake) wake = next_app_us;
+            bool precise = (wake == next_render_us) || (wake == next_app_us);
+            int64_t rem = wake - now;
+            if (rem > 0) {
+                if (precise) {
+                    int64_t ms = rem / 1000;
+                    if (ms > 0) vTaskDelay(pdMS_TO_TICKS(ms));
+                    int64_t r2 = wake - esp_timer_get_time();
+                    if (r2 > 0 && r2 < 1000) esp_rom_delay_us((uint32_t)r2);
                 } else {
-                    /* The media cover is static between tracks. Rewriting its
-                     * GRAM area every frame causes visible shimmer/flicker on
-                     * this panel, so keep those pixels untouched and refresh
-                     * only the surrounding UI. */
-                    int64_t f0 = esp_timer_get_time();
-                    /* Physical cover box follows the logical cover at (14,14)
-                     * size 96 logical -> scaled by UI_SCALE. */
-                    int pfx = (int)lroundf(14.0f * UI_SCALE);
-                    int pfy = (int)lroundf(14.0f * UI_SCALE);
-                    int pfx1 = (int)lroundf((14.0f + 96.0f + 14.0f) * UI_SCALE);
-                    int pfy1 = (int)lroundf((14.0f + 96.0f) * UI_SCALE);
-                    if (pfx1 > LCD_W) pfx1 = LCD_W;
-                    if (pfy1 > LCD_H) pfy1 = LCD_H;
-                    lcd_flush_rect(gfx_fb(), 0, 0, LCD_W, pfy);
-                    lcd_flush_rect(gfx_fb(), 0, pfy1, LCD_W, LCD_H - pfy1);
-                    lcd_flush_rect(gfx_fb(), 0, pfy, pfx, pfy1 - pfy);
-                    lcd_flush_rect(gfx_fb(), pfx1, pfy, LCD_W - pfx1, pfy1 - pfy);
-                    flush_us = esp_timer_get_time() - f0;
-                    flush_ms = (int)(flush_us / 1000);
+                    uint32_t ms = (uint32_t)((rem + 999) / 1000);
+                    if (ms < 1) ms = 1;
+                    vTaskDelay(pdMS_TO_TICKS(ms));
                 }
             }
-            last_cur = g.cur;
-            last_media_live = media_live;
-        }
-        {
-            int bytes = lcd_last_flush_bytes();
-            perf_accumulate(now, render_us, flush_us, bytes);
-            perf_publish((int)g.cur, fps_value, render_ms, flush_ms, bytes);
-            perf_publish_render(app_perf_clear_ms, app_perf_screens_ms, app_perf_chrome_ms);
-        }
-        fps_frames++;
-        int64_t fps_now = esp_timer_get_time();
-        if (fps_now - fps_window_us >= 1000000) {
-            fps_value = (int)((int64_t)fps_frames * 1000000 / (fps_now - fps_window_us));
-            fps_frames = 0;
-            fps_window_us = fps_now;
+            continue;
         }
 
-        int64_t spent = esp_timer_get_time() - now;
-        int hz = app_ui_fps();
-        if (hz <= 0) hz = UI_FRAME_HZ;
-        int64_t frame_us = 1000000 / hz;
-        if (spent < frame_us) {
-            vTaskDelay(pdMS_TO_TICKS((frame_us - spent + 999) / 1000));
+        if (do_service) {
+            next_service_us = now + (g.power_save ? 50000 : 5000);
+            render_us = 0;
+            flush_us = 0;
+#ifdef ROW_DEBUG
+            dbgcon_poll();
+#endif
+            gps_poll();
+            netcfg_poll();
+            btmap_poll();
+            cloud_sync_poll();
+            battery_update();
+            buzzer_update();
+            if (now - last_gps_log >= 1000000) { last_gps_log = now; gps_dump(); }
+            float dt = (float)(now - last) / 1e6f;
+            last = now;
+            if (dt < 0) dt = 0;
+            if (dt > 0.1f) dt = 0.1f;
+
+            input_tick(dt * 1000.0f);
+#if !BTN_ENABLE
+            app_autopilot(dt);
+#endif
+
+            event_t ev;
+            while (input_pop(&ev)) {
+                if (splash_fx_holding()) {
+                    splash_fx_hold(false);
+                    next_render_us = 0;
+                }
+                app_dispatch(&ev);
+            }
+
+            /* remote navigation commands from the phone (HTTP /api/control) */
+            int rcmd = netcfg_take_cmd();
+            if (rcmd == 1) { app_go(SC_HOME, 1); next_render_us = 0; }
+            else if (rcmd == 2) { app_go(SC_PERF, 1); next_render_us = 0; }
+            else if (rcmd == 3) { app_go(SC_MODE_SELECT, 1); next_render_us = 0; }
+            else if (rcmd == 4) { app_go(SC_GPS_DEBUG, 1); next_render_us = 0; }
+            else if (rcmd == 5) { app_go(SC_NAV, 1); g.entered = true; nav_set_active(true); nav_refresh(); next_render_us = 0; }
+
+            int key = netcfg_take_key();
+            if (key) {
+                btn_id_t b = key == 1 ? BTN_UP : key == 2 ? BTN_DOWN : key == 3 ? BTN_PUSH : BTN_BACK;
+                input_press(b);
+                input_release(b);
+            }
+
+            int gent = 0;
+            int gid = netcfg_take_goto(&gent);
+            if (gid >= 0) {
+                app_go((scid_t)gid, 1);
+                if (gid == SC_NAV) { g.entered = true; nav_set_active(true); nav_refresh(); }
+                else if (gent) g.entered = true;
+                next_render_us = 0;
+            }
+
+            /* Screen/overlay changes render immediately (then resume cadence). */
+            if (g.cur != last_render_screen || g.overlay_active != last_render_overlay)
+                next_render_us = 0;
+        }
+
+        /* app_update cadence: 60 Hz normal/race, 10 Hz power-save. dt is the
+         * real elapsed time so animations/timers/calibration keep their speed
+         * regardless of the faster service tick or render blocking. */
+        {
+            int64_t anow = esp_timer_get_time();
+            if (anow >= next_app_us) {
+                float adt = (float)(anow - last_app_us) / 1e6f;
+                last_app_us = anow;
+                if (adt < 0) adt = 0;
+                if (adt > 0.1f) adt = 0.1f;
+                app_update(adt);
+                int app_hz = g.power_save ? POWER_SAVE_FPS : UI_FRAME_HZ;
+                if (app_hz <= 0) app_hz = UI_FRAME_HZ;
+                next_app_us = anow + 1000000 / app_hz;
+                int64_t aafter = esp_timer_get_time();
+                if (next_app_us < aafter) next_app_us = aafter;
+                if (g.cur != last_render_screen || g.overlay_active != last_render_overlay)
+                    next_render_us = 0;
+            }
+        }
+
+        if (render_due) {
+            int64_t rnow = esp_timer_get_time();
+            bool can_render = !g_ui_freeze && !splash_fx_holding();
+            if (!can_render) {
+                next_render_us = rnow + 50000;   /* stay idle, keep service ticks */
+            } else {
+                int64_t render_start = rnow;
+                bool screen_rendered = app_render();
+                render_us = esp_timer_get_time() - render_start;
+                render_ms = (int)(render_us / 1000);
+                if (!screens_slate_active() && !screens_save_busy()) {
+                    char fps_buf[16];
+                    snprintf(fps_buf, sizeof fps_buf, "%d", fps_value);
+                    int old_font = gfx_font_is_f1();
+                    gfx_reset_view();
+                    gfx_fill(LCD_W - 44, LCD_H - 14, 40, 12, RGB565(0, 0, 0));
+                    gfx_set_font(0);
+                    gfx_text_right(LCD_W - 4, LCD_H - 11, fps_buf,
+                                   RGB565(0x66, 0xe0, 0xd2), 0);
+                    gfx_set_font(old_font);
+                }
+                static bool cover_hold_flushed;
+                static scid_t last_cur = SC_COUNT;
+                static uint32_t last_art_seq = 0xFFFFFFFFu;
+                static bool media_full = true;
+                static bool last_media_live;
+                bool cover_hold = (g.cur == SC_COVER_TEST);
+                bool media_live = (g.cur == SC_MEDIA && g.entered);
+                bool save_no_redraw = screens_save_busy() && !screen_rendered;
+                if (save_no_redraw) {
+                    /* Progress percentage unchanged: framebuffer already current. */
+                } else if (cover_hold) {
+                    if (!cover_hold_flushed) {
+                        int64_t f0 = esp_timer_get_time();
+                        lcd_flush(gfx_fb());
+                        flush_us = esp_timer_get_time() - f0;
+                        flush_ms = (int)(flush_us / 1000);
+                        cover_hold_flushed = true;
+                    }
+                } else {
+                    cover_hold_flushed = false;
+                    bool screen_changed = (g.cur != last_cur);
+                    bool media_entered = media_live && !last_media_live;
+                    uint32_t art_seq = btmap_album_art_seq();
+                    if (!media_live || screen_changed || media_entered || g.overlay_active ||
+                        media_full || art_seq != last_art_seq) {
+                        int64_t f0 = esp_timer_get_time();
+                        lcd_flush(gfx_fb());
+                        flush_us = esp_timer_get_time() - f0;
+                        flush_ms = (int)(flush_us / 1000);
+                        media_full = false;
+                        last_art_seq = art_seq;
+                    } else {
+                        /* The media cover is static between tracks. Rewriting its
+                         * GRAM area every frame causes visible shimmer/flicker on
+                         * this panel, so keep those pixels untouched and refresh
+                         * only the surrounding UI. */
+                        int64_t f0 = esp_timer_get_time();
+                        int pfx = (int)lroundf(14.0f * UI_SCALE);
+                        int pfy = (int)lroundf(14.0f * UI_SCALE);
+                        int pfx1 = (int)lroundf((14.0f + 96.0f + 14.0f) * UI_SCALE);
+                        int pfy1 = (int)lroundf((14.0f + 96.0f) * UI_SCALE);
+                        if (pfx1 > LCD_W) pfx1 = LCD_W;
+                        if (pfy1 > LCD_H) pfy1 = LCD_H;
+                        lcd_flush_rect(gfx_fb(), 0, 0, LCD_W, pfy);
+                        lcd_flush_rect(gfx_fb(), 0, pfy1, LCD_W, LCD_H - pfy1);
+                        lcd_flush_rect(gfx_fb(), 0, pfy, pfx, pfy1 - pfy);
+                        lcd_flush_rect(gfx_fb(), pfx1, pfy, LCD_W - pfx1, pfy1 - pfy);
+                        flush_us = esp_timer_get_time() - f0;
+                        flush_ms = (int)(flush_us / 1000);
+                    }
+                }
+                last_cur = g.cur;
+                last_media_live = media_live;
+                last_render_screen = g.cur;
+                last_render_overlay = g.overlay_active;
+
+                int bytes = lcd_last_flush_bytes();
+                perf_accumulate(render_start, render_us, flush_us, bytes);
+                perf_publish((int)g.cur, fps_value, render_ms, flush_ms, bytes);
+                perf_publish_render(app_perf_clear_ms, app_perf_screens_ms, app_perf_chrome_ms);
+                fps_frames++;
+                int64_t fps_now = esp_timer_get_time();
+                if (fps_now - fps_window_us >= 1000000) {
+                    fps_value = (int)((int64_t)fps_frames * 1000000 / (fps_now - fps_window_us));
+                    fps_frames = 0;
+                    fps_window_us = fps_now;
+                }
+                int hz = app_ui_fps();
+                if (hz <= 0) hz = UI_FRAME_HZ;
+                int64_t frame_us = 1000000 / hz;
+                next_render_us = render_start + frame_us;
+                if (next_render_us < fps_now) next_render_us = fps_now;
+            }
         }
     }
 }
