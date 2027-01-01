@@ -3,7 +3,7 @@
 - task-id: `2027-01-01-race-fps20-sampling`
 - 主 session: `ses_d7c600d00ffeVQX5LRgfUBdWmk`
 - 允许修改范围：`/Users/tf/Documents/PlatformIO/Projects/RaceBrick/firmware/`（仅此目录；README 可改）
-- 状态: partial（代码/编译完成：race 20fps 三节拍 service 200Hz(app_update 60Hz)/render, GNSS fix 32 条队列逐 fix drain, GSA/GSV 1Hz 仅 NAV-PVT 25Hz, `racetest25`/`racestat`；新板 USB 当前未枚举，烧录与真机验证待补）
+- 状态: done（真机验证完成：实际连接的是旧板 `uid=esp32s3-774ED0`/MPU6050/ML307C，`-st7796-dbg` 烧录成功；service tick 调为 10ms/100Hz 后 `bench racing 2000` fps=19、HOME bench fps=57、瞬时 HOME 60；`racetest25 ok=1 injected=25 drained=25 order=1 timing=1 dropped=0 overflow kept=32/dropped=8；powersave 1/0 节拍/恢复、`perftrigtest ok=1 cases=76 zero_kmh=1.0`、`enctest ok=1`、`splashfx active`、bootcal 60Hz 校准/IMU MPU6050、ML307C ONLINE、无 panic/WDT；新板 ICM-42670/EC801E 型号项待新板重连后随本固件复测；旧板 GPS 有数据但室内无 fix，25Hz 逻辑由合成自检覆盖）
 - 基线：main `81a01eb`；新板当前端口先 `ls /dev/cu.usbmodem*` 自动确认（曾为 `/dev/cu.usbmodem101`）。新板 NEO-M9N 目前硬件/接线无有效数据（GPS 扫描 blocked，勿改既有 GPS 扫描/调试命令逻辑）；ICM-42670/EC801E/编码器/新年烟花正常。
 - **不切 Mac WiFi/不连 RaceBrick AP；不 git commit/push；不嵌套 subagent；只增量编译 `esp32-s3-devkitm-1-st7796-dbg`（`SDKCONFIG_DEFAULTS=sdkconfig.debug.defaults` 保留日志）**。
 

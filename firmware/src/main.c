@@ -205,7 +205,7 @@ void app_main(void) {
     int render_ms = 0, flush_ms = 0;
     int64_t render_us = 0, flush_us = 0;
     /* Three independent cadences:
-     *  - service/GNSS/input: 5 ms (200 Hz) normal/race; 50 ms (20 Hz) in
+     *  - service/GNSS/input: 10 ms (100 Hz) normal/race; 50 ms (20 Hz) in
      *    power-save (no race/25 Hz sampling, avoids busy polling);
      *  - app_update (screens_update sampling/animation/calibration/perf):
      *    60 Hz normal/race, 10 Hz power-save;
@@ -245,7 +245,7 @@ void app_main(void) {
         }
 
         if (do_service) {
-            next_service_us = now + (g.power_save ? 50000 : 5000);
+            next_service_us = now + (g.power_save ? 50000 : 10000);
             render_us = 0;
             flush_us = 0;
 #ifdef ROW_DEBUG
