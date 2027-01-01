@@ -122,7 +122,7 @@ static void cmd_help(void) {
            "      enc [auto|2|4] | enctest\n"
            "      splashfx [preview|at <ms>|off]\n"
            "      gps [status|baud <rate>|listen <ms>|scan|raw]\n"
-           "      racestat | racetest25\n");
+           "      racestat | racetest25 | deltatest | leddiff [delta]\n");
 }
 
 static void cmd_row(void) {
@@ -1964,6 +1964,154 @@ static void dispatch(char *cmd) {
         return;
     }
     if (!strcmp(cmd, "enctest")) { cmd_enctest(); return; }
+    if (!strcmp(cmd, "deltatest")) {
+        int ok = 1, led_cases = 0, hyst_cases = 0;
+        static const struct {
+            float d;
+            bool best;
+            int n;
+            int val;
+            int start;
+        } tc[] = {
+            { 0.00f, true,  0, 0, -1 },
+            { 0.05f, true,  0, 0, -1 },
+            { 0.10f, true,  0, 0, -1 },
+            { 0.11f, true,  1, 1, 4 },
+            { 0.30f, true,  3, 1, 4 },
+            { -0.11f, true, 1, 2, 5 },
+            { -0.60f, true, 5, 2, 5 },
+            { 0.50f, false, 0, 0, -1 },
+        };
+        for (unsigned k = 0; k < sizeof(tc) / sizeof(tc[0]); k++) {
+            int leds[LED_COUNT];
+            int n = engine_diff_leds(tc[k].d, tc[k].best, leds);
+            int lit = 0, yellow = 0, bad = 0;
+            for (int i = 0; i < LED_COUNT; i++) {
+                if (leds[i] == 3) yellow++;
+                if (leds[i] == 1 || leds[i] == 2) {
+                    lit++;
+                    if (leds[i] != tc[k].val) bad++;
+                    int pos = (tc[k].val == 1) ? (tc[k].start - (lit - 1))
+                                               : (tc[k].start + (lit - 1));
+                    if (tc[k].n > 0 && i != pos && leds[i] != 0) {
+                        /* pos computed below after knowing order; simpler check
+                         * positions by index loop below */
+                    }
+                } else if (leds[i] != 0) bad++;
+            }
+            /* verify exact contiguous positions and empty unused LEDs */
+            for (int i = 0; i < LED_COUNT; i++) {
+                int want = 0;
+                if (tc[k].n > 0) {
+                    for (int j = 0; j < tc[k].n; j++) {
+                        int p = (tc[k].val == 1) ? (tc[k].start - j)
+                                                 : (tc[k].start + j);
+                        if (i == p) want = tc[k].val;
+                    }
+                }
+                if (leds[i] != want) bad++;
+            }
+            bool case_ok = (n == tc[k].n && lit == tc[k].n && yellow == 0 && bad == 0);
+            if (!case_ok) {
+                ok = 0;
+                printf("DELTATEST fail led d=%.2f best=%d got_n=%d lit=%d yellow=%d bad=%d\n",
+                       (double)tc[k].d, tc[k].best ? 1 : 0, n, lit, yellow, bad);
+            }
+            led_cases++;
+        }
+
+        /* Hysteresis: flicker does not flip every frame; sustained candidate
+         * switches only after >= 0.25 s. */
+        delta_color_state_t st;
+        delta_color_reset(&st);
+        static const struct { float t; float v; int want; } hs[] = {
+            { 0.00f,  0.00f, DELTA_COLOR_NEUTRAL },
+            { 0.10f,  0.12f, DELTA_COLOR_NEUTRAL },   /* red pending */
+            { 0.20f,  0.05f, DELTA_COLOR_NEUTRAL },   /* back neutral clears */
+            { 0.30f, -0.12f, DELTA_COLOR_NEUTRAL },   /* green pending */
+            { 0.40f,  0.00f, DELTA_COLOR_NEUTRAL },   /* cleared */
+            { 1.00f,  0.12f, DELTA_COLOR_NEUTRAL },
+            { 1.10f,  0.13f, DELTA_COLOR_NEUTRAL },
+            { 1.24f,  0.11f, DELTA_COLOR_NEUTRAL },
+            { 1.26f,  0.12f, DELTA_COLOR_RED },
+            { 1.30f, -0.12f, DELTA_COLOR_RED },       /* green pending */
+            { 1.54f, -0.12f, DELTA_COLOR_RED },
+            { 1.56f, -0.12f, DELTA_COLOR_GREEN },
+            { 1.60f,  0.12f, DELTA_COLOR_GREEN },     /* red pending */
+            { 1.84f,  0.12f, DELTA_COLOR_GREEN },
+            { 1.86f,  0.12f, DELTA_COLOR_RED },
+        };
+        for (unsigned k = 0; k < sizeof(hs) / sizeof(hs[0]); k++) {
+            int c = delta_color_update(&st, hs[k].v, true, hs[k].t,
+                                       DELTA_COLOR_HOLD_S);
+            if (c != hs[k].want) {
+                ok = 0;
+                printf("DELTATEST fail hyst t=%.2f v=%.2f got=%d want=%d\n",
+                       (double)hs[k].t, (double)hs[k].v, c, hs[k].want);
+            }
+            hyst_cases++;
+        }
+        /* 20 fps rapid jitter around the threshold: neutral must not flicker. */
+        delta_color_reset(&st);
+        int switches = 0, last = DELTA_COLOR_NEUTRAL;
+        for (int f = 0; f < 40; f++) {
+            float v = (f % 3 == 0) ? 0.05f : (f % 3 == 1 ? 0.12f : -0.12f);
+            int c = delta_color_update(&st, v, true, (float)f * 0.05f,
+                                       DELTA_COLOR_HOLD_S);
+            if (c != last) { switches++; last = c; }
+        }
+        if (switches != 0) {
+            ok = 0;
+            printf("DELTATEST fail flicker switches=%d (want 0)\n", switches);
+        }
+        /* Reset (new lap / enter race) applies immediately. */
+        delta_color_reset(&st);
+        int cr = delta_color_update(&st, 0.11f, true, 5.0f, DELTA_COLOR_HOLD_S);
+        if (cr != DELTA_COLOR_RED) { ok = 0; printf("DELTATEST fail reset got=%d\n", cr); }
+        hyst_cases++;
+        printf("DELTATEST ok=%d led_cases=%d hyst_cases=%d flicker_switches=%d "
+               "deadband=%.2fs hold=%.2fs no_yellow=1\n",
+               ok ? 1 : 0, led_cases, hyst_cases, switches,
+               (double)DELTA_DEADBAND_S, (double)DELTA_COLOR_HOLD_S);
+        return;
+    }
+    if (!strcmp(cmd, "leddiff")) {
+        char *a = strtok(NULL, " \t");
+        float delta = g.engine.deltaSeg;
+        bool best = g.engine.hasBestLap;
+        if (a) {
+            delta = (float)atof(a);
+            best = true;
+        }
+        int leds[LED_COUNT];
+        int n = engine_diff_leds(delta, best, leds);
+        int red = 0, green = 0, yellow = 0, off = 0;
+        char on_idx[48];
+        int p = 0;
+        on_idx[0] = 0;
+        for (int i = 0; i < LED_COUNT; i++) {
+            if (leds[i] == 1) red++;
+            else if (leds[i] == 2) green++;
+            else if (leds[i] == 3) yellow++;
+            else off++;
+            if (leds[i] == 1 || leds[i] == 2) {
+                p += snprintf(on_idx + p, sizeof(on_idx) - (size_t)p, "%s%d:%c",
+                              p ? " " : "", i, leds[i] == 1 ? 'R' : 'G');
+            }
+        }
+        /* g.leds is the last race-frame copy actually driven to WS2812. */
+        int gred = 0, ggreen = 0, gyellow = 0;
+        for (int i = 0; i < LED_COUNT; i++) {
+            if (g.leds[i] == 1) gred++;
+            else if (g.leds[i] == 2) ggreen++;
+            else if (g.leds[i] == 3) gyellow++;
+        }
+        printf("LEDDIFF delta=%.3f best=%d lit=%d red=%d green=%d yellow=%d off=%d on='%s' "
+               "g_leds=(R%d G%d Y%d)\n",
+               (double)delta, best ? 1 : 0, n, red, green, yellow, off, on_idx,
+               gred, ggreen, gyellow);
+        return;
+    }
     if (!strcmp(cmd, "racestat")) {
         gps_state_t *gp = gps_get();
         printf("RACESTAT gps_fix_seq=%u gps_fix_time_us=%llu fix_type=%d has_pos=%d queue=%d dropped=%lu "

@@ -823,27 +823,69 @@ void engine_complete_lap(engine_t *e) {
     e->nGps = 0;
 }
 
-static void engine_led_state(engine_t *e) {
-    int *out = e->leds;
+int engine_diff_leds(float delta_sec, bool has_best, int out[LED_COUNT]) {
+    if (!out) return 0;
     for (int i = 0; i < LED_COUNT; i++) out[i] = 0;
-    float diff = e->deltaSeg;
-    if (isnan(diff) || fabsf(diff) < DELTA_DEADBAND_S) {
-        /* Within the deadband: the two centre LEDs are yellow, not a
-         * flickering red/green pair. */
-        if (e->hasBestLap) {
-            out[4] = 3;
-            out[5] = 3;
-        }
-        return;
+    if (!has_best || !isfinite(delta_sec) ||
+        fabsf(delta_sec) <= DELTA_DEADBAND_S) {
+        return 0;   /* neutral / NaN / no best lap: all off (no yellow) */
     }
-    int n = (int)ceilf(fabsf(diff) / LED_SEG_PER_LED);
+    int n = (int)(fabsf(delta_sec) / LED_SEG_PER_LED);
     if (n < 1) n = 1;
     if (n > MAX_LED) n = MAX_LED;
-    if (diff > 0) {
+    if (delta_sec > 0.0f) {
         for (int i = 0; i < n; i++) { int k = 4 - i; if (k >= 0) out[k] = 1; }
     } else {
         for (int i = 0; i < n; i++) { int k = 5 + i; if (k < LED_COUNT) out[k] = 2; }
     }
+    return n;
+}
+
+int delta_color_for_value(float shown, bool valid) {
+    if (!valid || !isfinite(shown) || fabsf(shown) <= DELTA_DEADBAND_S)
+        return DELTA_COLOR_NEUTRAL;
+    return shown > 0.0f ? DELTA_COLOR_RED : DELTA_COLOR_GREEN;
+}
+
+void delta_color_reset(delta_color_state_t *st) {
+    if (!st) return;
+    st->color = DELTA_COLOR_NEUTRAL;
+    st->cand = DELTA_COLOR_NEUTRAL;
+    st->cand_since = 0.0f;
+    st->inited = false;
+}
+
+int delta_color_update(delta_color_state_t *st, float shown, bool valid,
+                       float now_s, float hold_s) {
+    if (!st) return DELTA_COLOR_NEUTRAL;
+    int target = delta_color_for_value(shown, valid);
+    if (!st->inited) {
+        st->inited = true;
+        st->color = target;
+        st->cand = target;
+        st->cand_since = now_s;
+        return st->color;
+    }
+    if (target == st->color) {
+        st->cand = st->color;
+        st->cand_since = now_s;
+        return st->color;
+    }
+    if (target != st->cand) {
+        st->cand = target;
+        st->cand_since = now_s;
+    }
+    if (hold_s < 0.0f) hold_s = 0.0f;
+    if (now_s - st->cand_since >= hold_s) {
+        st->color = target;
+        st->cand = target;
+        st->cand_since = now_s;
+    }
+    return st->color;
+}
+
+static void engine_led_state(engine_t *e) {
+    engine_diff_leds(e->deltaSeg, e->hasBestLap, e->leds);
 }
 
 static void engine_compute_diff(engine_t *e) {

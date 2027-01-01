@@ -2321,18 +2321,36 @@ static void racing_map(bool recorded, engine_t *e, float dt) {
     }
 }
 
+static int   s_delta_last_lap = -1;
+static float s_delta_shown = 0.0f;
+static bool  s_delta_valid = false;
+static delta_color_state_t s_delta_col;
+
+/* Clear delta display + colour hysteresis on race enter / lap change. */
+static void delta_display_reset(void) {
+    s_delta_last_lap = -1;
+    s_delta_shown = 0.0f;
+    s_delta_valid = false;
+    delta_color_reset(&s_delta_col);
+}
+
 static float delta_display_value(engine_t *e) {
-    static int last_lap = -1;
-    static float shown = 0.0f;
-    static bool valid = false;
-    if (!valid || e->lap != last_lap) {
-        last_lap = e->lap;
-        shown = e->diff;
-        valid = true;
-    } else if (fabsf(e->diff - shown) >= DELTA_DEADBAND_S) {
-        shown = e->diff;
+    if (!s_delta_valid || e->lap != s_delta_last_lap) {
+        s_delta_last_lap = e->lap;
+        s_delta_shown = e->diff;
+        s_delta_valid = true;
+        delta_color_reset(&s_delta_col);   /* new lap: apply colour immediately */
+    } else if (fabsf(e->diff - s_delta_shown) >= DELTA_DEADBAND_S) {
+        s_delta_shown = e->diff;
     }
-    return shown;
+    return s_delta_shown;
+}
+
+/* Stable red/green/neutral colour for the delta text and panel-1 background:
+ * candidate colour must persist DELTA_COLOR_HOLD_S before switching. */
+static int delta_display_color(float shown) {
+    return delta_color_update(&s_delta_col, shown, isfinite(shown),
+                              g.now * 0.001f, DELTA_COLOR_HOLD_S);
 }
 
 static void race_gps_alert_reset(void) {
@@ -2406,13 +2424,17 @@ static void render_racing_panel(bool recorded, engine_t *e, float dt) {
         u_fmt_time(b, sizeof b, e->elapsed);
         gfx_text(8, 3, b, PAL.white, 2);
         float delta_show = delta_display_value(e);
+        int dcol = delta_display_color(delta_show);
         u_fmt_delta(b2, sizeof b2, delta_show, 3);
-        uint16_t dc = fabsf(delta_show) < DELTA_DEADBAND_S ? PAL.dim : (delta_show > 0 ? PAL.red : PAL.green);
+        uint16_t dc = dcol == DELTA_COLOR_NEUTRAL ? PAL.dim
+                    : (dcol == DELTA_COLOR_RED ? PAL.red : PAL.green);
         gfx_text_right(TOP_R, 3, b2, dc, 2);
     } else if (g.panel == 1) {
         float delta_show = delta_display_value(e);
-        bool neutral = !isfinite((double)delta_show) || fabsf(delta_show) < DELTA_DEADBAND_S;
-        uint16_t top_bg = neutral ? PAL.surface : (delta_show > 0 ? PAL.red : PAL.green);
+        int dcol = delta_display_color(delta_show);
+        bool neutral = (dcol == DELTA_COLOR_NEUTRAL);
+        uint16_t top_bg = neutral ? PAL.surface
+                         : (dcol == DELTA_COLOR_RED ? PAL.red : PAL.green);
         int top_h = CH * 2 / 3;
         gfx_fill(0, 0, CW, CH, PAL.stage);
         gfx_fill(0, 0, CW, top_h, top_bg);
@@ -4705,6 +4727,7 @@ void screens_enter(scid_t id) {
         break;
     case SC_RACING: case SC_RACING_RECORDED:
         race_gps_alert_reset();
+        delta_display_reset();
         g.panel = 0;
         s_race_exit_locked = false;
         if (g.engine_valid) {

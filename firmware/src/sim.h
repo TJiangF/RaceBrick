@@ -158,7 +158,8 @@ typedef struct {
     int   nGps;
     float diff;          /* total lap delta at the current distance */
     float deltaSeg;      /* recent-window delta drives the LED bar */
-    int   leds[LED_COUNT];   /* 0 off, 1 red (slow), 2 green (fast) */
+    int   leds[LED_COUNT];   /* 0 off, 1 red (slow, left), 2 green (fast, right);
+                              * 3 (legacy neutral/yellow) is never produced */
     bool  paused, running;
     bool  logged;
     bool  lap_event;      /* set for one frame when a lap is completed */
@@ -211,6 +212,32 @@ void  engine_init(engine_t *e, track_t *track, bool useHistBest, mpu_t *sensor);
 void  engine_reset(engine_t *e);
 void  engine_update(engine_t *e, float dt);
 /* real-GNSS racing: project the live fix onto the track, time laps */
+/* Diff LED bar (pure, shared by engine_led_state and `deltatest`):
+ * neutral/NaN/no-best -> all off (no yellow); slow (+delta > deadband) lights
+ * red LEDs 4,3,2,1,0; fast (-delta < -deadband) lights green LEDs 5,6,7,8,9;
+ * 1 LED per 0.10s, max 5. Returns the number of lit LEDs. */
+int  engine_diff_leds(float delta_sec, bool has_best, int out[LED_COUNT]);
+
+/* Race delta display colour with hysteresis (white/neutral <-> red/green
+ * anti-flicker). Pure state machine for `deltatest`:
+ *   candidate colour must persist >= hold_s before replacing current colour;
+ *   returning to the current colour clears the pending candidate. */
+typedef enum {
+    DELTA_COLOR_NEUTRAL = 0,
+    DELTA_COLOR_RED     = 1,
+    DELTA_COLOR_GREEN   = 2,
+} delta_color_t;
+typedef struct {
+    int   color;
+    int   cand;
+    float cand_since;
+    bool  inited;
+} delta_color_state_t;
+void delta_color_reset(delta_color_state_t *st);   /* next update applies immediately */
+int  delta_color_update(delta_color_state_t *st, float shown, bool valid,
+                        float now_s, float hold_s);
+int  delta_color_for_value(float shown, bool valid); /* raw candidate (<= deadband neutral) */
+
 void  engine_update_gnss(engine_t *e, float dt, double lat, double lon,
                          float speed_kmh, bool valid, uint32_t fix_seq, uint64_t fix_us);
 float engine_speed_kmh(const engine_t *e);

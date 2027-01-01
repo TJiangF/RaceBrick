@@ -271,7 +271,10 @@
 #define DIFF_PER_LED    0.5f
 #define MAX_LED         5
 #define LED_DELTA_WINDOW_M 30.0f
-#define DELTA_DEADBAND_S   0.04f
+/* Delta display/neutral/LED deadband (seconds). 0.10s reduces jitter; the
+ * screen colour additionally uses DELTA_COLOR_HOLD_S hysteresis. */
+#define DELTA_DEADBAND_S   0.10f
+#define DELTA_COLOR_HOLD_S 0.25f
 #define LED_SEG_PER_LED    0.10f
 /* UI/display downsample constants (storage & logic lap/record counts are
  * dynamic and limited only by the storage pools). */

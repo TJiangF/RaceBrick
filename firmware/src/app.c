@@ -816,6 +816,17 @@ static bool ledfx_lap_flash(void) {
     return true;
 }
 
+/* Diff LED bar: red (slow, left 4..0) / green (fast, right 5..9) only;
+ * neutral is all-off (no yellow). Shared by SC_RACING and
+ * SC_RACING_RECORDED when GPS alert / lap flash are inactive. */
+static void ledfx_diff_bar(void) {
+    for (int i = 0; i < LED_COUNT; i++) {
+        if (g.leds[i] == 1) ws2812_set(i, 255, 0, 0);       /* slower -> red */
+        else if (g.leds[i] == 2) ws2812_set(i, 0, 255, 0);  /* faster -> green */
+        else ws2812_set(i, 0, 0, 0);                        /* neutral/off (no yellow) */
+    }
+}
+
 /* per-screen WS2812 effects, kept in sync with the on-screen LED bar */
 static void ledfx_update(void) {
     ws2812_set_brightness(app_effective_led_brightness());
@@ -869,6 +880,10 @@ static void ledfx_update(void) {
         ledfx_nav_progress();
         break;
     case SC_RACING:
+        if (ledfx_gps_alert()) break;
+        if (ledfx_lap_flash()) break;
+        ledfx_diff_bar();
+        break;
     case SC_NEW_TRACK_MARK_START:
         if (ledfx_gps_alert()) break;
         ledfx_lap_flash();
@@ -880,11 +895,7 @@ static void ledfx_update(void) {
     case SC_RACING_RECORDED:
         if (ledfx_gps_alert()) break;
         if (ledfx_lap_flash()) break;
-        for (int i = 0; i < LED_COUNT; i++) {
-            if (g.leds[i] == 1) ws2812_set(i, 255, 0, 0);       /* slower -> red */
-            else if (g.leds[i] == 2) ws2812_set(i, 0, 255, 0);  /* faster -> green */
-            else if (g.leds[i] == 3) ws2812_set(i, 255, 255, 0); /* neutral -> yellow */
-        }
+        ledfx_diff_bar();
         break;
     default: break;
     }
