@@ -120,7 +120,8 @@ static void cmd_help(void) {
            "      cloud status|trackstatus|synctracks [force]|register|state|upload <slot>|build <slot>|enqueue <slot>|retry|clear [all]|route [auto|wifi|4g]|pause [0|1]|mark <slot> <0-3|uploaded|pending|failed>\n"
            "      powersave [0|1] | wifi status | 4g status | sys | heapcheck\n"
            "      enc [auto|2|4] | enctest\n"
-           "      splashfx [preview|at <ms>|off]\n");
+           "      splashfx [preview|at <ms>|off]\n"
+           "      gps [status|baud <rate>|listen <ms>|scan|raw]\n");
 }
 
 static void cmd_row(void) {
@@ -1962,6 +1963,58 @@ static void dispatch(char *cmd) {
         return;
     }
     if (!strcmp(cmd, "enctest")) { cmd_enctest(); return; }
+    if (!strcmp(cmd, "gps")) {
+        char *sub = strtok(NULL, " \t");
+        char sbuf[320];
+        if (!sub || !strcmp(sub, "status")) {
+            gps_dbg_status(sbuf, sizeof sbuf);
+            printf("GPS %s\n", sbuf);
+        } else if (!strcmp(sub, "baud")) {
+            char *a = strtok(NULL, " \t");
+            int rate = a ? atoi(a) : 0;
+            bool ok = gps_uart_set_baud(rate);
+            gps_dbg_status(sbuf, sizeof sbuf);
+            printf("GPS baud set=%d ok=%d %s\n", rate, ok ? 1 : 0, sbuf);
+        } else if (!strcmp(sub, "listen")) {
+            char *a = strtok(NULL, " \t");
+            int ms = a ? atoi(a) : 1000;
+            if (ms < 50) ms = 50;
+            if (ms > 3000) ms = 3000;
+            gps_state_t *g = gps_get();
+            uint32_t b0 = g->bytes_rx, s0 = g->sentences, c0 = g->crc_errors;
+            int64_t t0 = esp_timer_get_time();
+            while (esp_timer_get_time() - t0 < (int64_t)ms * 1000) {
+                gps_poll();
+                vTaskDelay(pdMS_TO_TICKS(5));
+            }
+            gps_dbg_status(sbuf, sizeof sbuf);
+            printf("GPS LISTEN ms=%d delta_bytes=%lu delta_sentences=%lu delta_crc=%lu %s\n",
+                   ms, (unsigned long)(g->bytes_rx - b0),
+                   (unsigned long)(g->sentences - s0),
+                   (unsigned long)(g->crc_errors - c0), sbuf);
+        } else if (!strcmp(sub, "scan")) {
+            gps_scan_info_t res[8];
+            memset(res, 0, sizeof res);
+            bool ok = gps_scan_bauds(res, 8);
+            for (int i = 0; i < 8 && res[i].baud; i++) {
+                printf("GPS SCAN baud=%d bytes=%lu sentences=%lu crc=%lu ubx=%d ok=%d\n",
+                       res[i].baud, (unsigned long)res[i].bytes_rx,
+                       (unsigned long)res[i].sentences, (unsigned long)res[i].crc_errors,
+                       res[i].ubx_reply ? 1 : 0, res[i].ok ? 1 : 0);
+            }
+            gps_dbg_status(sbuf, sizeof sbuf);
+            printf("GPS SCAN result=%s %s\n", ok ? "found" : "not_found", sbuf);
+        } else if (!strcmp(sub, "raw")) {
+            gps_state_t *g = gps_get();
+            printf("GPS RAW n=%d baud=%d\n", g->raw_n, g->baud);
+            for (int i = 0; i < g->raw_n; i++)
+                printf("  RAW%d '%.90s'\n", i, g->raw[i]);
+            if (!g->raw_n) printf("  (no raw NMEA lines)\n");
+        } else {
+            printf("usage: gps [status|baud <rate>|listen <ms>|scan|raw]\n");
+        }
+        return;
+    }
     if (!strcmp(cmd, "splashfx")) {
         char *a = strtok(NULL, " \t");
         if (!a) {

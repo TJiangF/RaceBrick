@@ -94,3 +94,21 @@ int      gps_pps_period_ms(void);
 void gps_poll(void);            /* read + parse available bytes */
 void gps_dump(void);            /* log a one-line live summary + raw + sats */
 gps_state_t *gps_get(void);
+
+/* Debug/bench helpers (no NVS, no time changes). */
+typedef struct {
+    int baud;
+    uint32_t bytes_rx;
+    uint32_t sentences;
+    uint32_t crc_errors;
+    bool ubx_reply;
+    bool ok;
+} gps_scan_info_t;
+/* Full UART baud scan (115200/38400 first, longer dwell; logs per baud).
+ * Returns true when a baud is found and keeps it active; on failure keeps
+ * 115200 with cleared counters. */
+bool gps_scan_bauds(gps_scan_info_t *out, int max_out);
+/* Manually set ESP UART baud from BAUDS[] (clears counters, sends MON-VER poll). */
+bool gps_uart_set_baud(int baud);
+/* One-line status string for `gps status`. */
+void gps_dbg_status(char *out, int cap);

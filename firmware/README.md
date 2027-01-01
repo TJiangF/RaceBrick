@@ -44,7 +44,7 @@ pio device monitor -p /dev/cu.usbmodem* -b 115200         # USB 控制台日志�
 
 - 像素 UI（原始帧缓冲）：HOME / 赛道 / 设置 / 历史 / 定位 / 调试等页面与状态机。
 - LCD 硬件 SPI2+DMA（ST7796 480×320：默认 **80 MHz**，可用 `-DLCD_PCLK_HZ=...` 配置；ST7789 240×320 保持 80 MHz）、WS2812（RMT）灯效、蜂鸣器（无源 PWM 旋律，默认静音）。
-- NEO-M9N：UART（自动扫描波特率找到模块），UBX 配置 1/5/10/25 Hz（Settings → GPS RATE）。
+- NEO-M9N：UART（开机自动扫描波特率，优先 115200/38400 并延长等待窗口识别 1 Hz NMEA/UBX，详见“NEO-M9N GNSS 自动波特率扫描”章节），UBX 配置 1/5/10/25 Hz（Settings → GPS RATE）。
 - **按页自动节能**：只有需要实时 GNSS 的页面（导航/性能/定位/比赛/录制/GPS 调试）使用设定速率，其余页面自动降到 **1 Hz**（进页即切换，切换仅发 CFG-RATE/CFG-MSG，不做波特率扫描）。
 - **1PPS 时间脉冲**：CFG-TP5 配置 1 Hz/100 ms 脉冲，6.0 的 NEO TP 接 **GPIO18**（`PIN_GPS_TP`），上升沿 ISR（IRAM，`esp_timer_get_time`）测周期；调试页/导航页显示 `PPS` 状态。
 - IMU（双芯片自动识别）：MPU6050 或 TDK ICM-42670-P，I2C 真实读数；**开机姿态 = 零点**（扣除重力/安装角），采样重力方向建立水平面基座，并把真实加速度投影为车辆前后/左右/上下分量；无磁力计，无法确定绝对航向。启动校准页使用真实 IMU 样本。详见“IMU 双芯片（MPU6050 / ICM-42670-P）”章节。
@@ -240,6 +240,18 @@ pio device monitor -p /dev/cu.usbmodem* -b 115200         # USB 控制台日志�
 - **动画**：`SPLASH_FX_DURATION_MS=2800`（约 2.8 s，帧间隔目标 33 ms）；夜空深蓝黑 + 静态星点/地平线微光/像素城市剪影；5 组烟花（金/青白/红金/紫青/绿白，底部火箭+渐隐尾迹、白热核心闪光、放射爆炸、重力衰减、亮度衰减/闪烁/短拖尾）；`RACEBRICK`（顶部小字）+ 大号年份 `2027` + `HAPPY NEW YEAR`（0.3–0.75 s 渐显，带 1px 阴影，`gfx_set_font(0)` 像素字体）；逻辑坐标 `UI_W×UI_H` + `UI_SCALE` 适配 480×320（360×240 logical）与 320×240。动画中动态帧增量擦除/重绘，结束绘制干净最终定格帧并保持（随后进入 IMU 校准/主界面）。实测 ST7796 480×320：`frames=63 dur=2835ms`（约 22 fps，受全屏 27 ms flush + 绘制限制，目标帧间隔 33 ms）。
 - **调试命令（ROW_DEBUG，USB dbgcon）**：`splashfx`（打印当前 `time`/UTC+8 日期、valid、active、年号、窗口）；`splashfx preview`（强制播放 2.8 s 动画并停在最终帧；窗口外/RTC 无效也可用，日志记为 `preview`）；`splashfx at <ms>`（静态绘制指定时刻帧并 `lcd_flush`，0..2800 ms）；`splashfx off`（释放画面保持，恢复 UI 重绘；preview/at 会保持画面最多 30 s 或任意按键/`splashfx off` 解除，便于 `shot` 截图）。均不写 NVS/不改时间。
 - **真机验证（2027-01-01，RTC 2027-01-01 00:37 UTC+8）**：复位日志 `splashfx: active local=2027-01-01 00:37 active=1 year=2027 frames=63 dur=2835ms`（RTC 无效首启时为 `skip (date/time inactive)`，4G 校时后再次重启自动播放）；`splashfx` → `valid=1 local=2027-01-01 00:37 UTC+8 active=1 year=2027 window=12-31..01-02`；截图 `/tmp/rb-song-shots/splashfx_1200.png`、`/tmp/rb-song-shots/splashfx_1700.png`、`/tmp/rb-song-shots/splashfx_preview_final.png`（480×320 无溢出/乱码）；`sys` `screen=1 HOME`、`toast='IMU CALIBRATED'`、`imu_ok=1 imu_chip=ICM-42670`；`perftrigtest`/`heapcheck`/`4g status` 通过，无 panic/WDT/BLE malloc。
+
+## NEO-M9N GNSS 自动波特率扫描与调试（gps-baud-scan 任务，2027-01-01）
+
+- **问题根因**：旧 `gps_find_module()` 每波特率只等 500 ms，模块 1 Hz NMEA 突发或 UBX 回复稍慢就会漏检；失败后 `s_baud_idx` 绕回 0（旧顺序首项 38400），所以 GPS DEBUG 页面显示 38400 并非模块真实波特率；`gps_set_baud_115200()` 发 CFG-PRT 后不验证；进入 `SC_GPS_DEBUG` 时 `gps_begin()` 会按旧索引重置 UART/清计数；也没有 GPS 调试命令。
+- **扫描顺序与 dwell**：`BAUDS[] = {115200, 38400, 9600, 57600, 230400, 4800, 460800, 921600}`；115200 与 38400 每档等待 **1400 ms**（覆盖 1 Hz NMEA 突发），其余 650 ms；起始与中点各发一次 `UBX-MON-VER` poll，期间持续 `gps_poll()`。识别条件：本次扫描**新收到**有效 UBX MON-VER 回复（要求 payload ≥30 字节，避免把 8 字节 poll 回波/噪声误判；用 `s_ver_seq` 序号记录，旧 `have_ver` 不参与）或 CRC 有效 NMEA（`sentences` 增加）。日志：`GPS found @ 115200 baud (UBX ok)` / `(NMEA only, no UBX reply)`；每个失败 baud 打印 `GPS scan @ <baud> baud: no valid data (rx=.. bytes, nmea=.., crc=..)`。
+- **NMEA-only**：保持找到的波特率与数据流，不发 CFG-PRT/不切 115200，日志 `GPS NMEA ok @ <baud> baud but no UBX reply; keeping stream, cannot change rate`。
+- **全部未找到**：明确日志 `GPS not found on any baud (tried 115200/38400/...; kept 115200 baud, no response)`，清旧 `have_ver`/raw/counters 并保留 115200 默认态（不再回落伪 38400），可用 `gps scan` 重试。
+- **CFG-PRT 切 115200 验证/回退**：发 CFG-PRT(UART1,115200) → 等 120 ms → ESP 切 115200 → 900 ms 内验证新 UBX MON-VER 或 CRC NMEA；失败回到原波特率重发一次 CFG-PRT，再失败则 `baud switch failed; keep <old>` 并保留原波特率数据流；成功日志 `baud -> 115200 (verified UBX|NMEA)`，同步 `s_baud_idx`。之后 `gps_set_nav_rate`/TP5 配置不变。
+- **进入 GPS DEBUG 不破坏波特率**：`gps_begin()` 在 UART 已初始化时直接返回（不再重配 UART/清 counters/丢数据）；只有从 I2C 切回 UART 时才按 `BAUDS[s_baud_idx]` 完整初始化。`screens.c` 的 `SC_GPS_DEBUG` 因此保持已验证波特率与计数。
+- **调试命令（ROW_DEBUG，USB dbgcon）**：`gps`/`gps status`（`source/baud/bytes_rx/sentences/crc/fix/sats/last_rx_age_ms/have_ver/ver/last_gga/raw_n`，字符串安全过滤）；`gps baud <rate>`（从 `BAUDS[]` 手动设置 ESP UART 波特率、同步索引、清计数并 poll MON-VER）；`gps listen <ms>`（阻塞轮询 50–3000 ms，打印期间 `delta_bytes/delta_sentences/delta_crc` 与完整状态）；`gps scan`（完整重扫并逐个候选打印 `baud/bytes/sentences/crc/ubx/ok` 与最终结果）；`gps raw`（最近 NMEA 原始行）。均不写 NVS/不改时间。
+- **真机验证（2027-01-01，新板 `/dev/cu.usbmodem101`）**：启动 `GPS UART ESP_RX=10 ESP_TX=9 @ 115200`，随后扫描 115200(1400ms)/38400(1400ms)/其余 650ms 全部 `no valid data`（rx 仅 0–32 字节噪声、`nmea=0/crc=0/ubx=0`），最终 `GPS not found on any baud (...; kept 115200 baud, no response)`；`gps status` 显示 `baud=115200 bytes_rx≈... sentences=0 crc=0 have_ver=0`；`gps baud 115200` → `ok=1`；`gps listen 1500` → `delta_bytes=0 delta_sentences=0 delta_crc=0`；`gps scan` → `result=not_found`（修正后不再误判 460800 回波）；`gps raw` → 无 NMEA 行。结论：固件侧扫描已覆盖 115200 1.4 s 且 115200 连续 3 s 无任何有效 NMEA/UBX 字节，属硬件/接线/supply 问题（见遗留）。
+- **硬件待查**：NEO-M9N 模块 VCC/V_BCKP 供电、模块朝向/焊盘、NEO TXD(pin20)→ESP IO10、NEO RXD(pin21)←ESP IO9 导通与是否 TX/RX 接反；ESP 侧 UART1 引脚配置与 Dec-25 原理图一致（IO9 TX / IO10 RX），RX 上仅观察到零散噪声字节（约数 B/s、无有效帧）。
 
 ## 计时精度
 - MCU 侧：`esp_timer` **1 µs** 分辨率、单调递增，时间戳足够精确。

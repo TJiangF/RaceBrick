@@ -19,10 +19,13 @@ static const char *TAG = "gps";
 #define GPS_UART  UART_NUM_1
 #define NEO_ADDR  0x42      /* u-blox DDC / I2C address */
 
-/* u-blox M9 default UART1 baud is 38400 (M8 was 9600) */
-static const int BAUDS[] = {38400, 9600, 115200, 57600, 230400, 4800, 460800, 921600};
+/* Probe order: 115200 first (new-board NEO-M9N / user-reported setting),
+ * then u-blox default 38400, then the remaining standard rates.
+ * 115200/38400 use a longer dwell (1400 ms) to cover a 1 Hz NMEA burst. */
+static const int BAUDS[] = {115200, 38400, 9600, 57600, 230400, 4800, 460800, 921600};
 static const int NBAUD = (int)(sizeof(BAUDS) / sizeof(BAUDS[0]));
 static int s_baud_idx = 0;
+static uint32_t s_ver_seq = 0;   /* increments on each valid UBX MON-VER reply */
 
 static gps_state_t s_st;
 static bool s_uart_ready = false;
@@ -402,8 +405,13 @@ static void ubx_process(const uint8_t *f, int n) {
     if (a != f[6 + len] || b != f[7 + len]) return;
     const uint8_t *p = f + 6;
     if (cls == 0x0A && id == 0x04) {
+        /* MON-VER reply is >= 40 bytes (30-byte swVersion + 10 hwVersion +
+         * extensions). Reject the 8-byte poll frame (which can be echoed back
+         * as noise/TX crosstalk) and other short bogus frames. */
+        if (len < 30) return;
         int m = len < 30 ? len : 30;
         memcpy(s_st.ver, p, m); s_st.ver[m] = 0; s_st.have_ver = true;
+        s_ver_seq++;
     } else if (cls == 0x01 && id == 0x07) {
         ubx_navpvt(p, len);
     } else if (cls == 0x01 && id == 0x35) {
@@ -480,6 +488,9 @@ void gps_begin_uart_pins(int rx, int tx) {
 }
 
 void gps_begin(void) {
+    /* Already streaming on UART (e.g. entering GPS DEBUG): keep the current
+     * verified baud/counters/raw stream instead of reconfiguring/flushing. */
+    if (s_st.inited && s_st.source == 0 && s_uart_ready) return;
     /* 6.0: ESP TX=IO9 (PIN_GPS_TX), ESP RX=IO10 (PIN_GPS_RX); 1PPS IO18 */
     gps_begin_uart_pins(PIN_GPS_RX, PIN_GPS_TX);
 }
@@ -777,33 +788,160 @@ void gps_set_nav_rate(int hz) {
     ESP_LOGI(TAG, "nav rate -> %d Hz", hz);
 }
 
-/* Probe bauds until the module answers MON-VER (or at least streams NMEA). */
-static bool gps_find_module(void) {
+/* ---- Robust baud scan / manual baud / diagnostics ---- */
+static int baud_dwell_ms(int baud) {
+    return (baud == 115200 || baud == 38400) ? 1400 : 650;
+}
+
+bool gps_scan_bauds(gps_scan_info_t *out, int max_out) {
+    if (s_st.source == 1) {
+        ESP_LOGW(TAG, "GPS scan skipped: I2C source active");
+        return false;
+    }
+    if (!s_uart_ready) return false;
+    /* Old UBX VER/reply state must not satisfy the new scan. */
+    s_st.have_ver = false;
+    s_st.ver[0] = 0;
+    s_st.raw_n = 0;
+    s_st.last_line[0] = 0;
+    s_st.last_gga[0] = 0;
+    int found = -1;
+    int nres = 0;
     for (int i = 0; i < NBAUD; i++) {
-        s_st.bytes_rx = 0;
-        s_st.sentences = 0;
-        ubx_send(0x0A, 0x04, NULL, 0);            /* MON-VER poll */
+        int baud = BAUDS[i];
+        int dwell = baud_dwell_ms(baud);
+        s_baud_idx = i;
+        reset_counters();
+        s_st.raw_n = 0;
+        s_st.last_line[0] = 0;
+        s_st.last_gga[0] = 0;
+        s_ln = 0;
+        s_ubx_state = 0;
+        s_ubx_n = 0;
+        apply_baud(baud);
+        uint32_t v0 = s_ver_seq;
+        uint32_t s0 = s_st.sentences;
+        ubx_send(0x0A, 0x04, NULL, 0);            /* MON-VER poll (start) */
         int64_t t0 = esp_timer_get_time();
-        while (esp_timer_get_time() - t0 < 500000) {
+        bool mid_sent = false;
+        while ((esp_timer_get_time() - t0) < (int64_t)dwell * 1000) {
             gps_poll();
-            /* require a valid UBX reply or a CRC-checked NMEA sentence; raw
-             * bytes are not enough (line noise on the wrong baud looks like data) */
-            if (s_st.have_ver || s_st.sentences > 0) {
-                ESP_LOGI(TAG, "GPS found @ %d baud (UBX %s)", s_st.baud,
-                         s_st.have_ver ? "ok" : "no reply");
-                return true;
+            int64_t el = esp_timer_get_time() - t0;
+            if (!mid_sent && el >= (int64_t)dwell * 500) {
+                mid_sent = true;
+                ubx_send(0x0A, 0x04, NULL, 0);    /* MON-VER poll (mid) */
+            }
+            bool ubx_new = (s_ver_seq != v0);
+            bool ok = ubx_new || (s_st.sentences > s0);
+            if (ok) {
+                ESP_LOGI(TAG, "GPS found @ %d baud (%s)", baud,
+                         ubx_new ? "UBX ok" : "NMEA only, no UBX reply");
+                if (out && nres < max_out) {
+                    out[nres].baud = baud;
+                    out[nres].bytes_rx = s_st.bytes_rx;
+                    out[nres].sentences = s_st.sentences;
+                    out[nres].crc_errors = s_st.crc_errors;
+                    out[nres].ubx_reply = ubx_new;
+                    out[nres].ok = true;
+                    nres++;
+                }
+                found = i;
+                break;
             }
             vTaskDelay(pdMS_TO_TICKS(5));
         }
-        s_baud_idx = (s_baud_idx + 1) % NBAUD;
-        apply_baud(BAUDS[s_baud_idx]);
+        if (found >= 0) break;
+        bool ubx_new = (s_ver_seq != v0);
+        ESP_LOGI(TAG, "GPS scan @ %d baud: no valid data (rx=%lu bytes, nmea=%lu, crc=%lu)",
+                 baud, (unsigned long)s_st.bytes_rx, (unsigned long)s_st.sentences,
+                 (unsigned long)s_st.crc_errors);
+        if (out && nres < max_out) {
+            out[nres].baud = baud;
+            out[nres].bytes_rx = s_st.bytes_rx;
+            out[nres].sentences = s_st.sentences;
+            out[nres].crc_errors = s_st.crc_errors;
+            out[nres].ubx_reply = ubx_new;
+            out[nres].ok = false;
+            nres++;
+        }
     }
+    if (found >= 0) {
+        s_baud_idx = found;
+        s_st.baud = BAUDS[found];
+        return true;
+    }
+    /* No response: keep an explicit default (115200) with cleared state,
+     * never pretend 38400 was detected. Can be retried with `gps scan`. */
+    s_baud_idx = 0;
+    apply_baud(BAUDS[0]);
+    reset_counters();
+    s_st.have_ver = false;
+    s_st.ver[0] = 0;
+    s_st.raw_n = 0;
+    s_st.last_line[0] = 0;
+    s_st.last_gga[0] = 0;
+    ESP_LOGW(TAG, "GPS not found on any baud (tried %d/%d/%d/%d/%d/%d/%d/%d; kept %d baud, no response)",
+             BAUDS[0], BAUDS[1], BAUDS[2], BAUDS[3], BAUDS[4], BAUDS[5], BAUDS[6], BAUDS[7],
+             BAUDS[0]);
     return false;
 }
 
-/* Move the module's UART1 (and the ESP UART) to 115200. */
-static void gps_set_baud_115200(void) {
-    if (s_st.baud == 115200) return;
+bool gps_uart_set_baud(int baud) {
+    if (s_st.source == 1) return false;
+    int idx = -1;
+    for (int i = 0; i < NBAUD; i++) if (BAUDS[i] == baud) { idx = i; break; }
+    if (idx < 0) return false;
+    s_baud_idx = idx;
+    s_st.raw_n = 0;
+    s_st.last_line[0] = 0;
+    s_st.last_gga[0] = 0;
+    s_ln = 0;
+    s_ubx_state = 0;
+    s_ubx_n = 0;
+    apply_baud(baud);
+    reset_counters();
+    ubx_send(0x0A, 0x04, NULL, 0);   /* MON-VER poll */
+    ESP_LOGI(TAG, "GPS baud set -> %d (manual)", baud);
+    return true;
+}
+
+static void gps_sanitize_copy(char *dst, int cap, const char *src, int maxsrc) {
+    if (!dst || cap <= 0) return;
+    int k = 0;
+    if (src) {
+        for (int i = 0; src[i] && i < maxsrc && k < cap - 1; i++) {
+            unsigned char c = (unsigned char)src[i];
+            dst[k++] = (c >= 0x20 && c < 0x7f) ? (char)c : '.';
+        }
+    }
+    dst[k] = 0;
+}
+
+void gps_dbg_status(char *out, int cap) {
+    if (!out || cap <= 0) return;
+    gps_state_t *g = &s_st;
+    int64_t now = esp_timer_get_time();
+    long long age_ms = -1;
+    if (g->last_rx_us && (uint64_t)now >= g->last_rx_us)
+        age_ms = (long long)(((uint64_t)now - g->last_rx_us) / 1000u);
+    char ver[40], gga[64];
+    gps_sanitize_copy(ver, sizeof ver, g->have_ver ? g->ver : "-", 32);
+    gps_sanitize_copy(gga, sizeof gga, g->last_gga, 60);
+    snprintf(out, (size_t)cap,
+             "source=%s baud=%d bytes_rx=%lu sentences=%lu crc=%lu fix=%d sats=%d last_rx_age_ms=%lld have_ver=%d ver='%s' last_gga='%s' raw_n=%d",
+             g->source == 1 ? "I2C" : "UART", g->baud,
+             (unsigned long)g->bytes_rx, (unsigned long)g->sentences,
+             (unsigned long)g->crc_errors, g->fix_type, g->sats_used,
+             age_ms, g->have_ver ? 1 : 0, ver, gga, g->raw_n);
+}
+
+/* Move the module's UART1 (and the ESP UART) to 115200, with verification
+ * (UBX MON-VER or CRC-valid NMEA within ~900 ms). Retries CFG-PRT once; on
+ * failure restores the previous baud so the data stream is not lost. */
+static bool gps_set_baud_115200(void) {
+    if (s_st.baud == 115200) return true;
+    int old_baud = s_st.baud;
+    int old_idx = s_baud_idx;
     uint8_t prt[20] = {
         0x01, 0x00,                         /* portID = UART1, reserved0 */
         0x00, 0x00,                         /* txReady */
@@ -812,33 +950,61 @@ static void gps_set_baud_115200(void) {
         0x03, 0x00, 0x03, 0x00,             /* inProto = UBX|NMEA, outProto = UBX|NMEA */
         0x00, 0x00, 0x00, 0x00              /* flags, reserved5 */
     };
-    ubx_send(0x06, 0x00, prt, 20);
-    vTaskDelay(pdMS_TO_TICKS(120));
-    uart_set_baudrate(GPS_UART, 115200);
-    uart_flush_input(GPS_UART);
-    s_st.baud = 115200;
-    for (int i = 0; i < NBAUD; i++) if (BAUDS[i] == 115200) s_baud_idx = i;
-    vTaskDelay(pdMS_TO_TICKS(120));
+    for (int attempt = 0; attempt < 2; attempt++) {
+        ubx_send(0x06, 0x00, prt, 20);
+        vTaskDelay(pdMS_TO_TICKS(120));
+        uart_set_baudrate(GPS_UART, 115200);
+        uart_flush_input(GPS_UART);
+        s_st.baud = 115200;
+        for (int i = 0; i < NBAUD; i++) if (BAUDS[i] == 115200) s_baud_idx = i;
+        uint32_t v0 = s_ver_seq;
+        uint32_t s0 = s_st.sentences;
+        s_ln = 0;
+        s_ubx_state = 0;
+        s_ubx_n = 0;
+        ubx_send(0x0A, 0x04, NULL, 0);
+        int64_t t0 = esp_timer_get_time();
+        bool ubx_reply = false, verified = false;
+        while (esp_timer_get_time() - t0 < 900000) {
+            gps_poll();
+            if (s_ver_seq != v0) { ubx_reply = true; verified = true; break; }
+            if (s_st.sentences > s0) { verified = true; break; }
+            vTaskDelay(pdMS_TO_TICKS(5));
+        }
+        if (verified) {
+            ESP_LOGI(TAG, "baud -> 115200 (verified %s)", ubx_reply ? "UBX" : "NMEA");
+            return true;
+        }
+        ESP_LOGW(TAG, "baud switch verify failed at 115200 (attempt %d)", attempt + 1);
+        uart_set_baudrate(GPS_UART, old_baud);
+        uart_flush_input(GPS_UART);
+        s_st.baud = old_baud;
+        s_baud_idx = old_idx;
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    ESP_LOGW(TAG, "baud switch failed; keep %d", old_baud);
+    return false;
 }
 
 void gps_set_rate(int hz) {
     if (!s_st.inited || s_st.source != 0) return;
     if (hz != 1 && hz != 5 && hz != 10 && hz != 25) hz = 1;
 
-    if (!gps_find_module()) {
-        ESP_LOGW(TAG, "GPS not found on any baud; keeping current stream");
+    if (!gps_scan_bauds(NULL, 0)) {
+        ESP_LOGW(TAG, "GPS not found on any baud; no data on UART (kept %d baud)", s_st.baud);
         return;
     }
     if (!s_st.have_ver) {
-        ESP_LOGW(TAG, "GPS NMEA ok but no UBX reply; cannot change rate");
+        ESP_LOGW(TAG, "GPS NMEA ok @ %d baud but no UBX reply; keeping stream, cannot change rate", s_st.baud);
         return;
     }
 
-    gps_set_baud_115200();
+    gps_set_baud_115200();   /* verified switch or keeps old baud on failure */
 
     s_rate_set = false;
     gps_set_nav_rate(hz);
     ubx_tp5_1pps();
     vTaskDelay(pdMS_TO_TICKS(120));
-    ESP_LOGI(TAG, "GPS rate -> %d Hz (UART 115200, TP %s)", hz, PIN_GPS_TP >= 0 ? "1PPS on" : "off");
+    ESP_LOGI(TAG, "GPS rate -> %d Hz (UART %d, TP %s)", hz, s_st.baud,
+             PIN_GPS_TP >= 0 ? "1PPS on" : "off");
 }
