@@ -826,19 +826,27 @@ void engine_complete_lap(engine_t *e) {
 int engine_diff_leds(float delta_sec, bool has_best, int out[LED_COUNT]) {
     if (!out) return 0;
     for (int i = 0; i < LED_COUNT; i++) out[i] = 0;
-    if (!has_best || !isfinite(delta_sec) ||
-        fabsf(delta_sec) <= DELTA_DEADBAND_S) {
-        return 0;   /* neutral / NaN / no best lap: all off (no yellow) */
-    }
-    int n = (int)(fabsf(delta_sec) / LED_SEG_PER_LED);
-    if (n < 1) n = 1;
+    if (!has_best || !isfinite(delta_sec)) return 0;
+    /* 7+7 bar: 1 LED per 0.05 s; floor() with a tiny tolerance so binary
+     * float values (0.05f/0.10f/0.35f) land on 1/2/7 LEDs. |delta|<0.05 off. */
+    float units = fabsf(delta_sec) / LED_SEG_PER_LED + 1e-4f;
+    int n = (int)floorf(units);
+    if (n < 1) return 0;
     if (n > MAX_LED) n = MAX_LED;
     if (delta_sec > 0.0f) {
-        for (int i = 0; i < n; i++) { int k = 4 - i; if (k >= 0) out[k] = 1; }
+        /* slower than best: red left of centre, LED6 -> LED0 */
+        for (int i = 0; i < n; i++) {
+            int k = 6 - i;
+            if (k >= 0) out[k] = 1;
+        }
     } else {
-        for (int i = 0; i < n; i++) { int k = 5 + i; if (k < LED_COUNT) out[k] = 2; }
+        /* faster than best: green right of centre, LED7 -> LED13 */
+        for (int i = 0; i < n; i++) {
+            int k = 7 + i;
+            if (k < LED_COUNT) out[k] = 2;
+        }
     }
-    return n;
+    return n;   /* never produces 3 (yellow) */
 }
 
 int delta_color_for_value(float shown, bool valid) {

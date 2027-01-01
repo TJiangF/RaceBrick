@@ -269,13 +269,17 @@
 #define SIM_SPEED       1.0f      /* time multiplier */
 #define LED_COUNT       14
 #define DIFF_PER_LED    0.5f
-#define MAX_LED         5
+/* Diff LED bar: 14 LEDs = 7 red left (LED6..0, slower) + 7 green right
+ * (LED7..13, faster); 1 LED per 0.05s delta, full bar at |delta| >= 0.35s.
+ * Data source stays the 30 m recent-window deltaSeg (engine_compute_diff). */
+#define MAX_LED         7
 #define LED_DELTA_WINDOW_M 30.0f
-/* Delta display/neutral/LED deadband (seconds). 0.10s reduces jitter; the
- * screen colour additionally uses DELTA_COLOR_HOLD_S hysteresis. */
+/* Screen delta display / neutral deadband (seconds): |delta| <= 0.10s is
+ * neutral (white surface), > +0.10 red, < -0.10 green; the screen colour
+ * additionally uses DELTA_COLOR_HOLD_S hysteresis to avoid flicker. */
 #define DELTA_DEADBAND_S   0.10f
 #define DELTA_COLOR_HOLD_S 0.25f
-#define LED_SEG_PER_LED    0.10f
+#define LED_SEG_PER_LED    0.05f
 /* UI/display downsample constants (storage & logic lap/record counts are
  * dynamic and limited only by the storage pools). */
 #define TRACE_MAX       160       /* preview points kept per lap */

@@ -213,9 +213,10 @@ void  engine_reset(engine_t *e);
 void  engine_update(engine_t *e, float dt);
 /* real-GNSS racing: project the live fix onto the track, time laps */
 /* Diff LED bar (pure, shared by engine_led_state and `deltatest`):
- * neutral/NaN/no-best -> all off (no yellow); slow (+delta > deadband) lights
- * red LEDs 4,3,2,1,0; fast (-delta < -deadband) lights green LEDs 5,6,7,8,9;
- * 1 LED per 0.10s, max 5. Returns the number of lit LEDs. */
+ * 14 LEDs = 7+7; 1 LED per 0.05s, max 7 (full bar at |delta| >= 0.35s).
+ * NaN/no-best/|delta| < 0.05 -> all off; slow (+delta) lights red LED6..0;
+ * fast (-delta) lights green LED7..13; never produces 3 (yellow).
+ * Data source is engine.deltaSeg (30 m recent-window delta). Returns lit count. */
 int  engine_diff_leds(float delta_sec, bool has_best, int out[LED_COUNT]);
 
 /* Race delta display colour with hysteresis (white/neutral <-> red/green

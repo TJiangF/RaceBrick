@@ -1974,12 +1974,14 @@ static void dispatch(char *cmd) {
             int start;
         } tc[] = {
             { 0.00f, true,  0, 0, -1 },
-            { 0.05f, true,  0, 0, -1 },
-            { 0.10f, true,  0, 0, -1 },
-            { 0.11f, true,  1, 1, 4 },
-            { 0.30f, true,  3, 1, 4 },
-            { -0.11f, true, 1, 2, 5 },
-            { -0.60f, true, 5, 2, 5 },
+            { 0.04f, true,  0, 0, -1 },
+            { 0.05f, true,  1, 1, 6 },
+            { 0.10f, true,  2, 1, 6 },
+            { 0.11f, true,  2, 1, 6 },
+            { 0.30f, true,  6, 1, 6 },
+            { 0.35f, true,  7, 1, 6 },
+            { -0.05f, true, 1, 2, 7 },
+            { -0.60f, true, 7, 2, 7 },
             { 0.50f, false, 0, 0, -1 },
         };
         for (unsigned k = 0; k < sizeof(tc) / sizeof(tc[0]); k++) {
@@ -2018,6 +2020,26 @@ static void dispatch(char *cmd) {
                        (double)tc[k].d, tc[k].best ? 1 : 0, n, lit, yellow, bad);
             }
             led_cases++;
+        }
+
+        /* Screen colour boundaries: |shown| <= 0.10 neutral (white surface),
+         * 0.11 red, -0.11 green. */
+        int color_cases = 0;
+        static const struct { float v; int want; } cb[] = {
+            {  0.10f, DELTA_COLOR_NEUTRAL },
+            { -0.10f, DELTA_COLOR_NEUTRAL },
+            {  0.00f, DELTA_COLOR_NEUTRAL },
+            {  0.11f, DELTA_COLOR_RED },
+            { -0.11f, DELTA_COLOR_GREEN },
+        };
+        for (unsigned k = 0; k < sizeof(cb) / sizeof(cb[0]); k++) {
+            int c = delta_color_for_value(cb[k].v, true);
+            if (c != cb[k].want) {
+                ok = 0;
+                printf("DELTATEST fail color v=%.2f got=%d want=%d\n",
+                       (double)cb[k].v, c, cb[k].want);
+            }
+            color_cases++;
         }
 
         /* Hysteresis: flicker does not flip every frame; sustained candidate
@@ -2069,10 +2091,11 @@ static void dispatch(char *cmd) {
         int cr = delta_color_update(&st, 0.11f, true, 5.0f, DELTA_COLOR_HOLD_S);
         if (cr != DELTA_COLOR_RED) { ok = 0; printf("DELTATEST fail reset got=%d\n", cr); }
         hyst_cases++;
-        printf("DELTATEST ok=%d led_cases=%d hyst_cases=%d flicker_switches=%d "
-               "deadband=%.2fs hold=%.2fs no_yellow=1\n",
-               ok ? 1 : 0, led_cases, hyst_cases, switches,
-               (double)DELTA_DEADBAND_S, (double)DELTA_COLOR_HOLD_S);
+        printf("DELTATEST ok=%d led_cases=%d color_cases=%d hyst_cases=%d flicker_switches=%d "
+               "deadband=%.2fs hold=%.2fs seg=%.2fs max=%d no_yellow=1\n",
+               ok ? 1 : 0, led_cases, color_cases, hyst_cases, switches,
+               (double)DELTA_DEADBAND_S, (double)DELTA_COLOR_HOLD_S,
+               (double)LED_SEG_PER_LED, MAX_LED);
         return;
     }
     if (!strcmp(cmd, "leddiff")) {
@@ -2106,10 +2129,15 @@ static void dispatch(char *cmd) {
             else if (g.leds[i] == 2) ggreen++;
             else if (g.leds[i] == 3) gyellow++;
         }
+        char bar[LED_COUNT + 1];
+        for (int i = 0; i < LED_COUNT; i++) {
+            bar[i] = leds[i] == 1 ? 'R' : (leds[i] == 2 ? 'G' : (leds[i] == 3 ? 'Y' : '0'));
+        }
+        bar[LED_COUNT] = 0;
         printf("LEDDIFF delta=%.3f best=%d lit=%d red=%d green=%d yellow=%d off=%d on='%s' "
-               "g_leds=(R%d G%d Y%d)\n",
+               "bar=%s seg=%.2fs max=%d g_leds=(R%d G%d Y%d)\n",
                (double)delta, best ? 1 : 0, n, red, green, yellow, off, on_idx,
-               gred, ggreen, gyellow);
+               bar, (double)LED_SEG_PER_LED, MAX_LED, gred, ggreen, gyellow);
         return;
     }
     if (!strcmp(cmd, "racestat")) {
