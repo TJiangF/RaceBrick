@@ -19,6 +19,7 @@
 #include "rf_switch.h"
 #include "btmap.h"
 #include "cloud_sync.h"
+#include "splash_fx.h"
 #include "netcfg.h"
 #include "ml307c.h"
 #include "discovery.h"
@@ -506,7 +507,39 @@ void app_dispatch(const event_t *ev) {
     else screens_handle(ev);
 }
 
+/* Cold-boot New Year FX deferred replay: boot_splash() could not play
+ * because RTC was invalid and no usable NVS date; after 4G/GPS sets a valid
+ * clock, play once while still in the early boot/calibration/home window.
+ * Power-save never replays; UI/calibration state is untouched. */
+static void splash_fx_deferred_check(void) {
+    if (!splash_fx_defer_pending()) return;
+    int64_t up_ms = esp_timer_get_time() / 1000;
+    if (up_ms > 120000LL) {
+        splash_fx_defer_clear();
+        ESP_LOGI("splashfx", "deferred expired uptime=%lldms screen=%d",
+                 (long long)up_ms, (int)g.cur);
+        return;
+    }
+    if (g.power_save) return;
+    if (g.cur != SC_IMU_CALIB && g.cur != SC_HOME) return;
+    if (!splash_fx_rtc_valid()) return;
+    if (splash_fx_newyear_active()) {
+        if (g.overlay_active) return;
+        splash_fx_defer_clear();
+        ESP_LOGI("splashfx", "deferred replay start uptime=%lldms screen=%d",
+                 (long long)up_ms, (int)g.cur);
+        splash_fx_play();
+        ESP_LOGI("splashfx", "deferred replay done uptime=%lldms screen=%d",
+                 (long long)(esp_timer_get_time() / 1000), (int)g.cur);
+    } else {
+        splash_fx_defer_clear();
+        ESP_LOGI("splashfx", "deferred cleared inactive uptime=%lldms screen=%d",
+                 (long long)up_ms, (int)g.cur);
+    }
+}
+
 void app_update(float dt) {
+    splash_fx_time_poll();
     {
         char cm[48];
         if (cloud_sync_take_toast(cm, sizeof cm)) app_toast(cm);
@@ -562,6 +595,7 @@ void app_update(float dt) {
     gnss_update(&g.gnss, dt);
     screens_update(dt);
     track_sat_poll();   /* main-task apply/save/refresh for satellite fetch */
+    splash_fx_deferred_check();
 }
 
 /* ================= chrome ================= */

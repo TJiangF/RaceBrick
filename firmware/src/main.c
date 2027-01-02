@@ -70,16 +70,24 @@ static void boot_splash(int brightness, bool boot_ps) {
     gfx_reset_view();
     gfx_set_offset(0, 0);
     gfx_set_scale(UI_SCALE);
-    /* New Year limited fireworks: only on normal boot when the local UTC+8
-     * date is Dec 31 .. Jan 2 (valid RTC required). Power-save boot and
-     * out-of-window dates keep the original static splash. */
+    /* New Year limited fireworks: normal boot only when the local UTC+8 date
+     * (effective time: RTC, else last NVS-saved UTC) is Dec 31 .. Jan 2.
+     * Power-save boot and out-of-window dates keep the original static splash.
+     * If RTC is invalid at cold boot and FX did not play, arm a deferred
+     * replay for the early main-loop window after 4G/GPS sets the clock. */
     if (!boot_ps && splash_fx_newyear_active()) {
         lcd_set_brightness(brightness);
         splash_fx_play();
         return;
     }
-    if (boot_ps) ESP_LOGI("splashfx", "skip (power-save boot)");
-    else ESP_LOGI("splashfx", "skip (date/time inactive)");
+    if (boot_ps) {
+        ESP_LOGI("splashfx", "skip (power-save boot)");
+    } else if (!splash_fx_rtc_valid()) {
+        splash_fx_defer_arm();
+        ESP_LOGI("splashfx", "skip (date/time inactive, rtc invalid; deferred)");
+    } else {
+        ESP_LOGI("splashfx", "skip (date/time inactive)");
+    }
     gfx_clear(0);
     int lx = (UI_W - BOOT_LOGO_W) / 2;
     int ly = UI_H / 2 - 30 - BOOT_LOGO_H - 14;

@@ -5,6 +5,8 @@
 #include "theme.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "esp_err.h"
+#include "nvs.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include <math.h>
@@ -18,6 +20,10 @@ static const char *TAG = "splashfx";
 #define FX_TIME_VALID_MIN 1735689600LL
 #define FX_FRAME_MS 33
 #define FX_PI 3.14159265f
+#define FX_NVS_NS "rb"
+#define FX_NVS_KEY "utc"
+#define FX_TIME_SAVE_INTERVAL 1800LL   /* 30 min */
+#define FX_BOOT_REPLAY_MAX_MS 120000LL
 
 #define FX_BURSTS 5
 #define FX_PART_BURST 36
@@ -70,6 +76,10 @@ static fx_burst_t s_bursts[FX_BURSTS];
 static bool s_prepared;
 static volatile bool s_hold;
 static volatile int64_t s_hold_until_us;
+static bool s_saved_loaded;
+static bool s_saved_ok;
+static int64_t s_saved_utc;
+static bool s_deferred;
 
 /* Burst layout fractions of logical UI_W x UI_H and timeline (ms). */
 static const struct {
@@ -95,42 +105,222 @@ static bool fx_tm_in_window(const struct tm *tm) {
     return (m == 12 && d == 31) || (m == 1 && (d == 1 || d == 2));
 }
 
-bool splash_fx_newyear_active(void) {
-    time_t now = time(NULL);
-    if ((int64_t)now < FX_TIME_VALID_MIN) return false;
-    struct tm tm;
-    if (!fx_tm_utc8(now, &tm)) return false;
-    return fx_tm_in_window(&tm);
+static bool fx_nvs_read_saved(int64_t *out) {
+    if (out) *out = 0;
+    nvs_handle_t h;
+    if (nvs_open(FX_NVS_NS, NVS_READONLY, &h) != ESP_OK) return false;
+    int64_t v = 0;
+    esp_err_t e = nvs_get_i64(h, FX_NVS_KEY, &v);
+    nvs_close(h);
+    if (e != ESP_OK) return false;
+    if (out) *out = v;
+    return true;
 }
 
-int splash_fx_newyear_year(void) {
-    time_t now = time(NULL);
+static bool fx_nvs_write_saved(int64_t epoch) {
+    if (epoch < FX_TIME_VALID_MIN) return false;
+    nvs_handle_t h;
+    if (nvs_open(FX_NVS_NS, NVS_READWRITE, &h) != ESP_OK) return false;
+    esp_err_t e = nvs_set_i64(h, FX_NVS_KEY, epoch);
+    if (e == ESP_OK) e = nvs_commit(h);
+    nvs_close(h);
+    if (e != ESP_OK) {
+        ESP_LOGW(TAG, "utc save failed err=%d", (int)e);
+        return false;
+    }
+    s_saved_utc = epoch;
+    s_saved_ok = true;
+    s_saved_loaded = true;
+    return true;
+}
+
+static void fx_saved_load(void) {
+    if (s_saved_loaded) return;
+    s_saved_loaded = true;
+    int64_t v = 0;
+    if (fx_nvs_read_saved(&v)) {
+        s_saved_utc = v;
+        s_saved_ok = v >= FX_TIME_VALID_MIN;
+    } else {
+        s_saved_utc = 0;
+        s_saved_ok = false;
+    }
+}
+
+static void fx_effective_now(int64_t *epoch, const char **src) {
+    int64_t now = (int64_t)time(NULL);
+    if (now >= FX_TIME_VALID_MIN) {
+        if (epoch) *epoch = now;
+        if (src) *src = "rtc";
+        return;
+    }
+    fx_saved_load();
+    if (s_saved_ok) {
+        if (epoch) *epoch = s_saved_utc;
+        if (src) *src = "nvs";
+        return;
+    }
+    if (epoch) *epoch = 0;
+    if (src) *src = "none";
+}
+
+static int fx_year_at(int64_t epoch, bool valid) {
     struct tm tm;
-    if ((int64_t)now >= FX_TIME_VALID_MIN && fx_tm_utc8(now, &tm)) {
+    if (valid && fx_tm_utc8((time_t)epoch, &tm)) {
         int y = tm.tm_year + 1900;
         if (tm.tm_mon == 0 && tm.tm_mday <= 2) return y;  /* Jan 1-2 */
         return y + 1;                                     /* Dec / upcoming */
     }
-    return 2027;   /* forced preview when RTC is invalid */
+    return 2027;   /* forced preview when no valid RTC/NVS time */
+}
+
+static bool fx_same_utc8_day(int64_t a, int64_t b) {
+    struct tm ma, mb;
+    if (!fx_tm_utc8((time_t)a, &ma) || !fx_tm_utc8((time_t)b, &mb)) return false;
+    return ma.tm_year == mb.tm_year && ma.tm_mon == mb.tm_mon &&
+           ma.tm_mday == mb.tm_mday;
+}
+
+bool splash_fx_rtc_valid(void) {
+    return (int64_t)time(NULL) >= FX_TIME_VALID_MIN;
+}
+
+const char *splash_fx_time_source(void) {
+    const char *src = "none";
+    fx_effective_now(NULL, &src);
+    return src;
+}
+
+void splash_fx_time_poll(void) {
+    int64_t now = (int64_t)time(NULL);
+    if (now < FX_TIME_VALID_MIN) return;
+    fx_saved_load();
+    bool need = !s_saved_ok;
+    if (!need) {
+        int64_t diff = now - s_saved_utc;
+        if (diff < 0) diff = -diff;
+        need = (diff >= FX_TIME_SAVE_INTERVAL) ||
+               !fx_same_utc8_day(now, s_saved_utc);
+    }
+    if (!need) return;
+    int64_t prev = s_saved_utc;
+    bool had_prev = s_saved_ok;
+    if (fx_nvs_write_saved(now)) {
+        ESP_LOGI(TAG, "utc saved epoch=%lld (prev=%lld delta=%llds date_change=%d)",
+                 (long long)now, (long long)(had_prev ? prev : 0),
+                 (long long)(had_prev && prev > 0
+                                 ? (now >= prev ? now - prev : prev - now) : 0),
+                 (had_prev && prev > 0 && !fx_same_utc8_day(now, prev)) ? 1 : 0);
+    }
+}
+
+void splash_fx_defer_arm(void) { s_deferred = true; }
+bool splash_fx_defer_pending(void) { return s_deferred; }
+void splash_fx_defer_clear(void) { s_deferred = false; }
+
+bool splash_fx_newyear_active(void) {
+    int64_t eff = 0;
+    fx_effective_now(&eff, NULL);
+    if (eff < FX_TIME_VALID_MIN) return false;
+    struct tm tm;
+    if (!fx_tm_utc8((time_t)eff, &tm)) return false;
+    return fx_tm_in_window(&tm);
+}
+
+int splash_fx_newyear_year(void) {
+    int64_t eff = 0;
+    fx_effective_now(&eff, NULL);
+    return fx_year_at(eff, eff >= FX_TIME_VALID_MIN);
 }
 
 void splash_fx_status(char *out, int cap) {
     if (!out || cap <= 0) return;
-    time_t now = time(NULL);
-    bool valid = (int64_t)now >= FX_TIME_VALID_MIN;
+    int64_t rtc = (int64_t)time(NULL);
+    bool rtc_ok = rtc >= FX_TIME_VALID_MIN;
+    int64_t saved = 0;
+    bool saved_present = fx_nvs_read_saved(&saved);
+    bool saved_ok = saved_present && saved >= FX_TIME_VALID_MIN;
+    int64_t eff = rtc_ok ? rtc : (saved_ok ? saved : 0);
+    const char *src = rtc_ok ? "rtc" : (saved_ok ? "nvs" : "none");
+    bool valid = eff >= FX_TIME_VALID_MIN;
+    char saved_s[24];
+    if (saved_present && saved > 0) snprintf(saved_s, sizeof saved_s, "%lld", (long long)saved);
+    else snprintf(saved_s, sizeof saved_s, "--");
     struct tm tm;
-    if (valid && fx_tm_utc8(now, &tm)) {
+    if (valid && fx_tm_utc8((time_t)eff, &tm)) {
         snprintf(out, (size_t)cap,
-                 "valid=1 local=%04d-%02d-%02d %02d:%02d UTC+8 active=%d year=%d window=12-31..01-02",
+                 "valid=1 local=%04d-%02d-%02d %02d:%02d UTC+8 active=%d year=%d window=12-31..01-02 saved=%s src=%s deferred=%d",
                  tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
                  tm.tm_hour, tm.tm_min, fx_tm_in_window(&tm) ? 1 : 0,
-                 splash_fx_newyear_year());
+                 fx_year_at(eff, true), saved_s, src, s_deferred ? 1 : 0);
     } else {
         snprintf(out, (size_t)cap,
-                 "valid=0 local=-- active=0 year=%d window=12-31..01-02",
-                 splash_fx_newyear_year());
+                 "valid=0 local=-- active=0 year=%d window=12-31..01-02 saved=%s src=none deferred=%d",
+                 fx_year_at(0, false), saved_s, s_deferred ? 1 : 0);
     }
 }
+
+#ifdef ROW_DEBUG
+void splash_fx_dbg_timefallback(char *out, int cap) {
+    if (!out || cap <= 0) return;
+    int64_t rtc = (int64_t)time(NULL);
+    bool rtc_ok = rtc >= FX_TIME_VALID_MIN;
+    int64_t saved = 0;
+    bool saved_present = fx_nvs_read_saved(&saved);
+    bool saved_ok = saved_present && saved >= FX_TIME_VALID_MIN;
+    int64_t eff = rtc_ok ? rtc : (saved_ok ? saved : 0);
+    const char *src = rtc_ok ? "rtc" : (saved_ok ? "nvs" : "none");
+    bool valid = eff >= FX_TIME_VALID_MIN;
+    bool active = false;
+    struct tm tm;
+    if (valid && fx_tm_utc8((time_t)eff, &tm)) active = fx_tm_in_window(&tm);
+    char saved_s[24], local_s[24];
+    if (saved_present && saved > 0) snprintf(saved_s, sizeof saved_s, "%lld", (long long)saved);
+    else snprintf(saved_s, sizeof saved_s, "--");
+    if (valid && fx_tm_utc8((time_t)eff, &tm)) {
+        snprintf(local_s, sizeof local_s, "%04d-%02d-%02d %02d:%02d",
+                 tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min);
+    } else snprintf(local_s, sizeof local_s, "--");
+    snprintf(out, (size_t)cap,
+             "rtc_valid=%d rtc=%lld saved=%s saved_ok=%d src=%s effective=%lld local=%s active=%d year=%d deferred=%d",
+             rtc_ok ? 1 : 0, (long long)rtc, saved_s, saved_ok ? 1 : 0, src,
+             (long long)eff, local_s, active ? 1 : 0,
+             fx_year_at(eff, valid), s_deferred ? 1 : 0);
+}
+
+void splash_fx_dbg_savetime(char *out, int cap) {
+    if (!out || cap <= 0) return;
+    int64_t now = (int64_t)time(NULL);
+    if (now < FX_TIME_VALID_MIN) {
+        snprintf(out, (size_t)cap, "ok=0 saved=-- rtc=%lld invalid", (long long)now);
+        return;
+    }
+    bool ok = fx_nvs_write_saved(now);
+    int64_t saved = 0;
+    bool present = fx_nvs_read_saved(&saved);
+    char saved_s[24];
+    if (present && saved > 0) snprintf(saved_s, sizeof saved_s, "%lld", (long long)saved);
+    else snprintf(saved_s, sizeof saved_s, "--");
+    snprintf(out, (size_t)cap, "ok=%d saved=%s epoch=%lld",
+             ok ? 1 : 0, saved_s, (long long)now);
+}
+
+void splash_fx_dbg_nvsclear(char *out, int cap) {
+    if (!out || cap <= 0) return;
+    nvs_handle_t h;
+    esp_err_t e = ESP_ERR_NOT_FOUND;
+    if (nvs_open(FX_NVS_NS, NVS_READWRITE, &h) == ESP_OK) {
+        e = nvs_erase_key(h, FX_NVS_KEY);
+        if (e == ESP_OK || e == ESP_ERR_NVS_NOT_FOUND) nvs_commit(h);
+        nvs_close(h);
+    }
+    s_saved_loaded = true;
+    s_saved_ok = false;
+    s_saved_utc = 0;
+    snprintf(out, (size_t)cap, "saved=-- erased=%d (ram cache cleared)",
+             (e == ESP_OK) ? 1 : 0);
+}
+#endif
 
 /* Direct logical->physical block write into the RGB565 framebuffer. Speeds
  * up the per-frame particle pass and keeps the 4/3 (480x320) mapping equal to
@@ -455,9 +645,10 @@ static void fx_render_inc(uint16_t *fb, int prev_ms, int ms, float ts) {
 }
 
 static void fx_local_str(char *out, size_t cap) {
-    time_t now = time(NULL);
+    int64_t eff = 0;
+    fx_effective_now(&eff, NULL);
     struct tm tm;
-    if ((int64_t)now >= FX_TIME_VALID_MIN && fx_tm_utc8(now, &tm)) {
+    if (eff >= FX_TIME_VALID_MIN && fx_tm_utc8((time_t)eff, &tm)) {
         snprintf(out, cap, "%04d-%02d-%02d %02d:%02d",
                  tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
                  tm.tm_hour, tm.tm_min);
@@ -506,9 +697,10 @@ void splash_fx_play(void) {
     int64_t dur_ms = (esp_timer_get_time() - t0) / 1000;
     char loc[32];
     fx_local_str(loc, sizeof loc);
-    ESP_LOGI(TAG, "active local=%s active=%d year=%d frames=%d dur=%lldms",
+    ESP_LOGI(TAG, "active local=%s active=%d year=%d frames=%d dur=%lldms src=%s",
              loc, splash_fx_newyear_active() ? 1 : 0,
-             splash_fx_newyear_year(), frames, (long long)dur_ms);
+             splash_fx_newyear_year(), frames, (long long)dur_ms,
+             splash_fx_time_source());
 }
 
 void splash_fx_preview(void) {

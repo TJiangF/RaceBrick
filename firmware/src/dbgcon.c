@@ -58,6 +58,7 @@ typedef int dbgcon_unused_t;
 #include "freertos/task.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/time.h>
 #include <time.h>
 #include <string.h>
 #include <math.h>
@@ -123,7 +124,7 @@ static void cmd_help(void) {
            "      trackfield | trackrefresh | trackupload [slot|status]\n"
            "      powersave [0|1] | wifi status | 4g status | sys | heapcheck\n"
            "      enc [auto|2|4] | enctest\n"
-           "      splashfx [preview|at <ms>|off]\n"
+           "      splashfx [preview|at <ms>|off|timefallback|savetime|nvsclear|settime <epoch|invalid>]\n"
            "      gps [status|baud <rate>|listen <ms>|scan|raw]\n"
            "      racestat | racetest25 | deltatest | leddiff [delta]\n"
            "      tracksat [slot|status|test]\n"
@@ -2566,7 +2567,7 @@ static void dispatch(char *cmd) {
     if (!strcmp(cmd, "splashfx")) {
         char *a = strtok(NULL, " \t");
         if (!a) {
-            char buf[160];
+            char buf[224];
             splash_fx_status(buf, sizeof buf);
             printf("SPLASHFX %s\n", buf);
         } else if (!strcmp(a, "preview")) {
@@ -2581,8 +2582,34 @@ static void dispatch(char *cmd) {
         } else if (!strcmp(a, "off")) {
             splash_fx_hold(false);
             printf("SPLASHFX off\n");
+        } else if (!strcmp(a, "timefallback")) {
+            char buf[224];
+            splash_fx_dbg_timefallback(buf, sizeof buf);
+            printf("SPLASHFX timefallback %s\n", buf);
+        } else if (!strcmp(a, "savetime")) {
+            char buf[128];
+            splash_fx_dbg_savetime(buf, sizeof buf);
+            printf("SPLASHFX savetime %s\n", buf);
+        } else if (!strcmp(a, "nvsclear")) {
+            char buf[96];
+            splash_fx_dbg_nvsclear(buf, sizeof buf);
+            printf("SPLASHFX nvsclear %s\n", buf);
+        } else if (!strcmp(a, "settime")) {
+            char *m = strtok(NULL, " \t");
+            if (!m) {
+                printf("usage: splashfx settime <epoch|invalid>\n");
+                return;
+            }
+            int64_t ep = !strcmp(m, "invalid") ? 1000000000LL : strtoll(m, NULL, 10);
+            if (ep < 0) ep = 0;
+            struct timeval tv;
+            tv.tv_sec = (time_t)ep;
+            tv.tv_usec = 0;
+            int rc = settimeofday(&tv, NULL);
+            printf("SPLASHFX settime epoch=%lld rc=%d (NVS unchanged; restore with timesync)\n",
+                   (long long)ep, rc);
         } else {
-            printf("usage: splashfx [preview|at <ms>|off]\n");
+            printf("usage: splashfx [preview|at <ms>|off|timefallback|savetime|nvsclear|settime <epoch|invalid>]\n");
         }
         return;
     }
