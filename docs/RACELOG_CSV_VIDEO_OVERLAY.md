@@ -72,11 +72,30 @@ unix time,,,s,deg,deg,m/s,m,,count,g,g
 
 ## 3. CSV 之外的会话元数据（必须一起给另一个 Agent）
 
-CSV 本身只有轨迹样本；以下信息在**服务器 session `payload` / 赛道 payload** 中，CSV 里没有：
+CSV 本身只有轨迹样本；以下信息在**服务器 session `payload` / 赛道 payload** 中，CSV 里没有。
 
-- 推荐一次性获取完整数据包：`GET /api/phone/v1/devices/{uid}/snapshot`（账号 Bearer token）
-  - 返回 `tracks`（含完整 `payload`）、`sessions`（含 `payload` **和** `csv`）、`logs`、`device`。
-- 或分开取：
+### 3.0 网页一键导出叠加包（推荐，已上线）
+
+账号网页 Race Log 详情头部点「**导出叠加数据**」，或直接调用：
+
+`GET /api/platform/devices/{uid}/sessions/{slot_or_uuid}/overlay`（账号 Bearer token，owner/admin，只读）
+
+- 返回 `racebrick-overlay-v1` JSON 附件（文件名 `racebrick-overlay-<uid>-<slot>-<赛道>.json`），一个文件即可交给另一个 Agent 做视频叠加；线上 Q session 实测约 1.5 MB（含原样 CSV 976 KB），`include_csv=0` 约 0.5 MB。
+- 内容：
+  - `session`：`session_uuid/local_slot/track_uuid/track_revision_id/track_version/track_name/start/end/duration_ms/samples/sample_size/laps/deleted_laps/lap_times/lap_ids/g_available/t0_anchor/t0_offset_ms/t0_epoch/sync_code/content_hash/payload`
+  - `track`：按 session 的 `track_revision_id` **优先取录制时的历史修订**（`revision_source:"session"`、`revision_matches` 标记是否等于当前赛道；没有历史行时回退当前赛道 `revision_source:"current"`，无赛道则 `null`）；字段 `local_id/track_uuid/name/version/revision_id/geo/length_m/width/start_width/start_f/start_offset/reverse/glat0/glon0/nscale/nox/noy/sections/points/line_lat/line_lon/line_hdg/start_line`
+  - `track.start_line`：`{x, y, dir_x, dir_y, lat, lon, hdg}`（归一化锚点坐标、方向向量、WGS84 起跑线中心/朝向弧度；公式同固件：`start_f` 中心线点 + `start_offset*nscale` 法向，`reverse` 加 π）
+  - `laps`：全部圈全分辨率点 `[x, y, kmh, elapsed, g_lat_g, g_long_g]` + `lap/time/samples/returned_points/distance_m/avg_kmh/max_kmh/has_g`；无 CSV 的 legacy session 自动回退 summary（`source:"summary"`）
+  - `best_lap`、`best_time`、`source`（`raw_csv`/`summary`）
+  - `csv`：原样 `Format,3` CSV 字符串（`?include_csv=0` 可省略）
+- 可选参数 `max_points=2..200000` 仅裁剪圈点（同 `/laps/{lap}/points` 规则，`samples` 与统计不变）。
+- 实测 Q session（`slot=22`）：`sync_code=CF7A11A6`、`t0_offset_ms=22005`、`t0_epoch=1798794194.005`、10 圈、第 1 圈 1430 点（首点 `[0.48518,0.69112,52.6,0.045,0.087,-0.255]`）、`track.revision_source="session"`（当前赛道已改与 session 修订不同）、`start_line={x:0.47683,y:0.67626,dir_x:0.93706,dir_y:-0.34917,lat:31.7871042,lon:119.8746144,hdg:-0.35668}`、CSV 长度 976281。
+
+其他可选获取方式：
+
+- 一次性完整设备包：`GET /api/phone/v1/devices/{uid}/snapshot`（账号 Bearer token）
+  - 返回 `tracks`（含完整 `payload`）、`sessions`（含 `payload` **和** `csv`）、`logs`、`device`。这是手机 App 同步用接口，网页没有按钮；一般直接用上面的 overlay 接口即可。
+- 分开取：
   - 完整 CSV 原样字节：`GET /api/platform/devices/{uid}/sessions/{slot_or_uuid}/csv`
   - 高分辨率圈点（已归一化坐标 + kmh + elapsed + G）：`GET /api/platform/devices/{uid}/sessions/{slot_or_uuid}/laps/{lap}/points`（`lap=all`）
 
@@ -168,10 +187,8 @@ def geo_norm(lat, lon, track):
 ### 4.1 最小输入包
 
 1. 视频文件（车载相机/GoPro 等，建议提供原片而非二次转码）
-2. 该场的 `snapshot` JSON（含 session `payload` + `csv` + track `payload`）或：
-   - CSV（`/csv` 接口原样字节）
-   - session payload（`snapshot` 的 `sessions[].payload`）
-   - track payload（`snapshot` 的 `tracks[].payload`，或 `/api/platform/devices/{uid}`）
+2. 该场的 **overlay JSON**（网页 Race Log 详情「导出叠加数据」或 `GET .../sessions/{slot_or_uuid}/overlay`，已含 session payload、历史 track、全部圈点、原样 CSV）
+   - 没有 overlay JSON 时，也可给：CSV（`/csv`）+ session payload（`snapshot` 的 `sessions[].payload`）+ track payload（`snapshot` 的 `tracks[].payload` 或 `/api/platform/devices/{uid}`）
 3. 本文件（格式/语义/坐标/对齐）
 4. 若视频拍不到设备屏幕：用户提供对齐点或确认可用音频同步（见 §4.2）
 
@@ -209,12 +226,12 @@ CSV 时间轴以 t0（第一次过起点线）为 0。视频是独立时间轴�
 
 | 项 | 现状 | 建议 |
 |---|---|---|
-| 格式文档 | 本文档（2027-01-02 新增） | 直接把本文件和 `snapshot` JSON + CSV 给另一个 Agent；不要只给 CSV |
-| 会话元数据 | CSV 无 `session_uuid/sync_code/lap_times/t0_offset_ms` | 用 `snapshot`（或 `/csv` + `snapshot` payload）；若希望 CSV 自包含，可后续在 CSV 加注释行或产出 `overlay-bundle.json`（尚未实现） |
+| 格式文档 | 本文档（2027-01-02 新增） | 直接把本文件和 overlay JSON + 视频给另一个 Agent；不要只给 CSV |
+| 会话元数据 | CSV 无 `session_uuid/sync_code/lap_times/t0_offset_ms` | overlay 导出已打包（`session` + `track` + `laps` + `csv`）；也可用 `snapshot` |
 | 视频对齐（设备入镜） | clap slate `sync_code` + t0/lap LED 闪 + 圈线棋盘格 + `SND_LAP` 蜂鸣 | 直接可用；建议视频保留原声/原画质 |
 | 视频对齐（设备不入镜） | 仅有 `SND_LAP` 蜂鸣（需音轨可闻）或手动对帧；无专用“开赛哔”/时间码 | 若要全自动：可考虑后续给固件/视频加开赛同步音/可见标记，或让用户提供 t0 视频帧；先在目标车载视频上实测蜂鸣是否可辨 |
 | CSV `timestamp` 列 | = `start + elapsed`，未加 `t0_offset_ms`，与真实 UTC 差约 `t0_offset_ms` | 用 `elapsed_time` 做对齐；需真实 epoch 用 `start + t0_offset_ms/1000 + elapsed_time`。如需可另加 `t0_epoch` 字段或修正导出（会影响已有 CSV 格式，建议先按文档使用） |
-| 赛道历史修订 | `track_revisions` 表已存历史，但无公开读取接口；`snapshot` 只给当前赛道 | 若赛道录制后被 web 编辑过，当前轨迹会与旧 session 错位；可加修订读取接口，或确认没改过赛道再生成 |
+| 赛道历史修订 | overlay 接口按 session `track_revision_id` 优先从 `track_revisions` 取录制时修订（`revision_source:"session"`），找不到才回退当前赛道 | 用 overlay 导出的 `track` 即可与录制时一致；`snapshot` 只给当前赛道，可能和旧 session 错位 |
 | 卫星底图 | 平台 API 不直接给赛道卫星图；设备本地才有 pal16 `track_img` | 可由赛道 bbox 调 Sat2Pixel `POST /api/v1/nav`（`mode:"satellite"`, `format:"pal16"`, 256×256）生成（算法同固件 `track_sat.c` / Android `TrackSatellite.kt`）；或纯色底图 + 轨迹线 |
 | 车辆/车手信息 | CSV/payload 不含 vehicle/driver | 如果图层要显示车型，需要额外提供或后续在 payload 增加字段 |
 | 会话标题 | `Session title` = 赛道名 | 若要多车/多 session 区分，用 `sync_code`/`session_uuid`/日期 |
