@@ -87,6 +87,8 @@ static bool  s_color_edit;
 static int   s_color_old_black = 50, s_color_old_near = 40;
 static void fit_text_width(char *out, int cap, const char *src, int max_w, int scale);
 static const char *cloud_track_ui_label(const track_t *t, uint16_t *col);
+static bool hist_track_matches(const histrec_t *r, const track_t *t);
+static track_t *find_track_for_log(const histrec_t *r);
 static bool  s_sound_edit;
 static int   s_sound_old;
 static bool    s_race_save_ui_active;
@@ -3100,7 +3102,7 @@ static void render_track_detail(void) {
     for (int v = 0; v < VEH_COUNT; v++) { best[v][0] = -1; best[v][1] = -1; }
     for (int i = 0; i < g.nlog; i++) {
         histrec_t *r = &g.log[i];
-        if (strcmp(r->trackName, t->name) != 0) continue;
+        if (!hist_track_matches(r, t)) continue;
         int v = vehicle_of(r->vehicle);
         if (v < 0 || v >= VEH_COUNT) continue;
         /* Direction belongs to the historical log itself: legacy/CW logs have
@@ -3311,6 +3313,77 @@ static track_t *find_track_by_name(const char *name) {
     return NULL;
 }
 
+/* Match a history record to a track: non-zero UUIDs are authoritative
+ * (renames keep their logs); legacy/zero-UUID records fall back to the name. */
+static bool hist_track_matches(const histrec_t *r, const track_t *t) {
+    if (!r || !t) return false;
+    if (!rb_uuid_is_zero(&r->track_id) && !rb_uuid_is_zero(&t->id))
+        return rb_uuid_equal(&r->track_id, &t->id);
+    return strcmp(r->trackName, t->name) == 0;
+}
+
+/* Resolve the current track for a history record (map/sections/background). */
+static track_t *find_track_for_log(const histrec_t *r) {
+    if (!r) return NULL;
+    if (!rb_uuid_is_zero(&r->track_id)) {
+        for (int i = 0; i < g.ntracks; i++)
+            if (!rb_uuid_is_zero(&g.tracks[i].id) &&
+                rb_uuid_equal(&g.tracks[i].id, &r->track_id))
+                return &g.tracks[i];
+    }
+    return find_track_by_name(r->trackName);
+}
+
+#ifdef ROW_DEBUG
+void screens_dbg_histmatch(void) {
+    int ok = 1, cases = 0;
+    histrec_t r;
+    memset(&r, 0, sizeof r);
+    track_t *t = (track_t *)heap_caps_calloc(1, sizeof(track_t),
+                                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!t) { printf("HISTMATCH oom\n"); return; }
+    uint8_t ua[16] = {0xa1,0xb2,0xc3,0xd4,1,2,3,4,5,6,7,8,9,10,11,12};
+    uint8_t ub[16] = {0xa1,0xb2,0xc3,0xd4,1,2,3,4,5,6,7,8,9,10,11,13};
+    /* 1. same UUID, different names -> match */
+    memcpy(r.track_id.b, ua, 16);
+    memcpy(t->id.b, ua, 16);
+    snprintf(r.trackName, sizeof r.trackName, "%s", "OLD");
+    snprintf(t->name, sizeof t->name, "%s", "NEW");
+    if (!hist_track_matches(&r, t)) { ok = 0; printf("HISTMATCH fail same-uuid-diff-name\n"); }
+    cases++;
+    /* 2. zero UUID, same name -> match */
+    memset(&r.track_id, 0, sizeof r.track_id);
+    memset(&t->id, 0, sizeof t->id);
+    snprintf(r.trackName, sizeof r.trackName, "%s", "LEGACY");
+    snprintf(t->name, sizeof t->name, "%s", "LEGACY");
+    if (!hist_track_matches(&r, t)) { ok = 0; printf("HISTMATCH fail zero-uuid-same-name\n"); }
+    cases++;
+    /* 3. zero UUID, different name -> no match */
+    snprintf(t->name, sizeof t->name, "%s", "OTHER");
+    if (hist_track_matches(&r, t)) { ok = 0; printf("HISTMATCH fail zero-uuid-diff-name\n"); }
+    cases++;
+    /* 4. different UUID, same name -> no match (no cross-record leak) */
+    memcpy(r.track_id.b, ua, 16);
+    memcpy(t->id.b, ub, 16);
+    snprintf(r.trackName, sizeof r.trackName, "%s", "SAME");
+    snprintf(t->name, sizeof t->name, "%s", "SAME");
+    if (hist_track_matches(&r, t)) { ok = 0; printf("HISTMATCH fail diff-uuid-same-name\n"); }
+    cases++;
+    /* 5. different UUID, different name -> no match */
+    snprintf(t->name, sizeof t->name, "%s", "OTHER");
+    if (hist_track_matches(&r, t)) { ok = 0; printf("HISTMATCH fail diff-uuid-diff-name\n"); }
+    cases++;
+    /* 6. record UUID vs legacy track with zero UUID -> name fallback */
+    snprintf(t->name, sizeof t->name, "%s", "SAME");
+    memset(&t->id, 0, sizeof t->id);
+    if (!hist_track_matches(&r, t)) { ok = 0; printf("HISTMATCH fail fallback-name\n"); }
+    cases++;
+    free(t);
+    printf("HISTMATCH ok=%d cases=%d same_uuid_rename=1 zero_uuid_name=1 diff_uuid_same_name=0\n",
+           ok, cases);
+}
+#endif
+
 /* ================= HISTORY ================= */
 static void fit_text_width(char *out, int cap, const char *src, int max_w, int scale) {
     if (!out || cap <= 0) return;
@@ -3427,7 +3500,7 @@ static void render_history(void) {
     static int s_hist_sel_trace_n;
     int sel_nt = 0;
     if (rec) {
-        s_map.track = find_track_by_name(rec->trackName);
+        s_map.track = find_track_for_log(rec);
         if (rec != s_hist_sel_trace_ptr || rec_idx != s_hist_sel_trace_rec) {
             s_hist_sel_trace_ptr = rec;
             s_hist_sel_trace_rec = rec_idx;
@@ -3705,7 +3778,7 @@ static void render_history_detail(void) {
     const int rx = mapw + 10, rw = CW - rx - 8;
     map_init(&s_map, 0, 0, mapw, CH);
     if (r) {
-        s_map.track = find_track_by_name(r->trackName);
+        s_map.track = find_track_for_log(r);
         if (s_hist_prev_raw && s_hist_best_n >= 2) {
             if (s_hist_sel_n >= 2 && s_hist_sel_lap != s_hist_best_lap) {
                 int n = 0;

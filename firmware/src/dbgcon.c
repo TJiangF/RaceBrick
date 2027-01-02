@@ -99,7 +99,7 @@ static void cmd_help(void) {
       "      wifi [status] | wifi [set] <ssid> <pass> | wifi off | wifi forget <ssid> | lcdbench [n]\n"
            "      bl [0..100] | lcdgamma [default|<28 hex>] | lcdreg <cmdhex> [params...]\n"
       "      reboot\n"
-           "      laplog | savelog | logdump | logdel <idx>\n"
+           "      laplog | savelog | logdump [n] | logdel <idx>\n"
            "      sdretry | sdprobe | nandprobe | sdtest | beep [hz] [ms] | song | voice [gain] | amp | mute <0|1>\n"
            "      mic [samples] | rfsw [0|1] | ml307 [at_cmd]\n"
       "      4g status | 4g test | 4g nettest [nav] | 4g navtest | 4g nav4g <0|1>\n"
@@ -115,6 +115,7 @@ static void cmd_help(void) {
            "      racebigtest <laps> <samples_per_lap> [delete] | racebigtest del <slot>\n"
            "      racebigsave <laps> <samples_per_lap>\n"
            "      histdetail <log_idx> [lap] | histanalysis <log_idx> [lap]\n"
+           "      histmatch | trackrename <slot> <new name> | trackrename restore\n"
            "      time | timesync | cloud time\n"
            "      tracklen [all|slot] | tracklentest\n"
            "      trackdetail <slot> [0|1] | tdir <0|1> | trackdetail restore\n"
@@ -827,6 +828,14 @@ static void cmd_tracklentest(void) {
 static track_t *dbg_find_track_slot(int slot) {
     for (int i = 0; i < g.ntracks; i++)
         if (g.tracks[i].store_slot == slot) return &g.tracks[i];
+    return NULL;
+}
+
+static track_t *dbg_find_track_id(const rb_uuid_t *id) {
+    if (!id || rb_uuid_is_zero(id)) return NULL;
+    for (int i = 0; i < g.ntracks; i++)
+        if (!rb_uuid_is_zero(&g.tracks[i].id) && rb_uuid_equal(&g.tracks[i].id, id))
+            return &g.tracks[i];
     return NULL;
 }
 
@@ -2149,6 +2158,64 @@ static void dispatch(char *cmd) {
         screens_dbg_hinttest();
         return;
     }
+    if (!strcmp(cmd, "histmatch")) {
+        screens_dbg_histmatch();
+        return;
+    }
+    if (!strcmp(cmd, "trackrename")) {
+        static struct { int slot; rb_uuid_t id; char orig[48]; } s_rn[8];
+        static int s_rn_n;
+        char *a = strtok(NULL, " \t");
+        if (!a) {
+            printf("usage: trackrename <slot> <new name> | trackrename restore\n");
+            return;
+        }
+        if (!strcmp(a, "restore")) {
+            int restored = 0;
+            for (int i = 0; i < s_rn_n; i++) {
+                track_t *t = dbg_find_track_slot(s_rn[i].slot);
+                if (!t && !rb_uuid_is_zero(&s_rn[i].id))
+                    t = dbg_find_track_id(&s_rn[i].id);
+                if (!t) continue;
+                snprintf(t->name, sizeof(t->name), "%s", s_rn[i].orig);
+                if (g.engine.track &&
+                    (g.engine.track == t ||
+                     (!rb_uuid_is_zero(&s_rn[i].id) &&
+                      rb_uuid_equal(&g.engine.track->id, &s_rn[i].id))))
+                    snprintf(g.engine.track->name, sizeof(g.engine.track->name),
+                             "%s", s_rn[i].orig);
+                printf("TRACKRENAME restore slot=%d '%s'\n", s_rn[i].slot, s_rn[i].orig);
+                restored++;
+            }
+            s_rn_n = 0;
+            printf("TRACKRENAME restored=%d (RAM only)\n", restored);
+            return;
+        }
+        int slot = atoi(a);
+        const char *nm = raw_after_words(s_raw_line, 2);
+        if (!nm || !*nm) {
+            printf("usage: trackrename <slot> <new name> | trackrename restore\n");
+            return;
+        }
+        track_t *t = dbg_find_track_slot(slot);
+        if (!t) { printf("TRACKRENAME slot=%d not found\n", slot); return; }
+        int idx = -1;
+        for (int i = 0; i < s_rn_n; i++) if (s_rn[i].slot == slot) { idx = i; break; }
+        if (idx < 0 && s_rn_n < (int)(sizeof(s_rn) / sizeof(s_rn[0]))) {
+            idx = s_rn_n++;
+            s_rn[idx].slot = slot;
+            s_rn[idx].id = t->id;
+            snprintf(s_rn[idx].orig, sizeof(s_rn[idx].orig), "%s", t->name);
+        }
+        char old[48];
+        snprintf(old, sizeof old, "%s", t->name);
+        snprintf(t->name, sizeof(t->name), "%s", nm);
+        if (g.engine.track && (g.engine.track == t ||
+            (!rb_uuid_is_zero(&t->id) && rb_uuid_equal(&g.engine.track->id, &t->id))))
+            snprintf(g.engine.track->name, sizeof(g.engine.track->name), "%s", nm);
+        printf("TRACKRENAME slot=%d '%s' -> '%s' (RAM only)\n", slot, old, t->name);
+        return;
+    }
     if (!strcmp(cmd, "trackfield")) {
         char b[192];
         screens_dbg_track_start_fields(b, sizeof b);
@@ -3054,11 +3121,22 @@ static void dispatch(char *cmd) {
         return;
     }
     if (!strcmp(cmd, "logdump")) {
+        char *a = strtok(NULL, " \t");
+        int lim = a ? atoi(a) : 8;
+        if (lim <= 0 || lim > 64) lim = 8;
         printf("LOGDUMP store=%d ram=%d\n", log_store_count(), g.nlog);
-        for (int i = 0; i < g.nlog && i < 8; i++)
-            printf("  [%d] '%s' laps=%d best=L%d %.3f dur=%.1f\n", i,
-                   g.log[i].trackName, g.log[i].lapCount, g.log[i].bestIndex,
-                   (double)g.log[i].bestTime, (double)g.log[i].duration);
+        for (int i = 0; i < g.nlog && i < lim; i++) {
+            char tid[10] = "--------";
+            if (!rb_uuid_is_zero(&g.log[i].track_id))
+                snprintf(tid, sizeof tid, "%02X%02X%02X%02X",
+                         g.log[i].track_id.b[0], g.log[i].track_id.b[1],
+                         g.log[i].track_id.b[2], g.log[i].track_id.b[3]);
+            printf("  [%d] '%s' tid=%s laps=%d best=L%d %.3f dur=%.1f raw=%d legacy=%d\n",
+                   i, g.log[i].trackName, tid, g.log[i].lapCount,
+                   g.log[i].bestIndex, (double)g.log[i].bestTime,
+                   (double)g.log[i].duration, g.log[i].raw_slot,
+                   g.log[i].legacy ? 1 : 0);
+        }
         return;
     }
     if (!strcmp(cmd, "logdel")) {

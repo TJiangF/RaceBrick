@@ -348,7 +348,17 @@ void log_store_free_all(histrec_t *arr, int n) {
  * so the 1008-slot directory never lands on the main task stack. */
 static bool load_track_for_hdr(const race_hdr_t *h, track_t *tr) {
     if (!h || !tr) return false;
-    if (h->track_slot < TSTORE_EXT_SLOTS && tstore_load(h->track_slot, tr)) return true;
+    bool has_id = !rb_uuid_is_zero(&h->track_id);
+    /* Direct slot load is only trusted when it identifies the same track:
+     * non-zero header UUID must match the stored track UUID; legacy zero UUID
+     * headers fall back to the recorded name. */
+    if (h->track_slot < TSTORE_EXT_SLOTS && tstore_load(h->track_slot, tr)) {
+        if (has_id) {
+            if (rb_uuid_equal(&tr->id, &h->track_id)) return true;
+        } else if (strcmp(tr->name, h->track_name) == 0) {
+            return true;
+        }
+    }
     int nheads = tstore_count();
     if (nheads <= 0) return false;
     int *slots = (int *)heap_caps_malloc(sizeof(int) * (size_t)nheads,
@@ -357,7 +367,10 @@ static bool load_track_for_hdr(const race_hdr_t *h, track_t *tr) {
     int ns = tstore_head_slots(slots, nheads);
     bool have = false;
     for (int k = 0; k < ns; k++) {
-        if (tstore_load(slots[k], tr) && strcmp(tr->name, h->track_name) == 0) {
+        if (!tstore_load(slots[k], tr)) continue;
+        if (has_id) {
+            if (rb_uuid_equal(&tr->id, &h->track_id)) { have = true; break; }
+        } else if (strcmp(tr->name, h->track_name) == 0) {
             have = true; break;
         }
     }
@@ -384,6 +397,7 @@ static bool fill_from_raw(int slot, const race_hdr_t *h, histrec_t *r) {
     r->legacy = false;
     r->legacy_index = -1;
     r->session_id = h->session_id;
+    r->track_id = h->track_id;
     r->vehicle = (int)h->vehicle | (h->reverse ? VEH_REVERSE_FLAG : 0);
     if (r->lapCount > 0) {
         r->lapTime = (float *)heap_caps_malloc(sizeof(float) * (size_t)r->lapCount,

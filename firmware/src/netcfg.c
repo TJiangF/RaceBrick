@@ -1001,9 +1001,14 @@ static esp_err_t h_api_track(httpd_req_t *req) {
             if (ok && has_name && strcmp(old_name, t->name) != 0) {
                 log_store_rename(old_name, t->name);
                 if (g.log) {
-                    for (int j = 0; j < g.nlog; j++)
-                        if (strcmp(g.log[j].trackName, old_name) == 0)
+                    for (int j = 0; j < g.nlog; j++) {
+                        bool match = (!rb_uuid_is_zero(&g.log[j].track_id) &&
+                                      !rb_uuid_is_zero(&t->id))
+                                         ? rb_uuid_equal(&g.log[j].track_id, &t->id)
+                                         : strcmp(g.log[j].trackName, old_name) == 0;
+                        if (match)
                             snprintf(g.log[j].trackName, sizeof(g.log[j].trackName), "%s", t->name);
+                    }
                 }
             }
             if (ok) {

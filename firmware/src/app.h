@@ -43,6 +43,7 @@ typedef struct {
     bool  legacy;               /* summary-only legacy log (no raw samples) */
     int   legacy_index;         /* original legacy local_index, -1 for raw */
     rb_uuid_t session_id;       /* raw session UUID (zero for legacy logs) */
+    rb_uuid_t track_id;         /* raw header track UUID (zero for legacy logs) */
 } histrec_t;
 
 typedef struct {
@@ -375,6 +376,7 @@ void screens_dbg_history(int log_idx, int lap_no, int analysis);
 void screens_dbg_lapflash(int color, int elapsed_ms, int on);
 void screens_dbg_hinttest(void);
 void screens_dbg_track_start_fields(char *out, int cap);
+void screens_dbg_histmatch(void);
 #endif
 void screens_tracks_changed(void);   /* invalidate map/history caches after cloud track update */
 void screens_track_img_changed(void); /* invalidate map/history caches after satellite image save */
