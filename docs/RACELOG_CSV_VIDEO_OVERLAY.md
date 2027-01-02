@@ -88,8 +88,15 @@ CSV 本身只有轨迹样本；以下信息在**服务器 session `payload` / �
   - `laps`：全部圈全分辨率点 `[x, y, kmh, elapsed, g_lat_g, g_long_g]` + `lap/time/samples/returned_points/distance_m/avg_kmh/max_kmh/has_g`；无 CSV 的 legacy session 自动回退 summary（`source:"summary"`）
   - `best_lap`、`best_time`、`source`（`raw_csv`/`summary`）
   - `csv`：原样 `Format,3` CSV 字符串（`?include_csv=0` 可省略）
+- **按圈导出（单圈 hotlap 视频）**：加 `laps=3`（或 `lap=3`，也支持 `laps=1,3`；不传默认 whole session 全部圈）：
+  - `laps` 数组只含选中圈；每圈新增 `lap_start_elapsed`（该圈在整场 t0 时间轴上的开始秒数，lap1=0.0）、`lap_end_elapsed`（结束秒数）、`is_best`（是否整场最佳）；顶层 `selection:{laps:[..],mode:"single"|"multiple"|"all"}`、`csv_scope`。
+  - `csv`（include_csv=1）自动过滤为仅选中圈的数据行（保留原 7 行表头/元信息原样），`csv_scope:"selected_laps"`；文件名带圈号后缀 `...-L3.json` / `...-L1-3.json`。
+  - 不存在圈 → `404 lap not found`；非法参数 → `400 invalid lap`。
+  - 单圈视频对齐：视频时间 0 对应本圈起点 → `t_race_t0 = video_t + lap_start_elapsed`，再查 `laps[0].points`（其中 `elapsed` 仍是 t0 相对时间）。该圈结束时刻 `lap_end_elapsed`。
 - 可选参数 `max_points=2..200000` 仅裁剪圈点（同 `/laps/{lap}/points` 规则，`samples` 与统计不变）。
 - 实测 Q session（`slot=22`）：`sync_code=CF7A11A6`、`t0_offset_ms=22005`、`t0_epoch=1798794194.005`、10 圈、第 1 圈 1430 点（首点 `[0.48518,0.69112,52.6,0.045,0.087,-0.255]`）、`track.revision_source="session"`（当前赛道已改与 session 修订不同）、`start_line={x:0.47683,y:0.67626,dir_x:0.93706,dir_y:-0.34917,lat:31.7871042,lon:119.8746144,hdg:-0.35668}`、CSV 长度 976281。
+- 实测单圈 `?laps=3`：`racebrick-overlay-esp32s3-774ED0-22-Q-L3.json` 162,141 字节；`selection={laps:[3],mode:"single"}`；`laps[0]` 1209 点、`lap_start_elapsed=135.182`、`lap_end_elapsed=199.195`、`time=64.013`、`is_best=false`；过滤 CSV 1216 行（7 行表头 + 1209 行 lap 3 原样行），`csv_scope:"selected_laps"`；`include_csv=0` 时 63,617 字节且无 `csv`。
+- 网页：Race Log 详情弹窗里，除了「导出叠加数据」（整场），当前选中圈下方还有「**导出本圈 Lx 叠加数据**」按钮，随选中圈切换，点击下载单圈包。
 
 其他可选获取方式：
 
