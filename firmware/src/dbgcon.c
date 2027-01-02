@@ -125,7 +125,8 @@ static void cmd_help(void) {
            "      gps [status|baud <rate>|listen <ms>|scan|raw]\n"
            "      racestat | racetest25 | deltatest | leddiff [delta]\n"
            "      tracksat [slot|status|test]\n"
-           "      laptest | lapflash <0|1|2> [ms] | lapflash off\n");
+           "      laptest | lapflash <0|1|2> [ms] | lapflash off\n"
+           "      hinttest\n");
 }
 
 static void cmd_row(void) {
@@ -2141,6 +2142,10 @@ static void dispatch(char *cmd) {
                "bar=%s seg=%.2fs max=%d g_leds=(R%d G%d Y%d)\n",
                (double)delta, best ? 1 : 0, n, red, green, yellow, off, on_idx,
                bar, (double)LED_SEG_PER_LED, MAX_LED, gred, ggreen, gyellow);
+        return;
+    }
+    if (!strcmp(cmd, "hinttest")) {
+        screens_dbg_hinttest();
         return;
     }
     if (!strcmp(cmd, "laptest")) {

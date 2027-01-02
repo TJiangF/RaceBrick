@@ -373,6 +373,7 @@ void screens_dbg_upload_prompt(void);
 void screens_dbg_slate(int mode, const char *code);
 void screens_dbg_history(int log_idx, int lap_no, int analysis);
 void screens_dbg_lapflash(int color, int elapsed_ms, int on);
+void screens_dbg_hinttest(void);
 #endif
 void screens_tracks_changed(void);   /* invalidate map/history caches after cloud track update */
 

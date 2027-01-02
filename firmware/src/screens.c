@@ -150,6 +150,164 @@ static void title_c(const char *s, int y) {
 static void hint_c(const char *s, int y) { gfx_text_center(CW / 2, y, s, PAL.dim, 1); }
 static void hint_l(const char *s, int x, int y) { gfx_text(x, y, s, PAL.dim, 1); }
 
+/* ---------- Track List / Track Detail gesture hints ----------
+ * Candidates are ordered from most explicit to most compact; the first one
+ * that fits the available logical width is drawn (all are exact i18n keys,
+ * so Chinese mode uses the mapped zh strings and measures those widths). */
+static const char *const TRACK_DETAIL_HINTS[] = {
+    "PUSH STARTLINE  2xPUSH SATELLITE  HOLD SYNC  BACK",
+    "PUSH STARTLINE 2xPUSH SATELLITE HOLD SYNC BACK",
+    "PUSH STARTLINE  2xPUSH SAT  HOLD SYNC  BACK",
+    "PUSH STARTLINE 2xPUSH SAT HOLD SYNC BACK",
+};
+static const char *const TRACK_LIST_HINTS[] = {
+    "ROTATE SELECT PUSH OPEN 2xPUSH SAT HOLD SYNC",
+    "ROTATE PUSH OPEN 2xPUSH SAT HOLD SYNC",
+    "ROTATE PUSH 2xPUSH SAT HOLD SYNC",
+};
+static const char *const TRACK_EDIT_HINTS[] = {
+    "ROTATE SELECT  PUSH EDIT  HOLD SYNC",
+    "ROTATE SELECT PUSH EDIT HOLD SYNC",
+    "ROTATE PUSH EDIT HOLD SYNC",
+};
+static const char *const TRACK_BLINK_HINTS[] = {
+    "PUSH STARTLINE",
+};
+#define N_HINTS(a) ((int)(sizeof(a) / sizeof((a)[0])))
+
+static const char *hint_pick_fit(const char *const *c, int n, int max_w, int scale) {
+    for (int i = 0; i < n; i++)
+        if (gfx_text_w(c[i], scale) <= max_w) return c[i];
+    return NULL;
+}
+
+static const char *hint_select(const char *const *c, int n, int max_w, int scale) {
+    const char *pick = hint_pick_fit(c, n, max_w, scale);
+    if (pick) return pick;
+    /* Last resort for pixel-UI on narrow layouts: F1 metrics are narrower. */
+    if (!gfx_font_is_f1()) {
+        gfx_set_font(1);
+        pick = hint_pick_fit(c, n, max_w, scale);
+        if (pick) return pick;
+    }
+    return c[n - 1];
+}
+
+static void hint_draw_fit_left(int x, int y, const char *const *c, int n,
+                               int max_w, int scale) {
+    int old_f1 = gfx_font_is_f1();
+    const char *pick = hint_select(c, n, max_w, scale);
+    gfx_text(x, y, pick, PAL.dim, scale);
+    if (gfx_font_is_f1() != old_f1) gfx_set_font(old_f1);
+}
+
+static void hint_draw_fit_center(int cx, int y, const char *const *c, int n,
+                                 int max_w, int scale) {
+    int old_f1 = gfx_font_is_f1();
+    const char *pick = hint_select(c, n, max_w, scale);
+    gfx_text_center(cx, y, pick, PAL.dim, scale);
+    if (gfx_font_is_f1() != old_f1) gfx_set_font(old_f1);
+}
+
+#ifdef ROW_DEBUG
+void screens_dbg_hinttest(void) {
+    int old_f1 = gfx_font_is_f1();
+    int old_lang = i18n_lang();
+    int ok = 1, missing_zh = 0;
+    int f1_ok = 1, px_ok = 1;
+    struct group {
+        const char *name;
+        const char *const *cands;
+        int n;
+        int scale;
+        int bud360;
+        int bud320;
+    };
+    const struct group groups[] = {
+        { "detail", TRACK_DETAIL_HINTS, N_HINTS(TRACK_DETAIL_HINTS), 0, 360 - 8, 320 - 8 },
+        { "list",   TRACK_LIST_HINTS,   N_HINTS(TRACK_LIST_HINTS),   0, 360 - 12, 320 - 12 },
+        { "edit",   TRACK_EDIT_HINTS,   N_HINTS(TRACK_EDIT_HINTS),   0, 360 - 12, 320 - 12 },
+        { "blink",  TRACK_BLINK_HINTS,  N_HINTS(TRACK_BLINK_HINTS),  1, 360 / 2 - 18, 320 / 2 - 18 },
+    };
+    const int ng = (int)(sizeof(groups) / sizeof(groups[0]));
+
+    /* Every candidate key must have a zh mapping (no English fallback in zh). */
+    i18n_set_lang(1);
+    for (int gi = 0; gi < ng; gi++)
+        for (int i = 0; i < groups[gi].n; i++)
+            if (strcmp(i18n_tr(groups[gi].cands[i]), groups[gi].cands[i]) == 0)
+                missing_zh++;
+
+    /* Fit check for both UI styles (F1 + pixel), EN + ZH, 360 + 320. */
+    for (int fi = 0; fi < 2; fi++) {
+        int f = fi == 0 ? 1 : 0;
+        gfx_set_font(f);
+        int f_ok = 1;
+        for (int lang = 0; lang < 2; lang++) {
+            i18n_set_lang(lang);
+            for (int gi = 0; gi < ng; gi++) {
+                const struct group *g = &groups[gi];
+                const char *p360 = hint_pick_fit(g->cands, g->n, g->bud360, g->scale);
+                int w360 = p360 ? gfx_text_w(p360, g->scale) : 9999;
+                bool fit360 = p360 && w360 <= g->bud360;
+                if (!fit360 && !f) {
+                    /* hint_select falls back to F1 metrics on pixel UI. */
+                    gfx_set_font(1);
+                    const char *pf = hint_pick_fit(g->cands, g->n, g->bud360, g->scale);
+                    fit360 = pf && gfx_text_w(pf, g->scale) <= g->bud360;
+                    gfx_set_font(0);
+                }
+                int p320_fit = 0;
+                for (int i = 0; i < g->n; i++) {
+                    if (gfx_text_w_raw(g->cands[i], g->scale) <= g->bud320) {
+                        p320_fit = 1;
+                        break;
+                    }
+                }
+                if (!fit360 || !p320_fit) {
+                    f_ok = 0;
+                    printf("HINTTEST fail %s %s font=%s 360=%d/%d 320fit=%d\n",
+                           g->name, lang ? "zh" : "en", f ? "f1" : "px",
+                           w360, g->bud360, p320_fit);
+                }
+            }
+        }
+        if (f) f1_ok = f_ok; else px_ok = f_ok;
+        if (!f_ok) ok = 0;
+    }
+    gfx_set_font(old_f1);
+
+    /* Detailed widths for the active UI font in both languages. */
+    printf("HINTTEST font=%s ok=%d\n", old_f1 ? "f1" : "px", ok ? 1 : 0);
+    for (int gi = 0; gi < ng; gi++) {
+        const struct group *g = &groups[gi];
+        int w360[2] = {0, 0}, w320[2] = {0, 0};
+        for (int lang = 0; lang < 2; lang++) {
+            i18n_set_lang(lang);
+            const char *p = hint_pick_fit(g->cands, g->n, g->bud360, g->scale);
+            if (!p) p = g->cands[g->n - 1];
+            w360[lang] = gfx_text_w(p, g->scale);
+            const char *p320 = NULL;
+            for (int i = 0; i < g->n; i++) {
+                if (gfx_text_w_raw(g->cands[i], g->scale) <= g->bud320) {
+                    p320 = g->cands[i];
+                    break;
+                }
+            }
+            if (!p320) p320 = g->cands[g->n - 1];
+            w320[lang] = gfx_text_w_raw(p320, g->scale);
+        }
+        printf("  %-6s en@360=%d/%d zh@360=%d/%d | en@320=%d/%d zh@320=%d/%d\n",
+               g->name, w360[0], g->bud360, w360[1], g->bud360,
+               w320[0], g->bud320, w320[1], g->bud320);
+    }
+    printf("HINTTEST %s f1_ok=%d px_ok=%d missing_zh=%d\n",
+           (ok && !missing_zh) ? "ok=1" : "ok=0", f1_ok, px_ok, missing_zh);
+    i18n_set_lang(old_lang);
+    gfx_set_font(old_f1);
+}
+#endif
+
 static void panel_box(int x, int y, int w, int h, bool sel, bool cur) {
     uint16_t border = sel ? PAL.cyan : (cur ? PAL.white : PAL.line);
     uint16_t fill = sel ? PAL.seltint : PAL.panel;
@@ -1122,7 +1280,7 @@ static void render_track_grid(const char *title, int sel, bool edit_mode,
     int start, end;
     windowed(g.ntracks, sel, K, &start, &end);
     const int top = 22;
-    const int bottom = CH - 18;
+    const int bottom = CH - 32;   /* leave room for hint row + page/scroll row */
     const int gap = 4;
     const int stride = (bottom - top) / K;
     const int ph = stride - gap;
@@ -1137,30 +1295,35 @@ static void render_track_grid(const char *title, int sel, bool edit_mode,
         int ix = 10, iy = y + (ph - ih) / 2;
         map_draw_thumb(ix, iy, iw, ih, t, on ? PAL.yellow : PAL.curtrace);
         int tx = ix + iw + 10;
-        int ty = y + 16;
+        int ty = y + 9;
         gfx_text(tx, ty, t->name, on ? PAL.white : PAL.text, 2);
         char line[48];
         snprintf(line, sizeof line, "%s %.0fm", t->geo ? "GPS" : "LOCAL",
                  (double)t->lengthM);
-        gfx_text(tx, ty + 24, line, on ? PAL.text : PAL.dim, 2);
-        gfx_text(tx, ty + 46, t->reverse ? "CCW" : "CW",
+        gfx_text(tx, ty + 22, line, on ? PAL.text : PAL.dim, 2);
+        gfx_text(tx, ty + 42, t->reverse ? "CCW" : "CW",
                  on ? PAL.text : PAL.dim, 2);
         {
             uint16_t sc = PAL.dim;
             const char *sl = cloud_track_ui_label(t, &sc);
             char fb[32];
             fit_text_width(fb, sizeof fb, sl, CW - 12 - tx, 0);
-            gfx_text(tx, ty + 64, fb, sc, 0);
+            gfx_text(tx, ty + 60, fb, sc, 0);
         }
         if (on) gfx_text_right(CW - 14, y + (ph - 11) / 2, ">", PAL.cyan, 1);
     }
-    /* Compact bottom strip: dim hints on the left, page + scroll marks right.
-     * Keep the right side clear of the fixed bench FPS counter at the very
-     * bottom-right corner (debug builds; 44 px on 480, same logical ratio). */
+    /* Gesture hint row above the page/scroll row: clear of the right-side
+     * page count/scroll marks and the bench FPS reserve below. */
+    if (edit_mode)
+        hint_draw_fit_left(6, HINT_Y, TRACK_EDIT_HINTS,
+                           N_HINTS(TRACK_EDIT_HINTS), CW - 12, 0);
+    else
+        hint_draw_fit_left(6, HINT_Y, TRACK_LIST_HINTS,
+                           N_HINTS(TRACK_LIST_HINTS), CW - 12, 0);
+
+    /* Bottom row: page + scroll marks on the right, clear of the fixed bench
+     * FPS counter at the bottom-right corner (44 px on 480, same ratio). */
     const int by = CH - 15;
-    gfx_text(6, by, edit_mode ? "ROTATE PUSH EDIT HOLD SYNC"
-                              : "ROT PUSH 2xSAT HOLD SYNC",
-             PAL.dim, 0);
     char page[16];
     snprintf(page, sizeof page, "%d/%d", sel + 1, g.ntracks);
     int pw = gfx_text_w(page, 0);
@@ -3045,8 +3208,9 @@ static void render_track_detail(void) {
     snprintf(startbuf, sizeof startbuf, "START %.1f%%  %s", start_pct * 100.0f,
              t->reverse ? "CCW" : "CW");
     gfx_text(rx, CH - 72, startbuf, PAL.dim, 0);
-    blink_box(rx, CH - 54, CW - rx - 8, 20, "PUSH EDIT", PAL.cyan);
-    gfx_text_center(CW / 2, HINT_Y, "PUSH START 2xSAT HOLD SYNC BACK", PAL.dim, 0);
+    blink_box(rx, CH - 54, CW - rx - 8, 20, "PUSH STARTLINE", PAL.cyan);
+    hint_draw_fit_center(CW / 2, HINT_Y, TRACK_DETAIL_HINTS,
+                         N_HINTS(TRACK_DETAIL_HINTS), CW - 8, 0);
 }
 
 /* ================= START LINE EDIT ================= */

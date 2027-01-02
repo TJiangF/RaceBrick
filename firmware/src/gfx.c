@@ -805,19 +805,10 @@ void gfx_text_ext_right(int rx, int y, const char *s, uint16_t c, int scale, int
     gfx_text_ext(rx - gfx_text_ext_w(s, scale, extra_h), y, s, c, scale, extra_h);
 }
 
+static int text_width_raw(const char *s, int scale);
+
 int gfx_text_w(const char *s, int scale) {
-    scale = eff_font_scale(scale);
-    if (!s_in_i18n) {
-        const char *tr = i18n_tr(s);
-        if (tr != s || has_utf8(s)) return gfx_text_i18n_w(tr != s ? tr : s, scale);
-    }
-    if (s_f1) return f1_text_width(s, scale);
-    int W, H, adv;
-    glyph_metrics(scale, &W, &H, &adv);
-    (void)W; (void)H;
-    int n = 0;
-    for (; *s; s++) n++;
-    return n * adv;
+    return text_width_raw(s, eff_font_scale(scale));
 }
 
 void gfx_text_center(int cx, int y, const char *s, uint16_t c, int scale) {
@@ -918,6 +909,55 @@ int gfx_text_i18n_w(const char *s, int scale) {
     s_in_i18n = prev;
     return w;
 }
+
+static int text_width_ascii_raw(const char *s, int scale) {
+    if (s_f1) return f1_text_width(s, scale);
+    int W, H, adv;
+    glyph_metrics(scale, &W, &H, &adv);
+    (void)W; (void)H;
+    int n = 0;
+    for (; *s; s++) n++;
+    return n * adv;
+}
+
+static int text_width_i18n_raw(const char *s, int scale) {
+    bool prev = s_in_i18n;
+    s_in_i18n = true;
+    int w = 0;
+    while (s && *s) {
+        uint32_t cp = 0;
+        utf8_next(&s, &cp);
+        if (cp < 0x80) {
+            char tmp[2] = { (char)cp, 0 };
+            w += text_width_ascii_raw(tmp, scale);
+        } else {
+            int idx = cn_lookup(cp);
+            if (idx >= 0 || font_extra_has(cp)) {
+                cn_font_t f = cn_font_for(scale);
+                w += f.box;
+            } else {
+                w += text_width_ascii_raw("?", scale);
+            }
+        }
+    }
+    s_in_i18n = prev;
+    return w;
+}
+
+static int text_width_raw(const char *s, int scale) {
+    if (!s_in_i18n) {
+        const char *tr = i18n_tr(s);
+        if (tr != s || has_utf8(s))
+            return text_width_i18n_raw(tr != s ? tr : s, scale);
+    }
+    return text_width_ascii_raw(s, scale);
+}
+
+#ifdef ROW_DEBUG
+int gfx_text_w_raw(const char *s, int scale) {
+    return text_width_raw(s, scale);
+}
+#endif
 
 void gfx_text_i18n(int x, int y, const char *s, uint16_t c, int scale) {
     scale = eff_font_scale(scale);

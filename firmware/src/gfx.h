@@ -50,6 +50,10 @@ int gfx_font_is_f1(void);
 /* text (uppercased), integer scale */
 void gfx_text(int x, int y, const char *s, uint16_t c, int scale);
 int  gfx_text_w(const char *s, int scale);
+#ifdef ROW_DEBUG
+/* Bench: measure at the exact scale (no 480 logical bump), emulating 320. */
+int  gfx_text_w_raw(const char *s, int scale);
+#endif
 void gfx_text_center(int cx, int y, const char *s, uint16_t c, int scale);
 void gfx_text_right(int rx, int y, const char *s, uint16_t c, int scale);
 /* Same fonts with extra_h pixels added to the glyph height (vertical stretch). */

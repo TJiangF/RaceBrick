@@ -493,6 +493,18 @@ static const i18n_entry_t T[] = {
     {"OFFLINE", "离线"},
     {"REFRESHING...", "刷新中..."},
     {"PUSH: REFRESH  BACK: EXIT", "按下刷新  返回退出"},
+    /* Track List / Track Detail gesture hints (2027-01-02) */
+    {"PUSH STARTLINE", "按下 起跑线"},
+    {"PUSH STARTLINE  2xPUSH SATELLITE  HOLD SYNC  BACK", "按下 起跑线设置  双击 卫星图  长按 云端同步  返回"},
+    {"PUSH STARTLINE 2xPUSH SATELLITE HOLD SYNC BACK", "按下 起跑线设置  双击 卫星图  长按 云端同步  返回"},
+    {"PUSH STARTLINE  2xPUSH SAT  HOLD SYNC  BACK", "按下 起跑线设置  双击 卫星图  长按 云端同步  返回"},
+    {"PUSH STARTLINE 2xPUSH SAT HOLD SYNC BACK", "按下 起跑线设置  双击 卫星图  长按 云端同步  返回"},
+    {"ROTATE SELECT PUSH OPEN 2xPUSH SAT HOLD SYNC", "旋转选择  按下进入  双击卫星图  长按同步"},
+    {"ROTATE PUSH OPEN 2xPUSH SAT HOLD SYNC", "旋转选择  按下进入  双击卫星图  长按同步"},
+    {"ROTATE PUSH 2xPUSH SAT HOLD SYNC", "旋转选择  按下进入  双击卫星图  长按同步"},
+    {"ROTATE SELECT  PUSH EDIT  HOLD SYNC", "旋转选择  按下编辑  长按同步"},
+    {"ROTATE SELECT PUSH EDIT HOLD SYNC", "旋转选择  按下编辑  长按同步"},
+    {"ROTATE PUSH EDIT HOLD SYNC", "旋转选择  按下编辑  长按同步"},
 };
 
 void i18n_set_lang(int lang) { s_lang = lang ? 1 : 0; }
