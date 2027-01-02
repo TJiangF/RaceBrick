@@ -505,6 +505,15 @@ static const i18n_entry_t T[] = {
     {"ROTATE SELECT  PUSH EDIT  HOLD SYNC", "旋转选择  按下编辑  长按同步"},
     {"ROTATE SELECT PUSH EDIT HOLD SYNC", "旋转选择  按下编辑  长按同步"},
     {"ROTATE PUSH EDIT HOLD SYNC", "旋转选择  按下编辑  长按同步"},
+    /* Track List / Track Detail edit-only hints + Track Start 7-item menu */
+    {"PUSH EDIT  BACK", "按下编辑 返回"},
+    {"ROTATE SELECT  PUSH EDIT", "旋转选择 按下编辑"},
+    {"WIDTH", "线宽"},
+    {"OFFSET", "偏移"},
+    {"DIR", "方向"},
+    {"SYNC SAT", "同步卫星图"},
+    {"CLOUD SYNC", "云端同步"},
+    {"PUSH RUN", "按下执行"},
 };
 
 void i18n_set_lang(int lang) { s_lang = lang ? 1 : 0; }

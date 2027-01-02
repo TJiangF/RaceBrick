@@ -1285,7 +1285,6 @@ static bool track_apply_blocked(void) {
     case SC_RACING:
     case SC_RACING_RECORDED:
     case SC_NEW_TRACK_MARK_START:
-    case SC_TRACK_START:
     case SC_SECTION_MARKING:
     case SC_REC_LAP_SELECT:
     case SC_REC_PREVIEW:
@@ -1293,7 +1292,12 @@ static bool track_apply_blocked(void) {
     default:
         break;
     }
-    if (g.engine_valid && g.engine.running) return true;
+    /* Track Start edit page may apply cloud track updates while merely
+     * browsing the 7-item menu; only an open field editor blocks them.
+     * (Entering from Track List pre-inits the engine with running=true, so
+     * ignore that idle flag on this page.) */
+    if (screens_track_edit_locked()) return true;
+    if (g.cur != SC_TRACK_START && g.engine_valid && g.engine.running) return true;
     if (race_store_active()) return true;
     return false;
 }
@@ -3135,6 +3139,10 @@ int cloud_sync_dbg_trackstatus(char *out, int cap) {
             cloud_sync_track_state_name(st));
     }
     return 0;
+}
+
+bool cloud_sync_dbg_apply_blocked(void) {
+    return track_apply_blocked();
 }
 
 int cloud_sync_dbg_synctracks(bool force, char *msg, int cap) {

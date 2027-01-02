@@ -374,8 +374,11 @@ void screens_dbg_slate(int mode, const char *code);
 void screens_dbg_history(int log_idx, int lap_no, int analysis);
 void screens_dbg_lapflash(int color, int elapsed_ms, int on);
 void screens_dbg_hinttest(void);
+void screens_dbg_track_start_fields(char *out, int cap);
 #endif
 void screens_tracks_changed(void);   /* invalidate map/history caches after cloud track update */
+void screens_track_img_changed(void); /* invalidate map/history caches after satellite image save */
+bool screens_track_edit_locked(void); /* SC_TRACK_START field edit active (blocks cloud track apply) */
 
 void app_init(void);
 void app_migrate_records_once(void);

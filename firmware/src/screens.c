@@ -155,25 +155,27 @@ static void hint_l(const char *s, int x, int y) { gfx_text(x, y, s, PAL.dim, 1);
  * that fits the available logical width is drawn (all are exact i18n keys,
  * so Chinese mode uses the mapped zh strings and measures those widths). */
 static const char *const TRACK_DETAIL_HINTS[] = {
-    "PUSH STARTLINE  2xPUSH SATELLITE  HOLD SYNC  BACK",
-    "PUSH STARTLINE 2xPUSH SATELLITE HOLD SYNC BACK",
-    "PUSH STARTLINE  2xPUSH SAT  HOLD SYNC  BACK",
-    "PUSH STARTLINE 2xPUSH SAT HOLD SYNC BACK",
+    "PUSH EDIT  BACK",
 };
 static const char *const TRACK_LIST_HINTS[] = {
-    "ROTATE SELECT PUSH OPEN 2xPUSH SAT HOLD SYNC",
-    "ROTATE PUSH OPEN 2xPUSH SAT HOLD SYNC",
-    "ROTATE PUSH 2xPUSH SAT HOLD SYNC",
+    "ROTATE SELECT  PUSH EDIT",
 };
 static const char *const TRACK_EDIT_HINTS[] = {
-    "ROTATE SELECT  PUSH EDIT  HOLD SYNC",
-    "ROTATE SELECT PUSH EDIT HOLD SYNC",
-    "ROTATE PUSH EDIT HOLD SYNC",
+    "ROTATE SELECT  PUSH EDIT",
 };
 static const char *const TRACK_BLINK_HINTS[] = {
-    "PUSH STARTLINE",
+    "PUSH EDIT",
 };
 #define N_HINTS(a) ((int)(sizeof(a) / sizeof((a)[0])))
+
+/* Track Start edit page: 7 menu rows (4 editable fields + 2 actions + SAVE). */
+static const char *const TRACK_START_NAMES[7] = {
+    "START", "WIDTH", "OFFSET", "DIR", "SYNC SAT", "CLOUD SYNC", "SAVE",
+};
+static const char *const TRACK_START_VALUES[7] = {
+    "100.0%", "50.0m", "+20.0m", "CCW", ">", ">", ">",
+};
+#define TRACK_START_ITEMS 7
 
 static const char *hint_pick_fit(const char *const *c, int n, int max_w, int scale) {
     for (int i = 0; i < n; i++)
@@ -215,6 +217,7 @@ void screens_dbg_hinttest(void) {
     int old_lang = i18n_lang();
     int ok = 1, missing_zh = 0;
     int f1_ok = 1, px_ok = 1;
+    int editpage_ok = 1;
     struct group {
         const char *name;
         const char *const *cands;
@@ -237,6 +240,10 @@ void screens_dbg_hinttest(void) {
         for (int i = 0; i < groups[gi].n; i++)
             if (strcmp(i18n_tr(groups[gi].cands[i]), groups[gi].cands[i]) == 0)
                 missing_zh++;
+    for (int i = 0; i < TRACK_START_ITEMS; i++)
+        if (strcmp(i18n_tr(TRACK_START_NAMES[i]), TRACK_START_NAMES[i]) == 0)
+            missing_zh++;
+    if (strcmp(i18n_tr("PUSH RUN"), "PUSH RUN") == 0) missing_zh++;
 
     /* Fit check for both UI styles (F1 + pixel), EN + ZH, 360 + 320. */
     for (int fi = 0; fi < 2; fi++) {
@@ -245,6 +252,19 @@ void screens_dbg_hinttest(void) {
         int f_ok = 1;
         for (int lang = 0; lang < 2; lang++) {
             i18n_set_lang(lang);
+            int ep_b360 = (360 - 12) - ((360 * 55 / 100 + 8) + 6);
+            int ep_b320 = (320 - 12) - ((320 * 55 / 100 + 8) + 6);
+            for (int i = 0; i < TRACK_START_ITEMS; i++) {
+                int lw = gfx_text_w(TRACK_START_NAMES[i], 1);
+                int vw = gfx_text_w(TRACK_START_VALUES[i], 1);
+                if (lw + 3 + vw > ep_b360 || lw + 3 + vw > ep_b320) {
+                    editpage_ok = 0;
+                    f_ok = 0;
+                    printf("HINTTEST fail editpage %s font=%s row=%d label=%d val=%d 360=%d 320=%d\n",
+                           lang ? "zh" : "en", f ? "f1" : "px", i, lw, vw,
+                           ep_b360, ep_b320);
+                }
+            }
             for (int gi = 0; gi < ng; gi++) {
                 const struct group *g = &groups[gi];
                 const char *p360 = hint_pick_fit(g->cands, g->n, g->bud360, g->scale);
@@ -275,6 +295,7 @@ void screens_dbg_hinttest(void) {
         if (f) f1_ok = f_ok; else px_ok = f_ok;
         if (!f_ok) ok = 0;
     }
+    if (!editpage_ok) ok = 0;
     gfx_set_font(old_f1);
 
     /* Detailed widths for the active UI font in both languages. */
@@ -301,8 +322,9 @@ void screens_dbg_hinttest(void) {
                g->name, w360[0], g->bud360, w360[1], g->bud360,
                w320[0], g->bud320, w320[1], g->bud320);
     }
-    printf("HINTTEST %s f1_ok=%d px_ok=%d missing_zh=%d\n",
-           (ok && !missing_zh) ? "ok=1" : "ok=0", f1_ok, px_ok, missing_zh);
+    printf("HINTTEST %s f1_ok=%d px_ok=%d editpage_ok=%d missing_zh=%d rows=%d\n",
+           (ok && !missing_zh) ? "ok=1" : "ok=0", f1_ok, px_ok, editpage_ok,
+           missing_zh, TRACK_START_ITEMS);
     i18n_set_lang(old_lang);
     gfx_set_font(old_f1);
 }
@@ -3208,7 +3230,7 @@ static void render_track_detail(void) {
     snprintf(startbuf, sizeof startbuf, "START %.1f%%  %s", start_pct * 100.0f,
              t->reverse ? "CCW" : "CW");
     gfx_text(rx, CH - 72, startbuf, PAL.dim, 0);
-    blink_box(rx, CH - 54, CW - rx - 8, 20, "PUSH STARTLINE", PAL.cyan);
+    blink_box(rx, CH - 54, CW - rx - 8, 20, "PUSH EDIT", PAL.cyan);
     hint_draw_fit_center(CW / 2, HINT_Y, TRACK_DETAIL_HINTS,
                          N_HINTS(TRACK_DETAIL_HINTS), CW - 8, 0);
 }
@@ -3232,17 +3254,18 @@ static void render_track_start(void) {
     map_start_line_arrow_m(&s_map, sp, st, s_edit_width,
                            s_edit_reverse ? PAL.orange : PAL.red);
 
-    const char *names[5] = {"START", "WIDTH", "OFFSET", "DIR", "SAVE"};
-    char vals[5][16];
+    char vals[TRACK_START_ITEMS][16];
     snprintf(vals[0], sizeof vals[0], "%.1f%%", g.start_f * 100.0f);
     snprintf(vals[1], sizeof vals[1], "%.1fm", (double)s_edit_width);
     snprintf(vals[2], sizeof vals[2], "%+.1fm", (double)s_edit_offset);
     snprintf(vals[3], sizeof vals[3], "%s", s_edit_reverse ? "CCW" : "CW");
-    snprintf(vals[4], sizeof vals[4], ">");
-    int rx = mapw + 12;
+    snprintf(vals[4], sizeof vals[4], ">");          /* SYNC SAT */
+    snprintf(vals[5], sizeof vals[5], ">");          /* CLOUD SYNC */
+    snprintf(vals[6], sizeof vals[6], ">");          /* SAVE */
+    int rx = mapw + 8;
     const int list_top = 28, list_bottom = CH - 72;
-    const int frh = (list_bottom - list_top) / 5;
-    for (int i = 0; i < 5; i++) {
+    const int frh = (list_bottom - list_top) / TRACK_START_ITEMS;
+    for (int i = 0; i < TRACK_START_ITEMS; i++) {
         int y = list_top + i * frh;
         int ph = frh - 4;
         int ty = y + (ph - 11) / 2;
@@ -3250,11 +3273,11 @@ static void render_track_start(void) {
         bool ed = on && s_start_edit;
         panel_box(rx, y, CW - rx - 8, ph, on, false);
         if (ed) gfx_rect(rx - 1, y - 1, CW - rx - 6, ph + 2, PAL.cyan);
-        gfx_text(rx + 7, ty, names[i], on ? PAL.white : PAL.text, 1);
-        gfx_text_right(CW - 16, ty, vals[i],
+        gfx_text(rx + 6, ty, TRACK_START_NAMES[i], on ? PAL.white : PAL.text, 1);
+        gfx_text_right(CW - 12, ty, vals[i],
                        ed ? PAL.yellow :
                        (i == 3 ? (s_edit_reverse ? PAL.orange : PAL.green) :
-                        (i == 4 ? PAL.green : PAL.cyan)), 1);
+                        (i == 6 ? PAL.green : PAL.cyan)), 1);
     }
     if (s_start_edit) {
         gfx_text(rx, CH - 66, "ROTATE ADJUST", PAL.dim, 0);
@@ -3262,7 +3285,9 @@ static void render_track_start(void) {
         gfx_text(rx, CH - 40, "BACK CANCEL", PAL.dim, 0);
     } else {
         gfx_text(rx, CH - 66, "ROTATE SELECT", PAL.dim, 0);
-        gfx_text(rx, CH - 54, "PUSH EDIT/SAVE", PAL.dim, 0);
+        const char *act = s_edit_field < 4 ? "PUSH EDIT"
+                        : (s_edit_field == 6 ? "PUSH SAVE" : "PUSH RUN");
+        gfx_text(rx, CH - 54, act, PAL.dim, 0);
         gfx_text(rx, CH - 40, "BACK EXIT", PAL.dim, 0);
     }
 }
@@ -3482,10 +3507,56 @@ static pt_t s_hist_fb_trace[HIST_PREVIEW_PTS];
 static int s_hist_fb_n;
 static bool s_hist_fb_valid;
 
-void screens_tracks_changed(void) {
+/* Re-derive the Track Start editor fields from a track (used on entering the
+ * page and when a cloud track revision is applied while the page is idle). */
+static void track_start_init_fields(const track_t *t) {
+    g.start_f = 0;
+    s_edit_width = START_LINE_WIDTH_M;
+    s_edit_offset = 0;
+    s_edit_reverse = false;
+    if (t) {
+        s_edit_width = t->start_width > 0 ? t->start_width : START_LINE_WIDTH_M;
+        s_edit_offset = t->start_offset;
+        s_edit_reverse = t->reverse != 0;
+        if (t->geo && t->nscale > 0) {
+            geo_ref_t r = { t->glat0, t->glon0 };
+            float mx, my;
+            geo_meters(&r, t->line_lat, t->line_lon, &mx, &my);
+            pt_t q = { mx * t->nscale + t->nox, my * t->nscale + t->noy };
+            float s = 0, dd = 0;
+            if (track_project(t, q, &s, &dd)) g.start_f = s / (float)t->N;
+        }
+    }
+}
+
+void screens_track_img_changed(void) {
     s_map_ready = false;
     s_hist_prev_rec = -1;
 }
+
+void screens_tracks_changed(void) {
+    screens_track_img_changed();
+    if (g.cur == SC_TRACK_START && !s_start_edit) {
+        if (s_edit_field < 0 || s_edit_field >= TRACK_START_ITEMS) s_edit_field = 0;
+        track_start_init_fields(g.engine.track);
+    }
+}
+
+bool screens_track_edit_locked(void) {
+    return g.cur == SC_TRACK_START && s_start_edit;
+}
+
+#ifdef ROW_DEBUG
+void screens_dbg_track_start_fields(char *out, int cap) {
+    if (!out || cap <= 0) return;
+    snprintf(out, cap,
+             "edit=%d field=%d start_f=%.4f width=%.1f offset=%+.1f rev=%d locked=%d map=%d",
+             s_start_edit ? 1 : 0, s_edit_field, (double)g.start_f,
+             (double)s_edit_width, (double)s_edit_offset,
+             s_edit_reverse ? 1 : 0, screens_track_edit_locked() ? 1 : 0,
+             s_map_ready ? 1 : 0);
+}
+#endif
 
 static int hist_best_array_index(histrec_t *r) {
     if (!r || r->lapCount <= 0 || !r->lapTime) return -1;
@@ -5069,26 +5140,9 @@ void screens_enter(scid_t id) {
     }
     case SC_TRACK_LIST: g.cursor = 0; break;
     case SC_TRACK_START: {
-        track_t *t = g.engine.track;
-        g.start_f = 0;
         s_edit_field = 0;
-        s_edit_width = START_LINE_WIDTH_M;
-        s_edit_offset = 0;
-        s_edit_reverse = false;
         s_start_edit = false;
-        if (t) {
-            s_edit_width = t->start_width > 0 ? t->start_width : START_LINE_WIDTH_M;
-            s_edit_offset = t->start_offset;
-            s_edit_reverse = t->reverse != 0;
-        }
-        if (t && t->geo && t->nscale > 0) {
-            geo_ref_t r = { t->glat0, t->glon0 };
-            float mx, my;
-            geo_meters(&r, t->line_lat, t->line_lon, &mx, &my);
-            pt_t q = { mx * t->nscale + t->nox, my * t->nscale + t->noy };
-            float s = 0, dd = 0;
-            if (track_project(t, q, &s, &dd)) g.start_f = s / (float)t->N;
-        }
+        track_start_init_fields(g.engine.track);
         break;
     }
     case SC_SOUND: g.sel = 0; s_sound_edit = false; break;
@@ -6657,14 +6711,6 @@ void screens_handle(const event_t *ev) {
         break;
 
     case SC_TRACK_LIST:
-        if (ev->type == EV_LONG && (ev->button == BTN_PUSH || ev->button == BTN_OK)) {
-            cloud_sync_request_track_sync(false);
-            return;
-        }
-        if (ev->type == EV_DOUBLE && (ev->button == BTN_PUSH || ev->button == BTN_OK)) {
-            if (g.ntracks) track_sat_request_track(&g.tracks[g.cursor]);
-            return;
-        }
         if ((d || lr) && g.ntracks) { track_grid_move(&g.cursor, g.ntracks, d, lr); return; }
         if (ev->type != EV_PRESS) return;
         if (ev->button == BTN_PUSH) {
@@ -6683,14 +6729,6 @@ void screens_handle(const event_t *ev) {
         break;
 
     case SC_TRACK_DETAIL:
-        if (ev->type == EV_LONG && (ev->button == BTN_PUSH || ev->button == BTN_OK)) {
-            cloud_sync_request_track_sync(false);
-            return;
-        }
-        if (ev->type == EV_DOUBLE && (ev->button == BTN_PUSH || ev->button == BTN_OK)) {
-            if (g.engine.track) track_sat_request_track(g.engine.track);
-            return;
-        }
         if (ev->type != EV_PRESS) return;
         if (ev->button == BTN_PUSH) app_go(SC_TRACK_START, 1);
         else if (ev->button == BTN_BACK) app_back();
@@ -6741,18 +6779,26 @@ void screens_handle(const event_t *ev) {
         }
         if (d || lr) {
             int dir = d ? d : lr;
-            s_edit_field = (s_edit_field + dir + 5) % 5;
+            s_edit_field = (s_edit_field + dir + TRACK_START_ITEMS) % TRACK_START_ITEMS;
             return;
         }
         if (ev->type != EV_PRESS) return;
         if (ev->button != BTN_PUSH && ev->button != BTN_OK) return;
-        if (s_edit_field != 4) {
+        if (s_edit_field < 4) {
             s_start_edit = true;
             s_edit_old_f = g.start_f;
             s_edit_old_width = s_edit_width;
             s_edit_old_offset = s_edit_offset;
             s_edit_old_reverse = s_edit_reverse;
             app_toast("ROTATE ADJUST");
+            return;
+        }
+        if (s_edit_field == 4) {   /* SYNC SAT */
+            if (g.engine.track) track_sat_request_track(g.engine.track);
+            return;
+        }
+        if (s_edit_field == 5) {   /* CLOUD SYNC */
+            cloud_sync_request_track_sync(false);
             return;
         }
         track_t *t = g.engine.track;

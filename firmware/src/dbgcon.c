@@ -118,7 +118,8 @@ static void cmd_help(void) {
            "      time | timesync | cloud time\n"
            "      tracklen [all|slot] | tracklentest\n"
            "      trackdetail <slot> [0|1] | tdir <0|1> | trackdetail restore\n"
-           "      cloud status|trackstatus|synctracks [force]|register|state|upload <slot>|build <slot>|enqueue <slot>|retry|clear [all]|route [auto|wifi|4g]|pause [0|1]|mark <slot> <0-3|uploaded|pending|failed>\n"
+           "      cloud status|trackstatus|synctracks [force]|applyblocked|register|state|upload <slot>|build <slot>|enqueue <slot>|retry|clear [all]|route [auto|wifi|4g]|pause [0|1]|mark <slot> <0-3|uploaded|pending|failed>\n"
+           "      trackfield | trackrefresh\n"
            "      powersave [0|1] | wifi status | 4g status | sys | heapcheck\n"
            "      enc [auto|2|4] | enctest\n"
            "      splashfx [preview|at <ms>|off]\n"
@@ -2148,6 +2149,50 @@ static void dispatch(char *cmd) {
         screens_dbg_hinttest();
         return;
     }
+    if (!strcmp(cmd, "trackfield")) {
+        char b[192];
+        screens_dbg_track_start_fields(b, sizeof b);
+        printf("TRACKFIELD cur=%d %s\n", (int)g.cur, b);
+        return;
+    }
+    if (!strcmp(cmd, "trackrefresh")) {
+        track_t *t = g.engine.track;
+        if (!t) { printf("TRACKREFRESH no engine track\n"); return; }
+        if (g.cur != SC_TRACK_START) {
+            printf("TRACKREFRESH need SC_TRACK_START (cur=%d)\n", (int)g.cur);
+            return;
+        }
+        if (screens_track_edit_locked()) {
+            printf("TRACKREFRESH locked (exit field edit first)\n");
+            return;
+        }
+        track_t *saved = (track_t *)heap_caps_malloc(sizeof(track_t),
+                                                     MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!saved) { printf("TRACKREFRESH oom\n"); return; }
+        memcpy(saved, t, sizeof(track_t));
+        t->start_width = 22.5f;
+        t->start_offset = 3.5f;
+        t->reverse = saved->reverse ? 0 : 1;
+        if (t->geo && t->nscale > 1e-9f) {
+            pt_t q = track_point_at(t, 0.25f);
+            geo_ref_t r = { t->glat0, t->glon0 };
+            double lat, lon;
+            geo_from_meters(&r, (q.x - t->nox) / t->nscale,
+                            (q.y - t->noy) / t->nscale, &lat, &lon);
+            t->line_lat = lat;
+            t->line_lon = lon;
+        }
+        screens_tracks_changed();   /* same path as a cloud track apply */
+        char b[192];
+        screens_dbg_track_start_fields(b, sizeof b);
+        printf("TRACKREFRESH applied %s\n", b);
+        memcpy(t, saved, sizeof(track_t));
+        free(saved);
+        screens_tracks_changed();
+        screens_dbg_track_start_fields(b, sizeof b);
+        printf("TRACKREFRESH restored %s\n", b);
+        return;
+    }
     if (!strcmp(cmd, "laptest")) {
         int ok = 1, color_cases = 0, phase_cases = 0, led_cases = 0;
         static const struct {
@@ -3371,6 +3416,12 @@ static void dispatch(char *cmd) {
         if (!sub || !strcmp(sub, "status")) {
             cloud_sync_dbg_status(out, sizeof out);
             printf("CLOUD %s\n", out);
+            return;
+        }
+        if (!strcmp(sub, "applyblocked")) {
+            printf("CLOUD apply_blocked=%d track_locked=%d\n",
+                   cloud_sync_dbg_apply_blocked() ? 1 : 0,
+                   screens_track_edit_locked() ? 1 : 0);
             return;
         }
         if (!strcmp(sub, "trackstatus")) {

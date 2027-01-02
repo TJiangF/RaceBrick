@@ -93,3 +93,4 @@ int  cloud_sync_dbg_posttest(int bytes, int use_login, char *msg, int cap);
 void cloud_sync_dbg_set_prompt_net(int net, char *msg, int cap);
 int  cloud_sync_dbg_trackstatus(char *out, int cap);
 int  cloud_sync_dbg_synctracks(bool force, char *msg, int cap);
+bool cloud_sync_dbg_apply_blocked(void);

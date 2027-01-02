@@ -338,6 +338,10 @@ static void track_sat_task(void *arg) {
 
 /* ---- request trigger (main task) ---- */
 static bool race_or_save_active(void) {
+    /* Track Start edit page pre-initialises the engine (running=true) for a
+     * later race; it is still a safe menu page for satellite fetch/apply. */
+    if (g.cur == SC_TRACK_START)
+        return race_store_active() || screens_save_busy();
     return race_store_active() || screens_save_busy() || g.engine.running ||
            g.cur == SC_RACING || g.cur == SC_RACING_RECORDED ||
            g.cur == SC_NEW_TRACK_MARK_START;
@@ -502,7 +506,7 @@ void track_sat_poll(void) {
         s_state = TS_IDLE;
         return;
     }
-    screens_tracks_changed();
+    screens_track_img_changed();
     track_img_prefetch_for(cur_slot, &t->id);
     uint32_t gen = track_img_generation();
     ESP_LOGI(TAG, "saved slot=%d '%s' route=%s http=%d bytes=%d %dx%d bounds=(%.3f,%.3f,%.3f,%.3f) ms=%d gen=%lu->%lu",
