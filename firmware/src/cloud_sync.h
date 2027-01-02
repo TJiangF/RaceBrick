@@ -75,6 +75,11 @@ bool cloud_sync_track_sync_busy(void);
 bool cloud_sync_track_sync_pending(void);
 uint32_t cloud_sync_track_ui_gen(void);
 
+/* ---- Single-track upload (API_V2.md section 11.8) ---- */
+bool cloud_sync_track_upload_request(const track_t *t);
+bool cloud_sync_track_upload_busy(void);
+int  cloud_sync_dbg_trackupload(int slot, char *msg, int cap);
+
 /* Debug/bench helpers (used by dbgcon under ROW_DEBUG; never log secrets or
  * CSV/JSON bodies). */
 void cloud_sync_dbg_status(char *out, int cap);

@@ -204,6 +204,32 @@ static int s_track_manual_updates;
 static bool s_track_fail_skip_valid;
 static rb_uuid_t s_track_fail_skip_id;
 static uint32_t s_track_ui_gen;
+
+/* Single-track upload job (API_V2.md 11.8). Body is built on the main task in
+ * PSRAM; the cloud worker only performs HTTP + in-memory cache/toast updates. */
+typedef struct {
+    bool pending;
+    bool in_progress;
+    dynbuf body;
+    rb_uuid_t id;
+    rb_uuid_t rev;
+    uint32_t version;
+    int slot;
+    char name[48];
+    bool result_valid;
+    int last_code;
+    int last_route;
+    uint32_t last_ms;
+    uint32_t last_bytes;
+    bool last_created;
+    bool last_already;
+    int last_server_local_id;
+    uint32_t last_server_version;
+    char last_server_rev[40];
+    char last_server_uuid[40];
+    char last_msg[48];
+} track_upload_state_t;
+static track_upload_state_t s_tu;
 static int next_backoff(int cur);
 static bool cloud_scan_queue_job(void);
 static void track_manual_finish(bool err, const char *err_msg);
@@ -1994,6 +2020,49 @@ static bool csv_write(csvsink_t *s, const char *line, int n) {
     return ok;
 }
 
+/* Shared canonical track JSON object used by both session upload snapshots
+ * and single-track upload (API_V2.md 11.8):
+ * {"local_id":N,"payload":{"id":N,"uuid":...,...,"points":[[x,y],...]}} */
+static void append_track_payload(dynbuf *body, const track_t *tr, int slot) {
+    char tuuid[40], trev[40], tpar[40];
+    rb_uuid_format(&tr->id, tuuid, sizeof(tuuid));
+    rb_uuid_format(&tr->rev_id, trev, sizeof(trev));
+    bool has_parent = !rb_uuid_is_zero(&tr->parent_rev_id);
+    if (has_parent) rb_uuid_format(&tr->parent_rev_id, tpar, sizeof(tpar));
+    float start_f = 0;
+    if (tr->geo && tr->nscale > 1e-9f) {
+        geo_ref_t r = { tr->glat0, tr->glon0 };
+        float mx, my, sdist, ddist;
+        geo_meters(&r, tr->line_lat, tr->line_lon, &mx, &my);
+        pt_t q = { mx * tr->nscale + tr->nox, my * tr->nscale + tr->noy };
+        if (track_project(tr, q, &sdist, &ddist)) start_f = sdist / (float)tr->N;
+    }
+    db_printf(body, "{\"local_id\":%d,\"payload\":{\"id\":%d,"
+                    "\"uuid\":\"%s\",\"version\":%u,\"revision_id\":\"%s\",",
+              slot, slot, tuuid, (unsigned)tr->revision, trev);
+    if (has_parent) db_printf(body, "\"parent_revision_id\":\"%s\",", tpar);
+    db_puts(body, "\"name\":");
+    db_json_str(body, tr->name);
+    db_printf(body, ",\"geo\":%s,\"length_m\":%.1f,\"width\":%.1f,"
+                    "\"start_width\":%.1f,\"start_f\":%.4f,\"reverse\":%s,"
+                    "\"start_offset\":%.2f,\"glat0\":%.7f,\"glon0\":%.7f,"
+                    "\"nscale\":%.9f,\"nox\":%.6f,\"noy\":%.6f,\"sections\":[",
+              tr->geo ? "true" : "false", (double)tr->lengthM, (double)tr->widthM,
+              (double)tr->start_width, (double)start_f,
+              tr->reverse ? "true" : "false",
+              (double)tr->start_offset, tr->glat0, tr->glon0,
+              (double)tr->nscale, (double)tr->nox, (double)tr->noy);
+    int nsec = tr->nsec;
+    if (nsec > MAX_SECTIONS) nsec = MAX_SECTIONS;
+    for (int i = 0; i < nsec; i++)
+        db_printf(body, "%s%.5f", i ? "," : "", (double)tr->sections[i]);
+    db_puts(body, "],\"points\":[");
+    for (int i = 0; i < tr->N; i++)
+        db_printf(body, "%s[%.4f,%.4f]", i ? "," : "",
+                  (double)tr->points[i].x, (double)tr->points[i].y);
+    db_puts(body, "]}}");
+}
+
 static bool build_payload_for_session(const rb_uuid_t *id, dynbuf *body, cloud_build_t *st) {
     memset(st, 0, sizeof(*st));
     int slot = -1;
@@ -2039,42 +2108,8 @@ static bool build_payload_for_session(const rb_uuid_t *id, dynbuf *body, cloud_b
     db_puts(body, CLOUD_BOARD);
     db_puts(body, "\"");
     if (has_track && tr) {
-        char tuuid[40], trev[40], tpar[40];
-        rb_uuid_format(&tr->id, tuuid, sizeof(tuuid));
-        rb_uuid_format(&tr->rev_id, trev, sizeof(trev));
-        bool has_parent = !rb_uuid_is_zero(&tr->parent_rev_id);
-        if (has_parent) rb_uuid_format(&tr->parent_rev_id, tpar, sizeof(tpar));
-        float start_f = 0;
-        if (tr->geo && tr->nscale > 1e-9f) {
-            geo_ref_t r = { tr->glat0, tr->glon0 };
-            float mx, my, sdist, ddist;
-            geo_meters(&r, tr->line_lat, tr->line_lon, &mx, &my);
-            pt_t q = { mx * tr->nscale + tr->nox, my * tr->nscale + tr->noy };
-            if (track_project(tr, q, &sdist, &ddist)) start_f = sdist / (float)tr->N;
-        }
-        db_printf(body, ",\"track\":{\"local_id\":%d,\"payload\":{\"id\":%d,"
-                        "\"uuid\":\"%s\",\"version\":%u,\"revision_id\":\"%s\",",
-                  tslot, tslot, tuuid, (unsigned)tr->revision, trev);
-        if (has_parent) db_printf(body, "\"parent_revision_id\":\"%s\",", tpar);
-        db_puts(body, "\"name\":");
-        db_json_str(body, tr->name);
-        db_printf(body, ",\"geo\":%d,\"length_m\":%.1f,\"width\":%.1f,"
-                        "\"start_width\":%.1f,\"start_f\":%.4f,\"reverse\":%d,"
-                        "\"start_offset\":%.2f,\"glat0\":%.7f,\"glon0\":%.7f,"
-                        "\"nscale\":%.9f,\"nox\":%.6f,\"noy\":%.6f,\"sections\":[",
-                  tr->geo ? 1 : 0, (double)tr->lengthM, (double)tr->widthM,
-                  (double)tr->start_width, (double)start_f, tr->reverse ? 1 : 0,
-                  (double)tr->start_offset, tr->glat0, tr->glon0,
-                  (double)tr->nscale, (double)tr->nox, (double)tr->noy);
-        int nsec = tr->nsec;
-        if (nsec > MAX_SECTIONS) nsec = MAX_SECTIONS;
-        for (int i = 0; i < nsec; i++)
-            db_printf(body, "%s%.5f", i ? "," : "", (double)tr->sections[i]);
-        db_puts(body, "],\"points\":[");
-        for (int i = 0; i < tr->N; i++)
-            db_printf(body, "%s[%.4f,%.4f]", i ? "," : "",
-                      (double)tr->points[i].x, (double)tr->points[i].y);
-        db_puts(body, "]}}");
+        db_puts(body, ",\"track\":");
+        append_track_payload(body, tr, tslot);
     }
     uint32_t del_mask = 0;
     if (laps) {
@@ -2713,12 +2748,379 @@ static bool nav_busy(void) {
     return g.cur == SC_NAV && g.entered;
 }
 
+/* ---- device single-track upload (API_V2.md 11.8) ---- */
+bool cloud_sync_track_upload_busy(void) {
+    if (!s_mtx) return false;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    bool b = s_tu.pending || s_tu.in_progress;
+    xSemaphoreGive(s_mtx);
+    return b;
+}
+
+static void tu_abort(const char *toast, const char *status, int code) {
+    uint8_t *body = NULL;
+    if (!s_mtx) return;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    body = s_tu.body.p;
+    s_tu.body.p = NULL;
+    s_tu.body.len = 0;
+    s_tu.body.cap = 0;
+    s_tu.body.ok = false;
+    s_tu.pending = false;
+    s_tu.in_progress = false;
+    s_tu.result_valid = true;
+    s_tu.last_code = code;
+    snprintf(s_tu.last_msg, sizeof s_tu.last_msg, "%s", status ? status : "");
+    snprintf(s_last_msg, sizeof s_last_msg, "%s", status ? status : "");
+    xSemaphoreGive(s_mtx);
+    if (body) free(body);
+    if (toast) queue_toast(toast);
+}
+
+bool cloud_sync_track_upload_request(const track_t *t) {
+    if (!s_inited || !s_mtx || !s_task) return false;
+    if (cloud_sync_track_upload_busy()) {
+        queue_toast("TRACK UPLOAD BUSY");
+        return false;
+    }
+    if (g.power_save) {
+        queue_toast("POWER SAVE");
+        return false;
+    }
+    if (!netcfg_connected() && !ml307c_online()) {
+        queue_toast("NO NETWORK");
+        return false;
+    }
+    if (cloud_sync_bound_known() && !cloud_sync_bound()) {
+        queue_toast("NOT BOUND - BIND IN APP");
+        return false;
+    }
+    if (!t || t->store_slot < 0 || rb_uuid_is_zero(&t->id)) {
+        queue_toast("TRACK UPLOAD FAILED");
+        return false;
+    }
+    dynbuf body;
+    db_init(&body);
+    db_puts(&body, "{\"fw\":\"");
+    db_puts(&body, CLOUD_FW);
+    db_puts(&body, "\",\"board\":\"");
+    db_puts(&body, CLOUD_BOARD);
+    db_puts(&body, "\",\"track\":");
+    append_track_payload(&body, t, t->store_slot);
+    db_putc(&body, '}');
+    if (!body.ok || body.len == 0 || body.len > 512u * 1024u) {
+        db_free(&body);
+        queue_toast("TRACK UPLOAD FAILED");
+        return false;
+    }
+    size_t qlen = body.len;
+    bool accepted = false;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    if (!s_tu.pending && !s_tu.in_progress) {
+        if (s_tu.body.p) free(s_tu.body.p);
+        s_tu.body = body;
+        body.p = NULL;
+        body.len = 0;
+        body.cap = 0;
+        body.ok = false;
+        s_tu.pending = true;
+        s_tu.in_progress = false;
+        s_tu.id = t->id;
+        s_tu.rev = t->rev_id;
+        s_tu.version = t->revision;
+        s_tu.slot = t->store_slot;
+        snprintf(s_tu.name, sizeof s_tu.name, "%s", t->name);
+        s_tu.result_valid = false;
+        s_tu.last_code = 0;
+        s_tu.last_route = 0;
+        s_tu.last_ms = 0;
+        s_tu.last_bytes = 0;
+        s_tu.last_created = false;
+        s_tu.last_already = false;
+        s_tu.last_server_local_id = -1;
+        s_tu.last_server_version = 0;
+        s_tu.last_server_rev[0] = 0;
+        s_tu.last_server_uuid[0] = 0;
+        s_tu.last_msg[0] = 0;
+        accepted = true;
+    }
+    xSemaphoreGive(s_mtx);
+    if (!accepted) {
+        db_free(&body);
+        queue_toast("TRACK UPLOAD BUSY");
+        return false;
+    }
+    queue_toast("UPLOADING TRACK...");
+    xTaskNotifyGive(s_task);
+    ESP_LOGI(TAG, "track upload queued slot=%d bytes=%u",
+             t->store_slot, (unsigned)qlen);
+    return true;
+}
+
+/* Runs on the cloud worker (no flash/NVS writes; NVS dirty flags are flushed
+ * by cloud_sync_poll on the main task). */
+static void op_track_upload(void) {
+    rb_uuid_t id, rev;
+    uint32_t ver = 0;
+    int slot = 0;
+    char nm[48] = "";
+    uint8_t *body = NULL;
+    size_t body_len = 0;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    if (!s_tu.pending || s_tu.in_progress) { xSemaphoreGive(s_mtx); return; }
+    s_tu.in_progress = true;
+    id = s_tu.id;
+    rev = s_tu.rev;
+    ver = s_tu.version;
+    slot = s_tu.slot;
+    snprintf(nm, sizeof nm, "%s", s_tu.name);
+    body = s_tu.body.p;
+    body_len = s_tu.body.len;
+    xSemaphoreGive(s_mtx);
+
+    char path[160];
+    snprintf(path, sizeof path, "/api/device/v2/devices/%s/tracks", s_uid);
+    char xh[96];
+    snprintf(xh, sizeof xh, "X-Device-Secret: %s\r\n", s_secret);
+    int route = 0;
+    int64_t t0 = esp_timer_get_time();
+    int code = cloud_http_request("trackupload", "POST", path, xh, body,
+                                  (int)body_len, (char *)s_rx, CLOUD_RX_CAP,
+                                  NULL, CLOUD_TRACK_TIMEOUT_MS, &route);
+    int64_t t1 = esp_timer_get_time();
+    uint32_t ms = (uint32_t)((t1 - t0) / 1000);
+    if (ms < 1) ms = 1;
+
+    bool created = false, already = false;
+    int srv_lid = slot;
+    uint32_t srv_ver = ver;
+    char srv_rev[40];
+    rb_uuid_format(&rev, srv_rev, sizeof srv_rev);
+    char srv_name[48];
+    snprintf(srv_name, sizeof srv_name, "%s", nm);
+    char srv_uuid[40];
+    rb_uuid_format(&id, srv_uuid, sizeof srv_uuid);
+    uint32_t grev = 0, dv = 0;
+    if (code == 200 && s_rx) {
+        const char *js = (const char *)s_rx;
+        json_bool_key(js, "created", &created);
+        json_bool_key(js, "already", &already);
+        uint32_t v = 0, lid = 0;
+        if (json_u32_key(js, "version", &v) && v > 0) srv_ver = v;
+        if (json_u32_key(js, "local_id", &lid)) srv_lid = (int)lid;
+        json_u32_key(js, "revision", &grev);
+        json_u32_key(js, "data_version", &dv);
+        char tmp[48];
+        if (json_str_key(js, "name", tmp, sizeof tmp, NULL) && tmp[0])
+            snprintf(srv_name, sizeof srv_name, "%s", tmp);
+        if (json_str_key(js, "revision_id", tmp, sizeof tmp, NULL) && tmp[0])
+            snprintf(srv_rev, sizeof srv_rev, "%s", tmp);
+        if (json_str_key(js, "track_uuid", tmp, sizeof tmp, NULL) && tmp[0]) {
+            rb_uuid_t su;
+            if (rb_uuid_parse(tmp, &su) && !rb_uuid_is_zero(&su))
+                snprintf(srv_uuid, sizeof srv_uuid, "%s", tmp);
+        }
+    }
+
+    bool not_bound = (code == 409 && s_rx &&
+                      strstr((const char *)s_rx, "device_not_bound") != NULL);
+    const char *toast = "TRACK UPLOAD FAILED";
+    const char *status = "TRACK UPLOAD FAILED";
+    uint8_t *tofree = NULL;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    tofree = s_tu.body.p;
+    s_tu.body.p = NULL;
+    s_tu.body.len = 0;
+    s_tu.body.cap = 0;
+    s_tu.body.ok = false;
+    s_tu.pending = false;
+    s_tu.in_progress = false;
+    s_tu.result_valid = true;
+    s_tu.last_code = code;
+    s_tu.last_route = route;
+    s_tu.last_ms = ms;
+    s_tu.last_bytes = (uint32_t)body_len;
+    s_tu.last_created = created;
+    s_tu.last_already = already;
+    s_tu.last_server_local_id = srv_lid;
+    s_tu.last_server_version = srv_ver;
+    snprintf(s_tu.last_server_rev, sizeof s_tu.last_server_rev, "%s", srv_rev);
+    snprintf(s_tu.last_server_uuid, sizeof s_tu.last_server_uuid, "%s", srv_uuid);
+    if (code == 200) {
+        if (grev) update_scalar_field(&s_revision, grev);
+        if (dv) update_scalar_field(&s_dataver, dv);
+        s_last_err = CLOUD_ERR_NONE;
+        /* Cache the cloud state at the local track's identity so the badge
+         * turns SYNCED immediately; local track UUID/revision/slot unchanged. */
+        bool found = false;
+        if (s_ctracks) {
+            for (int i = 0; i < s_ctracks_n; i++) {
+                if (!rb_uuid_equal(&s_ctracks[i].id, &id)) continue;
+                cloud_state_track_t *ct = &s_ctracks[i];
+                ct->rev_id = rev;
+                ct->version = ver;
+                ct->local_id = srv_lid;
+                snprintf(ct->name, sizeof ct->name, "%s", srv_name);
+                found = true;
+                break;
+            }
+        }
+        if (!found && s_ctracks && s_ctracks_n < CLOUD_TRACK_MAX) {
+            cloud_state_track_t *ct = &s_ctracks[s_ctracks_n++];
+            memset(ct, 0, sizeof(*ct));
+            ct->id = id;
+            ct->rev_id = rev;
+            ct->version = ver;
+            ct->local_id = srv_lid;
+            snprintf(ct->name, sizeof ct->name, "%s", srv_name);
+            found = true;
+            if (!s_ctracks_valid) {
+                s_ctracks_valid = true;
+                s_state_next_us = 0;
+                s_reg_next_us = 0;
+                s_track_next_us = 0;
+            }
+        }
+        if (!s_ctracks_valid || !found) {
+            s_state_next_us = 0;
+            s_reg_next_us = 0;
+            s_track_next_us = 0;
+        }
+        track_ui_bump_locked();
+        toast = already ? "TRACK UP TO DATE" : "TRACK UPLOADED";
+        status = already ? "TRACK UPLOAD ALREADY" : "TRACK UPLOAD OK";
+        snprintf(s_tu.last_msg, sizeof s_tu.last_msg, "%s",
+                 already ? "OK ALREADY" : "OK");
+    } else if (not_bound) {
+        s_last_err = CLOUD_ERR_NOT_BOUND;
+        s_state_next_us = 0;
+        s_reg_next_us = 0;
+        toast = "NOT BOUND - BIND IN APP";
+        status = "TRACK UPLOAD NOT BOUND";
+        snprintf(s_tu.last_msg, sizeof s_tu.last_msg, "NOT BOUND");
+    } else if (code == 401) {
+        s_last_err = CLOUD_ERR_AUTH;
+        toast = "TRACK UPLOAD FAILED";
+        status = "TRACK UPLOAD AUTH FAILED";
+        snprintf(s_tu.last_msg, sizeof s_tu.last_msg, "AUTH FAILED");
+    } else {
+        s_last_err = code < 0 ? CLOUD_ERR_NET
+                   : (code >= 500 ? CLOUD_ERR_SERVER : CLOUD_ERR_HTTP);
+        toast = "TRACK UPLOAD FAILED";
+        status = code < 0 ? "TRACK UPLOAD NO NETWORK" : "TRACK UPLOAD FAILED";
+        snprintf(s_tu.last_msg, sizeof s_tu.last_msg, "%s",
+                 code < 0 ? "NO NETWORK" : "FAILED");
+    }
+    snprintf(s_last_msg, sizeof s_last_msg, "%s", status);
+    xSemaphoreGive(s_mtx);
+    if (tofree) free(tofree);
+    if (code == 200) {
+        set_bound_state(true, true);
+        ESP_LOGI(TAG,
+                 "track upload ok slot=%d route=%s bytes=%u ms=%u created=%d already=%d srv_local_id=%d srv_ver=%u",
+                 slot, route == 1 ? "wifi" : route == 2 ? "4g" : "-",
+                 (unsigned)body_len, (unsigned)ms, created ? 1 : 0,
+                 already ? 1 : 0, srv_lid, (unsigned)srv_ver);
+    } else {
+        if (not_bound) set_bound_state(true, false);
+        ESP_LOGW(TAG,
+                 "track upload failed slot=%d http=%d route=%s bytes=%u ms=%u",
+                 slot, code, route == 1 ? "wifi" : route == 2 ? "4g" : "-",
+                 (unsigned)body_len, (unsigned)ms);
+    }
+    queue_toast(toast);
+}
+
+int cloud_sync_dbg_trackupload(int slot, char *msg, int cap) {
+    if (!s_inited || !s_mtx) {
+        if (msg && cap) snprintf(msg, (size_t)cap, "not init");
+        return -1;
+    }
+    track_t *tr = NULL;
+    track_t *tmp = NULL;
+    if (slot < 0) {
+        tr = g.engine.track;
+        if (!tr) {
+            if (msg && cap) snprintf(msg, (size_t)cap, "NO TRACK");
+            return -1;
+        }
+    } else {
+        for (int i = 0; i < g.ntracks; i++)
+            if (g.tracks[i].store_slot == slot) { tr = &g.tracks[i]; break; }
+        if (!tr) {
+            tmp = (track_t *)heap_caps_calloc(1, sizeof(track_t),
+                                              MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (!tmp) {
+                if (msg && cap) snprintf(msg, (size_t)cap, "oom");
+                return -1;
+            }
+            if (!tstore_load(slot, tmp)) {
+                free(tmp);
+                if (msg && cap) snprintf(msg, (size_t)cap, "SLOT NOT FOUND");
+                return -1;
+            }
+            tmp->store_slot = slot;
+            tr = tmp;
+        }
+    }
+    bool accepted = cloud_sync_track_upload_request(tr);
+    if (tmp) free(tmp);
+    if (!accepted) {
+        if (msg && cap) snprintf(msg, (size_t)cap, "REJECTED");
+        return -1;
+    }
+    int waited = 0;
+    while (cloud_sync_track_upload_busy() && waited < 40000) {
+        vTaskDelay(pdMS_TO_TICKS(50));
+        waited += 50;
+    }
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    int code = s_tu.last_code;
+    int route = s_tu.last_route;
+    uint32_t bytes = s_tu.last_bytes, ms = s_tu.last_ms;
+    bool valid = s_tu.result_valid, created = s_tu.last_created,
+         already = s_tu.last_already;
+    int lid = s_tu.last_server_local_id;
+    uint32_t sver = s_tu.last_server_version;
+    char srev[40], suuid[40], lmsg[48];
+    snprintf(srev, sizeof srev, "%s", s_tu.last_server_rev);
+    snprintf(suuid, sizeof suuid, "%s", s_tu.last_server_uuid);
+    snprintf(lmsg, sizeof lmsg, "%s", s_tu.last_msg);
+    xSemaphoreGive(s_mtx);
+    if (msg && cap > 0)
+        snprintf(msg, (size_t)cap,
+                 "valid=%d code=%d route=%s bytes=%u ms=%u created=%d already=%d uuid=%s local_id=%d ver=%u rev=%s msg=%s waited=%dms",
+                 valid ? 1 : 0, code, route == 1 ? "wifi" : route == 2 ? "4g" : "-",
+                 (unsigned)bytes, (unsigned)ms, created ? 1 : 0,
+                 already ? 1 : 0, suuid[0] ? suuid : "-", lid, (unsigned)sver,
+                 srev[0] ? srev : "-", lmsg[0] ? lmsg : "-", waited);
+    return code;
+}
+
 static void cloud_task(void *arg) {
     (void)arg;
     for (;;) {
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
         if (!s_inited) continue;
         if (s_dbg_pause) continue;
+        /* Explicit single-track upload job has priority over background sync. */
+        bool tu_pending = false;
+        xSemaphoreTake(s_mtx, portMAX_DELAY);
+        tu_pending = s_tu.pending;
+        xSemaphoreGive(s_mtx);
+        if (tu_pending) {
+            if (g.power_save) {
+                tu_abort("POWER SAVE", "TRACK UPLOAD POWER SAVE", 0);
+                s_net_was_up = false;
+                continue;
+            }
+            if (nav_busy() && s_route == 0) continue;
+            if (xSemaphoreTake(s_op_mtx, pdMS_TO_TICKS(500)) == pdTRUE) {
+                op_track_upload();
+                xSemaphoreGive(s_op_mtx);
+            }
+            continue;
+        }
         if (g.power_save) { s_net_was_up = false; continue; }
         bool wifi = netcfg_connected();
         bool cell = ml307c_online();

@@ -120,7 +120,7 @@ static void cmd_help(void) {
            "      tracklen [all|slot] | tracklentest\n"
            "      trackdetail <slot> [0|1] | tdir <0|1> | trackdetail restore\n"
            "      cloud status|trackstatus|synctracks [force]|applyblocked|register|state|upload <slot>|build <slot>|enqueue <slot>|retry|clear [all]|route [auto|wifi|4g]|pause [0|1]|mark <slot> <0-3|uploaded|pending|failed>\n"
-           "      trackfield | trackrefresh\n"
+           "      trackfield | trackrefresh | trackupload [slot|status]\n"
            "      powersave [0|1] | wifi status | 4g status | sys | heapcheck\n"
            "      enc [auto|2|4] | enctest\n"
            "      splashfx [preview|at <ms>|off]\n"
@@ -2160,6 +2160,18 @@ static void dispatch(char *cmd) {
     }
     if (!strcmp(cmd, "histmatch")) {
         screens_dbg_histmatch();
+        return;
+    }
+    if (!strcmp(cmd, "trackupload")) {
+        char *a = strtok(NULL, " \t");
+        if (a && !strcmp(a, "status")) {
+            printf("TRACKUPLOAD busy=%d\n", cloud_sync_track_upload_busy() ? 1 : 0);
+            return;
+        }
+        int slot = a ? atoi(a) : -1;
+        char out[256];
+        int rc = cloud_sync_dbg_trackupload(slot, out, sizeof out);
+        printf("TRACKUPLOAD rc=%d %s\n", rc, out);
         return;
     }
     if (!strcmp(cmd, "trackrename")) {

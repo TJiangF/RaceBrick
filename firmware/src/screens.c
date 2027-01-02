@@ -163,7 +163,8 @@ static const char *const TRACK_LIST_HINTS[] = {
     "ROTATE SELECT  PUSH EDIT",
 };
 static const char *const TRACK_EDIT_HINTS[] = {
-    "ROTATE SELECT  PUSH EDIT",
+    "ROTATE SELECT  PUSH SYNC/EDIT  BACK",
+    "ROTATE SELECT  PUSH SYNC/EDIT",
 };
 static const char *const TRACK_BLINK_HINTS[] = {
     "PUSH EDIT",
@@ -172,7 +173,7 @@ static const char *const TRACK_BLINK_HINTS[] = {
 
 /* Track Start edit page: 7 menu rows (4 editable fields + 2 actions + SAVE). */
 static const char *const TRACK_START_NAMES[7] = {
-    "START", "WIDTH", "OFFSET", "DIR", "SYNC SAT", "CLOUD SYNC", "SAVE",
+    "START", "WIDTH", "OFFSET", "DIR", "SYNC SAT", "UPLOAD TRACK", "SAVE",
 };
 static const char *const TRACK_START_VALUES[7] = {
     "100.0%", "50.0m", "+20.0m", "CCW", ">", ">", ">",
@@ -246,6 +247,7 @@ void screens_dbg_hinttest(void) {
         if (strcmp(i18n_tr(TRACK_START_NAMES[i]), TRACK_START_NAMES[i]) == 0)
             missing_zh++;
     if (strcmp(i18n_tr("PUSH RUN"), "PUSH RUN") == 0) missing_zh++;
+    if (strcmp(i18n_tr("PUSH UPLOAD"), "PUSH UPLOAD") == 0) missing_zh++;
 
     /* Fit check for both UI styles (F1 + pixel), EN + ZH, 360 + 320. */
     for (int fi = 0; fi < 2; fi++) {
@@ -254,8 +256,8 @@ void screens_dbg_hinttest(void) {
         int f_ok = 1;
         for (int lang = 0; lang < 2; lang++) {
             i18n_set_lang(lang);
-            int ep_b360 = (360 - 12) - ((360 * 55 / 100 + 8) + 6);
-            int ep_b320 = (320 - 12) - ((320 * 55 / 100 + 8) + 6);
+            int ep_b360 = (360 - 12) - ((360 * 53 / 100 + 8) + 6);
+            int ep_b320 = (320 - 12) - ((320 * 53 / 100 + 8) + 6);
             for (int i = 0; i < TRACK_START_ITEMS; i++) {
                 int lw = gfx_text_w(TRACK_START_NAMES[i], 1);
                 int vw = gfx_text_w(TRACK_START_VALUES[i], 1);
@@ -1283,8 +1285,48 @@ static void track_grid_move(int *idx, int n, int d, int lr) {
     *idx = ((*idx + step) % n + n) % n;
 }
 
-/* Tracks / Track Edit: 2 very large cards per page spanning the full logical
- * height (rotary encoder moves across pages; all tracks stay reachable). */
+static void edit_cloud_sync_status(char *out, int cap, uint16_t *col) {
+    if (!out || cap <= 0) return;
+    uint16_t c = PAL.dim;
+    if (cloud_sync_track_sync_busy()) {
+        snprintf(out, (size_t)cap, "SYNCING...");
+        c = PAL.yellow;
+    } else if (!cloud_sync_bound_known() || !cloud_sync_bound()) {
+        snprintf(out, (size_t)cap, "--");
+    } else {
+        int upd = 0, newer = 0, synced = 0, local = 0;
+        for (int i = 0; i < g.ntracks; i++) {
+            switch (cloud_sync_track_state(&g.tracks[i])) {
+            case CLOUD_TRACK_UPDATE: upd++; break;
+            case CLOUD_TRACK_LOCAL_NEWER: newer++; break;
+            case CLOUD_TRACK_SYNCED: synced++; break;
+            case CLOUD_TRACK_LOCAL_ONLY: local++; break;
+            case CLOUD_TRACK_SYNCING: upd++; break;
+            default: break;
+            }
+        }
+        if (upd > 0) { snprintf(out, (size_t)cap, "%d UPDATE", upd); c = PAL.yellow; }
+        else if (newer > 0) { snprintf(out, (size_t)cap, "%d LOCAL NEWER", newer); c = PAL.orange; }
+        else if (synced > 0) { snprintf(out, (size_t)cap, "%d SYNCED", synced); c = PAL.green; }
+        else if (local > 0) { snprintf(out, (size_t)cap, "%d LOCAL", local); c = PAL.dim; }
+        else snprintf(out, (size_t)cap, "--");
+    }
+    if (col) *col = c;
+}
+
+static void draw_edit_sync_row(int y, int h, bool on) {
+    panel_box(6, y, CW - 12, h, on, false);
+    if (on) gfx_rect(5, y - 1, CW - 10, h + 2, PAL.cyan);
+    int ty = y + (h - 11) / 2;
+    gfx_text(14, ty, "CLOUD SYNC", on ? PAL.white : PAL.text, 1);
+    char st[32];
+    uint16_t sc = PAL.dim;
+    edit_cloud_sync_status(st, sizeof st, &sc);
+    gfx_text_right(CW - 16, ty, st, sc, 1);
+}
+
+/* TRACKS: 2 large cards per page. TRACK EDIT (edit_mode): a global CLOUD SYNC
+ * row on top (g.sel==0) followed by one large card (g.sel-1) per page. */
 static void render_track_grid(const char *title, int sel, bool edit_mode,
                               const char *right_info) {
     gfx_fill(0, 0, CW, CH, PAL.stage);
@@ -1293,6 +1335,65 @@ static void render_track_grid(const char *title, int sel, bool edit_mode,
     if (right_info && right_info[0]) {
         int tx = 8 + gfx_text_w(title, title_scale) + 10;
         gfx_text(tx, UI_W > 320 ? 4 : 3, right_info, PAL.dim, 0);
+    }
+    const int by = CH - 15;
+    const int safe_r = CW - (UI_W > 320 ? 38 : 48);
+    if (edit_mode) {
+        if (sel < 0 || sel > g.ntracks) sel = 0;
+        bool sync_on = (sel == 0);
+        int tsel = sel - 1;
+        draw_edit_sync_row(22, 22, sync_on);
+        int start = 0, end = 0;
+        if (g.ntracks > 0) {
+            windowed(g.ntracks, tsel >= 0 ? tsel : 0, 1, &start, &end);
+            const int top = 48, bottom = CH - 32, gap = 4;
+            const int stride = bottom - top;
+            const int ph = stride - gap;
+            const int iw = (CW > 330) ? 168 : 144;
+            const int ih = ph - 6;
+            for (int i = start; i < end; i++) {
+                track_t *t = &g.tracks[i];
+                int y = top + (i - start) * stride;
+                bool on = i == tsel;
+                panel_box(6, y, CW - 12, ph, on, false);
+                if (on) gfx_rect(5, y - 1, CW - 10, ph + 2, PAL.cyan);
+                int ix = 10, iy = y + (ph - ih) / 2;
+                map_draw_thumb(ix, iy, iw, ih, t, on ? PAL.yellow : PAL.curtrace);
+                int tx = ix + iw + 10;
+                int ty = y + (ph - 78) / 2;
+                if (ty < y + 6) ty = y + 6;
+                gfx_text(tx, ty, t->name, on ? PAL.white : PAL.text, 2);
+                char line[48];
+                snprintf(line, sizeof line, "%s %.0fm", t->geo ? "GPS" : "LOCAL",
+                         (double)t->lengthM);
+                gfx_text(tx, ty + 24, line, on ? PAL.text : PAL.dim, 2);
+                gfx_text(tx, ty + 44, t->reverse ? "CCW" : "CW",
+                         on ? PAL.text : PAL.dim, 2);
+                {
+                    uint16_t sc = PAL.dim;
+                    const char *sl = cloud_track_ui_label(t, &sc);
+                    char fb[32];
+                    fit_text_width(fb, sizeof fb, sl, CW - 12 - tx, 0);
+                    gfx_text(tx, ty + 62, fb, sc, 0);
+                }
+                if (on) gfx_text_right(CW - 14, y + (ph - 11) / 2, ">", PAL.cyan, 1);
+            }
+        } else {
+            gfx_text_center(CW / 2, 100, "(NO TRACKS)", PAL.dim, 1);
+        }
+        hint_draw_fit_left(6, HINT_Y, TRACK_EDIT_HINTS,
+                           N_HINTS(TRACK_EDIT_HINTS), CW - 12, 0);
+        char page[16];
+        if (tsel >= 0 && g.ntracks > 0)
+            snprintf(page, sizeof page, "%d/%d", tsel + 1, g.ntracks);
+        else
+            snprintf(page, sizeof page, "-/%d", g.ntracks);
+        int pw = gfx_text_w(page, 0);
+        int px = safe_r - pw;
+        gfx_text_right(safe_r, by, page, PAL.cyan, 0);
+        if (start > 0) gfx_text(px - 14, by, "^", PAL.cyan, 0);
+        if (end < g.ntracks) gfx_text(px - 26, by, "v", PAL.cyan, 0);
+        return;
     }
     if (!g.ntracks) {
         hint_c("(NO TRACKS)", 100);
@@ -1336,22 +1437,11 @@ static void render_track_grid(const char *title, int sel, bool edit_mode,
         }
         if (on) gfx_text_right(CW - 14, y + (ph - 11) / 2, ">", PAL.cyan, 1);
     }
-    /* Gesture hint row above the page/scroll row: clear of the right-side
-     * page count/scroll marks and the bench FPS reserve below. */
-    if (edit_mode)
-        hint_draw_fit_left(6, HINT_Y, TRACK_EDIT_HINTS,
-                           N_HINTS(TRACK_EDIT_HINTS), CW - 12, 0);
-    else
-        hint_draw_fit_left(6, HINT_Y, TRACK_LIST_HINTS,
-                           N_HINTS(TRACK_LIST_HINTS), CW - 12, 0);
-
-    /* Bottom row: page + scroll marks on the right, clear of the fixed bench
-     * FPS counter at the bottom-right corner (44 px on 480, same ratio). */
-    const int by = CH - 15;
+    hint_draw_fit_left(6, HINT_Y, TRACK_LIST_HINTS,
+                       N_HINTS(TRACK_LIST_HINTS), CW - 12, 0);
     char page[16];
     snprintf(page, sizeof page, "%d/%d", sel + 1, g.ntracks);
     int pw = gfx_text_w(page, 0);
-    int safe_r = CW - (UI_W > 320 ? 38 : 48);
     int px = safe_r - pw;
     gfx_text_right(safe_r, by, page, PAL.cyan, 0);
     if (start > 0) gfx_text(px - 14, by, "^", PAL.cyan, 0);
@@ -3241,7 +3331,7 @@ static void render_track_detail(void) {
 static void render_track_start(void) {
     track_t *t = g.engine.track;
     if (!t) return;
-    const int mapw = CW * 55 / 100;
+    const int mapw = CW * 53 / 100;
     if (!s_map_ready) { map_init(&s_map, 0, 0, mapw, CH); map_set_track(&s_map, t); s_map_ready = true; }
     map_begin(&s_map);
     map_centerline(&s_map, PAL.yellow, 6);
@@ -3288,7 +3378,8 @@ static void render_track_start(void) {
     } else {
         gfx_text(rx, CH - 66, "ROTATE SELECT", PAL.dim, 0);
         const char *act = s_edit_field < 4 ? "PUSH EDIT"
-                        : (s_edit_field == 6 ? "PUSH SAVE" : "PUSH RUN");
+                        : (s_edit_field == 4 ? "PUSH RUN"
+                        : (s_edit_field == 5 ? "PUSH UPLOAD" : "PUSH SAVE"));
         gfx_text(rx, CH - 54, act, PAL.dim, 0);
         gfx_text(rx, CH - 40, "BACK EXIT", PAL.dim, 0);
     }
@@ -3580,6 +3671,18 @@ static pt_t s_hist_fb_trace[HIST_PREVIEW_PTS];
 static int s_hist_fb_n;
 static bool s_hist_fb_valid;
 
+/* Saved start_f derived from a track's persisted start line. */
+static float track_line_start_f(const track_t *t) {
+    if (!t || !t->geo || t->nscale <= 0) return 0.0f;
+    geo_ref_t r = { t->glat0, t->glon0 };
+    float mx, my;
+    geo_meters(&r, t->line_lat, t->line_lon, &mx, &my);
+    pt_t q = { mx * t->nscale + t->nox, my * t->nscale + t->noy };
+    float s = 0, dd = 0;
+    if (track_project(t, q, &s, &dd)) return s / (float)t->N;
+    return 0.0f;
+}
+
 /* Re-derive the Track Start editor fields from a track (used on entering the
  * page and when a cloud track revision is applied while the page is idle). */
 static void track_start_init_fields(const track_t *t) {
@@ -3591,15 +3694,20 @@ static void track_start_init_fields(const track_t *t) {
         s_edit_width = t->start_width > 0 ? t->start_width : START_LINE_WIDTH_M;
         s_edit_offset = t->start_offset;
         s_edit_reverse = t->reverse != 0;
-        if (t->geo && t->nscale > 0) {
-            geo_ref_t r = { t->glat0, t->glon0 };
-            float mx, my;
-            geo_meters(&r, t->line_lat, t->line_lon, &mx, &my);
-            pt_t q = { mx * t->nscale + t->nox, my * t->nscale + t->noy };
-            float s = 0, dd = 0;
-            if (track_project(t, q, &s, &dd)) g.start_f = s / (float)t->N;
-        }
+        g.start_f = track_line_start_f(t);
     }
+}
+
+/* True when the editor fields still match the saved track (no unsaved
+ * START/WIDTH/OFFSET/DIR edits waiting for SAVE). */
+static bool track_start_fields_saved(const track_t *t) {
+    if (!t) return false;
+    float w = t->start_width > 0 ? t->start_width : START_LINE_WIDTH_M;
+    if (fabsf(g.start_f - track_line_start_f(t)) > 0.001f) return false;
+    if (fabsf(s_edit_width - w) > 0.01f) return false;
+    if (fabsf(s_edit_offset - t->start_offset) > 0.01f) return false;
+    if ((s_edit_reverse != 0) != (t->reverse != 0)) return false;
+    return true;
 }
 
 void screens_track_img_changed(void) {
@@ -6309,15 +6417,29 @@ void screens_handle(const event_t *ev) {
         }
         break;
 
-    case SC_TRACK_EDIT:
-        if ((d || lr) && g.ntracks) { track_grid_move(&g.sel, g.ntracks, d, lr); return; }
+    case SC_TRACK_EDIT: {
+        int total = g.ntracks + 1;
+        if (g.sel < 0 || g.sel >= total) g.sel = 0;
+        if (d || lr) {
+            int dir = d ? d : lr;
+            g.sel = (g.sel + dir + total) % total;
+            return;
+        }
         if (ev->type != EV_PRESS) return;
-        if (ev->button == BTN_PUSH && g.ntracks) {
-            g.engine.track = &g.tracks[g.sel];
+        if ((ev->button == BTN_PUSH || ev->button == BTN_OK) && g.sel == 0) {
+            cloud_sync_request_track_sync(false);
+            return;
+        }
+        if (ev->button == BTN_PUSH && g.sel > 0 && g.ntracks) {
+            int idx = g.sel - 1;
+            if (idx < 0) idx = 0;
+            if (idx >= g.ntracks) idx = g.ntracks - 1;
+            g.engine.track = &g.tracks[idx];
             s_track_edit_from_menu = true;
             app_go(SC_TRACK_DETAIL, 1);
         } else if (ev->button == BTN_BACK) app_back();
         break;
+    }
 
     case SC_SETTINGS: {
         int len = settings_page_len();
@@ -6870,8 +6992,13 @@ void screens_handle(const event_t *ev) {
             if (g.engine.track) track_sat_request_track(g.engine.track);
             return;
         }
-        if (s_edit_field == 5) {   /* CLOUD SYNC */
-            cloud_sync_request_track_sync(false);
+        if (s_edit_field == 5) {   /* UPLOAD TRACK (single saved track) */
+            if (!g.engine.track) { app_toast("NO TRACK"); return; }
+            if (!track_start_fields_saved(g.engine.track)) {
+                app_toast("SAVE FIRST");
+                return;
+            }
+            cloud_sync_track_upload_request(g.engine.track);
             return;
         }
         track_t *t = g.engine.track;
@@ -7317,7 +7444,21 @@ void screens_chrome(void) {
         g.statusColor = netcfg_connected() ? PAL.green : PAL.yellow;
         break;
     }
-    case SC_TRACK_EDIT: snprintf(g.status, sizeof g.status, i18n_is_zh() ? (g.entered ? "赛道编辑 - 编辑中" : "赛道编辑 - 按下编辑") : (g.entered ? "TRACK EDIT - EDITING" : "TRACK EDIT - PUSH TO EDIT")); break;
+    case SC_TRACK_EDIT:
+        if (cloud_sync_track_sync_busy()) {
+            snprintf(g.status, sizeof g.status,
+                     i18n_is_zh() ? "赛道编辑 - 同步中" : "TRACK EDIT - SYNCING");
+            g.statusColor = PAL.yellow;
+        } else if (g.sel == 0) {
+            snprintf(g.status, sizeof g.status,
+                     i18n_is_zh() ? "赛道编辑 - 同步云端" : "TRACK EDIT - CLOUD SYNC");
+            g.statusColor = PAL.cyan;
+        } else {
+            snprintf(g.status, sizeof g.status,
+                     i18n_is_zh() ? (g.entered ? "赛道编辑 - 编辑中" : "赛道编辑 - 按下编辑")
+                                  : (g.entered ? "TRACK EDIT - EDITING" : "TRACK EDIT - PUSH TO EDIT"));
+        }
+        break;
     case SC_SETTINGS: snprintf(g.status, sizeof g.status, i18n_is_zh() ? (g.entered ? "设置 - 调整" : "设置 - 按下进入") : (g.entered ? "SETTINGS - ADJUST" : "SETTINGS - PUSH TO ENTER")); break;
     case SC_FLASH: snprintf(g.status, sizeof g.status, i18n_is_zh() ? "闪存分布" : "FLASH MAP"); break;
     case SC_COVER_TEST: snprintf(g.status, sizeof g.status, i18n_is_zh() ? "静态封面测试" : "STATIC COVER TEST"); break;

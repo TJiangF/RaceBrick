@@ -1049,3 +1049,139 @@ inbound connection:
   `/api/phone/v1/devices/{uid}/snapshot` returns the updated track payload and
   revision; Android's read-only snapshot refresh and iOS device load/pull-to-refresh
   pick up the new track without any device HTTP call.
+
+
+### 11.8 Device Track Upload (local track → cloud)
+
+Manual per-track upload from the device (Track Edit → edit page → `UPLOAD TRACK`),
+separate from the existing race-session upload prompt (which is unchanged).
+Endpoint uses the same device-secret auth as Section 11.2 and requires a bound
+account.
+
+`POST /api/device/v2/devices/{uid}/tracks`
+
+Headers: `X-Device-Secret: <device_secret>`, `Content-Type: application/json`.
+Body limit 512 KiB (`413 chunk_too_large`).
+
+```json
+{
+  "fw": "0.9.x",
+  "board": "ESP32-S3",
+  "track": {
+    "local_id": 12,
+    "payload": {
+      "id": 12,
+      "uuid": "d5ea9fcc-4bd6-4ff2-b361-fd9ef6afb74a",
+      "version": 18,
+      "revision_id": "365b18f6-1991-4bfe-8b2b-11fd8eb34e03",
+      "parent_revision_id": "…",
+      "name": "康桥",
+      "geo": true,
+      "length_m": 925.6,
+      "width": 5.0,
+      "start_width": 10.0,
+      "start_f": 0.0687,
+      "reverse": false,
+      "start_offset": 0.0,
+      "glat0": 31.7873027,
+      "glon0": 119.8739743,
+      "nscale": 0.003965799,
+      "nox": 0.236643,
+      "noy": 0.763914,
+      "sections": [],
+      "points": [[0.2417, 0.767], "…"]
+    }
+  }
+}
+```
+
+Rules:
+
+- `payload.uuid` is required (canonical UUID); payload must contain name/geo/
+  points etc. and passes the same sanitisation as other track uploads
+  (`invalid_payload` → `400`).
+- Identity is `track_uuid`: an existing cloud track with the same UUID is
+  updated to the incoming payload (manual explicit upload makes local the cloud
+  head, even if the old row had `uploaded_via='web'`); `uploaded_via` becomes
+  `'device'`, `track_version`/`revision_id`/`parent_revision_id` are taken from
+  the payload (fallback deterministic revision UUID if absent), and the track
+  row is un-deleted.
+- New local tracks (`track_uuid` not yet on server) are inserted with
+  `uploaded_via='device'`; if the requested `local_id` is already used by a
+  different track UUID, the server assigns the next free `local_id`
+  (`max(local_id)+1`) and returns it in the response (device matches by UUID).
+- Derived cached fields normalization: before content-hash comparison or
+  storage, the server enriches the cleaned payload with the same server-derived
+  fields written by web track edits: `line_lat/line_lon/line_hdg` via
+  `_payload_line_fields()` and `start` (`{lat,lon,hdg}`) via
+  `_edit_start_info()` when the track is geo-valid and those fields are absent.
+  Existing `line_*`/`start` values already present in the payload are preserved.
+  Device payloads do not carry these derived fields, so uploading an unchanged
+  local track (e.g. after web edit) must still be recognized as idempotent and
+  must not strip the stored derived fields.
+- Same UUID with identical canonical payload content hash (after the derived
+  fields normalization above; compare normalized existing vs normalized incoming)
+  is idempotent: `already: true`, no DB revision/data_version bump, stored
+  payload/derived fields untouched.
+- Slot/id normalization for comparison and updates: the cloud row `local_id`
+  is server-side metadata and may differ from the device store slot (the device
+  matches tracks by UUID). When updating an existing UUID row, keep the existing
+  cloud `local_id` unchanged; normalize both existing and incoming payload
+  `id` fields to that effective cloud `local_id` before content-hash comparison
+  and storage. Uploading an unchanged local track from a device slot different
+  from the cloud `local_id` must therefore still return `already: true` and must
+  not move `local_id` or bump revision/data_version. For a new UUID, assign the
+  requested `local_id` if free (else next free `max+1`) and store that effective
+  `local_id` in payload `id`.
+- Numeric precision normalization for comparison: device payloads serialize
+  numbers with device precision (`length_m/width/start_width` 1 decimal,
+  `start_offset` 2, `start_f` 4, `glat0/glon0` 7, `nscale` 9, `nox/noy` 6,
+  `points` 4, `line_lat/line_lon/line_hdg` 7, `start.hdg` 5, etc.) while web
+  edited rows may store more decimals (e.g. `nscale` 12, `nox/noy` 8,
+  `length_m` 2). Before comparing normalized existing vs normalized incoming
+  hashes, quantize those numeric fields on both copies to the device precision
+  above (`points` each coordinate 4 decimals; `length_m/width/start_width` 1;
+  `start_f` 4; `start_offset` 2; `glat0/glon0/line_lat/line_lon` 7;
+  `nscale` 9; `nox/noy` 6; `line_hdg` 7; `start.hdg` 5). Hash equality after
+  derived-field + slot/id + precision normalization means `already: true` and
+  leaves stored payload/precision untouched. When content actually changes,
+  store the enriched incoming payload (device precision) so later identical
+  uploads also match.
+- When an existing cloud track is updated and its name changed, linked
+  `sessions.track_name` rows for that `track_uuid` are updated to the new name
+  (immutable session payload/csv/hash are not modified).
+- On a successful new/updated upload: bump global revision + `devices.data_version`,
+  update `devices.last_seen/last_sync_at/fw/board`; response includes the new
+  values so the device can update its cloud state cache to `SYNCED`.
+- Auth/errors: `401 device_auth_failed`, `409 device_not_bound`,
+  `400 invalid_payload`, `413 chunk_too_large`, `5xx server_error`.
+
+Response `200`:
+
+```json
+{
+  "ok": true,
+  "track_uuid": "d5ea9fcc-4bd6-4ff2-b361-fd9ef6afb74a",
+  "local_id": 12,
+  "name": "康桥",
+  "version": 18,
+  "revision_id": "365b18f6-1991-4bfe-8b2b-11fd8eb34e03",
+  "created": false,
+  "already": false,
+  "revision": 43,
+  "data_version": 8,
+  "synced_at": 1798800000
+}
+```
+
+- Device UX: `UPLOAD TRACK` in the per-track edit page (one track at a time,
+  non-blocking worker; toast `UPLOADING TRACK...` / `TRACK UPLOADED` /
+  `TRACK UPLOAD FAILED` / `NOT BOUND` / `NO NETWORK` / `POWER SAVE` /
+  `TRACK UPLOAD BUSY`; success updates local cloud-track cache so the badge
+  shows `SYNCED`).
+- Global cloud pull (all tracks latest) remains the existing
+  `cloud_sync_request_track_sync(false)` via a dedicated top item on the Track
+  Edit list page (`CLOUD SYNC`), not inside each track's edit page.
+- Existing session upload track snapshots and the `UPLOAD TO CLOUD?` race-log
+  prompt remain unchanged; session snapshot uploads still do not overwrite
+  `uploaded_via='web'` tracks (web authority for automatic snapshots only).

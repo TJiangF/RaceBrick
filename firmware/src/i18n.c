@@ -512,8 +512,18 @@ static const i18n_entry_t T[] = {
     {"OFFSET", "偏移"},
     {"DIR", "方向"},
     {"SYNC SAT", "同步卫星图"},
-    {"CLOUD SYNC", "云端同步"},
+    {"CLOUD SYNC", "同步云端赛道"},
     {"PUSH RUN", "按下执行"},
+    {"UPLOAD TRACK", "上传赛道"},
+    {"PUSH UPLOAD", "按下上传"},
+    {"UPLOADING TRACK...", "正在上传赛道..."},
+    {"TRACK UPLOADED", "赛道已上传"},
+    {"TRACK UP TO DATE", "赛道已是最新"},
+    {"TRACK UPLOAD FAILED", "赛道上传失败"},
+    {"TRACK UPLOAD BUSY", "赛道正在上传"},
+    {"SAVE FIRST", "请先保存"},
+    {"ROTATE SELECT  PUSH SYNC/EDIT  BACK", "旋转选择  按下同步/编辑  返回"},
+    {"ROTATE SELECT  PUSH SYNC/EDIT", "旋转选择  按下同步/编辑"},
 };
 
 void i18n_set_lang(int lang) { s_lang = lang ? 1 : 0; }
